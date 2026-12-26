@@ -427,6 +427,34 @@ in the air when a head left. Its 12 tests with the models passed again, in 85 s.
 
 Not run: the editor on Windows (its code is only type-checked), a real camera with a person, a real file dialog (a stand-in portal answers).
 
+### Looks that sit on the face, and a camera that stays quick (1.17.0), on Linux with an i7-1355U and Iris Xe
+
+No real camera, microphone or OBS profile was opened. Cameras are drawn or made of plain pictures, in an OBS of the
+test's own (streamerz-obs, `docs/FACE.md` has the tables). The user's own OBS was running beside it.
+
+| Command | Result |
+|---|---|
+| `face-test latency 30 automatic 30`, then 24, 20 and 15 | The nose is 1.4, 1.3, 1.4 and 1.3 to 1.8 px off in a fast turn at 640 by 480. Before: 10.8, 8.9, 10.6 and 15.2 px. No late picture |
+| The same with Always exact, Never delay and Lightest | 1.3 to 1.4 px, 1.3 px, and 10.8 px as before |
+| `face-test sync` | The sound stays where it was to 0.1 ms with the camera held back 0, 33 and 67 ms, with no click. With changed times, as first tried, it was 33.3 ms off |
+| `face-test cameras`: ten minutes made shorter, a hiccup of 0.4 s every 30 s | A buffered camera, as OBS has it, stays 466 ms behind with and without the filter. One that isn't buffered ends at 33 ms, also the same |
+| `face-test cameras hiccup`, at real speed | 399 ms behind after one hiccup, also after hiding the camera. Catch up: 33 ms. By itself: 33 ms, twice |
+| The processor during `face-test latency 30 automatic 30`, old and new in turns, three times each | 0.55, 0.43 and 0.60% of all, before 0.58, 0.60 and 0.68%. Lightest 0.47 and 0.48% |
+| `tracking-test`, `inference-test`, `face-test life`, `card`, `people`, `long`, `looks`, `python3 -m unittest tests/test_face.py` | Passed |
+| `cargo test --profile ci-test --bin Streamerz` | 1992 passed, 21 ignored. The driver of the camera is a stand-in |
+| `python3 -P dev/journeys.py --jobs 1 run camera-timing` | Passed, every answer under 200 ms. The pictures were looked at |
+| `python3 -P dev/face-page.py --camera`, then with `--locale pt_BR --theme light` | Passed, 1100 and 540 points wide, looked at |
+| `test-face-module.py`, OBS killed with looks on and back | Passed. It no longer counts the threads of Qt's pool, which answer requests and come and go |
+| `ui-smoke.py`, and with `--locale pt_BR` | Passed: 36 MB in the fast build, 0.00% idle |
+| `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check`, `dev/locale.py check` | Clean |
+| `cargo xwin check --features dev-ui` here, `clang-cl` over the add-on and its test | Clean |
+
+Found by the walks and fixed: Keep full speed asked its question without showing it; turning off "Keep the camera quick"
+after OBS had restarted left the filter on the camera; the microphone of Advanced read "(none)" where it was Automatic.
+
+Not run: a real camera in a dark room, a real microphone, the walk `face` (it rightly refuses to install the add-on
+while an OBS is open), and anything of this on Windows, where it is only type-checked.
+
 ## Desktop journeys, 2026-12-26
 
 Run `cargo build --profile fast --features dev-ui` and

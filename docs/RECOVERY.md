@@ -71,9 +71,17 @@ happens twice?
 | | an answer is lost | nothing is sent again by itself. The page asks for what is on |
 | | Streamerz closes or crashes | what is on stays, and what has a time ends in OBS. The page reads it when it opens |
 | face filters: in OBS | the camera is hidden, off, or changes its size | the thread ends and its memory goes back, and starts anew when the camera shows |
-| | the tracker is slow or the computer busy | OBS never waits: it looks less often, and an old answer is dropped after 0.3 seconds |
+| | the tracker is slow or the computer busy | OBS waits a third of a picture at most, 10 ms at the longest. When that keeps missing, the picture is shown one later, within the limit, or the look follows a moment late. An answer older than 0.3 seconds is dropped |
 | | the tracker or the graphics card fails, or the card is reset | the camera shows as it is, and it is tried again after 1 second, then 2, up to a minute. The page says so |
 | | a look or a picture is wrong or gone | a wrong one is refused with the reason and what was on stays. A picture source that goes away takes only itself off |
+| | the times of the camera's pictures jump or go back | what was known is dropped and it starts anew at the next picture |
+| face filters: the sound that waits | the microphone is taken out of OBS | the look goes on. Streamerz picks the next microphone and tells the add-on |
+| | OBS crashes while the sound waits | OBS loads the filter of the add-on from the scene collection. It lets the sound through as it is, and takes itself off |
+| | the look goes, or the camera is hidden | the sound stays held back for a minute, so that it doesn't jump at each look, and goes back in 20 ms with no click |
+| a camera that stays behind | OBS keeps old pictures after a hiccup | Check says how long, Catch up drops them. By itself when that is turned on |
+| | Streamerz closes while it checks | the add-on stops counting by itself, and nothing was changed |
+| a camera kept at full speed | the driver forgets it, or another camera is there | set again when OBS connects, only on the device that was agreed to, and read back. Another one is left alone, and it is said once |
+| | the driver refuses or never answers | 3 seconds at most, and it says so. It isn't tried in a loop |
 | face filters: make your own | OBS closes or crashes, or is too slow to answer | the look being made stays open with what is wrong above its settings, and once OBS is back that goes away, the picture is drawn again and Save works. A look that can't be copied (an older add-on) leaves the start of a new one, with the reason. A saved look is replaced only after OBS drew the new one |
 | | Streamerz crashes, or closes with a look not saved | every change is on disk. The page offers to go on with it, and what nobody goes on with is swept away an hour later, when another is made |
 | | a shared file is damaged, made by a newer Streamerz, or names files outside of it | it says which, and nothing of it is kept |

@@ -400,8 +400,12 @@ For every item:
 - [x] Drawn, failing, recovering and measured with Direct3D 11 on the Windows laptop.
 - [ ] By hand on Windows: in a whole OBS, with the real compiler's build (docs/TESTING.md).
 - [ ] With a real camera and real people: glasses, beards, darker rooms, moving fast.
-- [x] As quick as the computer allows, with the choice left to the user: Automatic, Fastest, Lightest, or Glued (the
-  picture waits for the look).
+- [x] As quick as the computer allows, with the choice left to the user: Automatic, Never delay, Lightest or Always exact.
+- [x] A look sits on the picture that is shown: the head is moved on to the camera's own time, not the clock's. The
+  picture waits only on a computer that needs it, within a limit, and the microphone waits with it.
+- [x] A camera that got slow or stays behind: the page says which, drops the old pictures, and keeps the camera from
+  slowing down in the dark after a yes. By itself at every start of OBS when that is turned on. The rest is under Advanced.
+- [ ] By hand, on Linux and Windows: a real camera in a dark room, and a real microphone that waits.
 - [x] Your own effects: 3D models (.glb), pictures, sprites, shaders, springs, triggers and values from Streamerz, in an
   open format an assistant can write, check and see through MCP. "Make your own" on the page.
 - [x] Try a look on your own camera before viewers see it.
