@@ -426,10 +426,10 @@ impl Engine {
                 Some((n("keyCode").filter(|c| *c != 0)?, norm(n("modifierMask").unwrap_or(0))))
             })
             .collect();
-        if let Some(s) = c
+        for s in c
             .window
-            .floating_chat
-            .as_deref()
+            .floating_windows
+            .iter()
             .filter(|s| s.enabled && s.key_code != 0)
         {
             combos.push((s.key_code, norm(s.modifier_mask)));
@@ -476,14 +476,20 @@ impl Engine {
     /// A combination was pressed: the Hotkey Press triggers for it.
     pub fn fire_hotkey(self: &Rc<Self>, code: i64, mask: i64) {
         let n = norm(mask);
-        let lock = self
+        let targets: Vec<_> = self
             .config()
             .window
-            .floating_chat
-            .as_deref()
-            .is_some_and(|s| s.enabled && s.key_code != 0 && s.key_code == code && norm(s.modifier_mask) == n);
-        if lock {
-            crate::core::floating::toggle(self, true);
+            .floating_windows
+            .iter()
+            .filter(|s| s.enabled && s.key_code != 0 && s.key_code == code && norm(s.modifier_mask) == n)
+            .map(|s| s.id.clone())
+            .collect();
+        for id in targets {
+            if let Err(error) =
+                crate::core::floating::request(self, &serde_json::json!({"window":id,"op":"toggleLock"}))
+            {
+                crate::warn(error);
+            }
         }
         let mut args = Obj::new();
         args.insert("key".into(), code.into());

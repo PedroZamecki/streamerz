@@ -32,6 +32,7 @@ pub struct Style {
     pub tones: Tones,
     /// Text, in the window's own pixels.
     pub size: f32,
+    pub spacing: f32,
     /// Of what is behind the lines, out of 255.
     pub opacity: u32,
     pub time: bool,
@@ -92,6 +93,7 @@ impl Mover {
 }
 /// A drawn line. The pictures that move aren't in its pixels.
 pub struct Art {
+    pub bubble: bool,
     pub canvas: Canvas,
     pub movers: Vec<Mover>,
 }
@@ -225,11 +227,20 @@ impl Line<'_> {
 pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: &mut Pictures) -> Art {
     let s = style;
     let tones = &s.tones;
-    let (compact, bubble) = (s.look == Look::Compact, s.look == Look::Bubble);
+    let look = match line["look"].as_str() {
+        Some("compact") => Look::Compact,
+        Some("bubble") => Look::Bubble,
+        Some("default") => Look::Default,
+        _ => s.look,
+    };
+    let (compact, bubble) = (look == Look::Compact, look == Look::Bubble);
     let (body, caption) = (s.body(), s.caption());
     let bold = Font { bold: true, ..body };
     let quiet = ink(tones.muted_foreground);
-    let plain = ink(tones.foreground);
+    let plain = ink(line["foreground"]
+        .as_str()
+        .and_then(parse_hex)
+        .unwrap_or(tones.foreground));
     let accent = line["accent"].as_str().and_then(|_| s.readable(&line["accent"]));
     let tint = accent.unwrap_or(ink(tones.primary));
     let pad = if bubble { s.u(SM + 2.) } else { s.u(SM) };
@@ -249,7 +260,10 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
         ..Default::default()
     };
     let small = s.u(16.);
-    let logo = (line["platform"].as_str()).and_then(|p| pictures.icon(&format!("brands/{p}.svg"), small as i32, plain));
+    let logo = line["platform"]
+        .as_str()
+        .filter(|_| line["plain"] != true)
+        .and_then(|p| pictures.icon(&format!("brands/{p}.svg"), small as i32, plain));
     let time = (line["time"].as_str().filter(|_| s.time)).map(|time| text.word(time, caption));
 
     // What stands left of the words, on every line of them. Compact lets the words use its room.
@@ -421,7 +435,7 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
     });
     let heads = tag.is_some() as u8 as f32 + reply.is_some() as u8 as f32;
     let card = above * 2. + heads * (caption.line + head_gap) + height;
-    let mut canvas = Canvas::new(width, (card + gap) as i32);
+    let mut canvas = Canvas::new(width, (card + gap + s.u(s.spacing)) as i32);
     let card = Area::new(0, 0, width, card as i32);
     let round = if bubble { s.u(SM) } else { 0. };
     canvas.fill(card, round, ink(s.panel()), s.opacity, None);
@@ -511,5 +525,5 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
             What::Blank => {}
         }
     }
-    Art { canvas, movers }
+    Art { canvas, movers, bubble }
 }

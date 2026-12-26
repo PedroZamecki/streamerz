@@ -61,6 +61,8 @@ pub struct Paint {
     ids: u64,
     pub style: Style,
     ttl: Duration,
+    fade: bool,
+    persistent: bool,
     newest_first: bool,
     text_size: f32,
     scale: f32,
@@ -89,6 +91,7 @@ impl Paint {
                 look: Look::Default,
                 tones: Tones::of(&Colors::zinc(true)),
                 size: 16.,
+                spacing: 0.,
                 opacity: 200,
                 time: false,
                 badges: true,
@@ -97,6 +100,8 @@ impl Paint {
                 me: Vec::new(),
             },
             ttl: Duration::from_secs(30),
+            fade: true,
+            persistent: false,
             newest_first: false,
             text_size: 16.,
             scale: 1.,
@@ -140,6 +145,17 @@ impl Paint {
         if let Some(appearance) = v.get("appearance") {
             self.style.tones = Tones::of(&Colors::from_appearance(appearance));
         }
+        let color = |key: &str| o[key].as_str().and_then(streamerz_common::color::parse_hex);
+        if let Some(c) = color("foreground") {
+            self.style.tones.foreground = c;
+        }
+        if let Some(c) = color("background") {
+            self.style.tones.table = c;
+        }
+        self.style.spacing = number("spacing", 0, 0, 64) as f32;
+        self.text.family = o["font"].as_str().unwrap_or_default().into();
+        self.fade = on("fade", true);
+        self.persistent = o["content"] == "text";
         self.style.look = match o["look"].as_str() {
             Some("compact") => Look::Compact,
             Some("bubble") => Look::Bubble,
@@ -317,7 +333,14 @@ impl Paint {
         let ttl = self.ttl;
         // A clock set back must not keep a line for ever: from the future counts as just written.
         let age = |row: &Row| today.duration_since(row.born).unwrap_or_default();
-        self.rows.retain(|row| age(row) < ttl);
+        let duration = |row: &Row| {
+            row.value["seconds"]
+                .as_u64()
+                .map_or(ttl, |s| Duration::from_secs(s.clamp(1, 300)))
+        };
+        if !self.persistent {
+            self.rows.retain(|row| age(row) < duration(row));
+        }
         if !self.locked && self.bar.is_none() {
             self.bar = Some(self.draw_bar());
         }
@@ -363,14 +386,20 @@ impl Paint {
                 below -= h;
                 below
             };
-            let left = ttl.saturating_sub(age(row));
-            let level = if sample {
+            let left = duration(row).saturating_sub(age(row));
+            let level = if sample || self.persistent || !self.fade {
                 STEPS
             } else {
                 (left.as_micros() / STEP.as_micros()).min(u128::from(STEPS)) as u32
             };
-            if !sample {
-                soon(now + left.saturating_sub(STEP * level));
+            if !sample && !self.persistent {
+                soon(
+                    now + if self.fade {
+                        left.saturating_sub(STEP * level)
+                    } else {
+                        left
+                    },
+                );
             }
             let id = row.id;
             shown.push(Shown { id, y, h, level });
@@ -401,7 +430,7 @@ impl Paint {
             damage.push(changed);
         }
         let changed = damage.first().copied().unwrap_or(Area::new(0, 0, 0, 0));
-        let bubble = self.style.look == Look::Bubble;
+
         for line in &shown {
             let place = Area::new(0, line.y, area.w, line.h);
             let drawn = !place.meet(changed).is_empty();
@@ -412,6 +441,7 @@ impl Paint {
             };
             let Some(row) = row else { continue };
             let Some(art) = &mut row.art else { continue };
+            let bubble = art.bubble;
             let level = line.level * 255 / STEPS;
             let part = Area::new(0, 0, area.w, line.h);
             if drawn {

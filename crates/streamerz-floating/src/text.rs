@@ -13,6 +13,7 @@ pub struct Text {
     cache: SwashCache,
     buffer: Buffer,
     system: bool,
+    pub family: String,
 }
 /// A word, shaped.
 #[derive(Clone)]
@@ -44,6 +45,7 @@ impl Text {
             cache: SwashCache::new(),
             buffer: Buffer::new_empty(Metrics::new(16., 22.)),
             system: false,
+            family: String::new(),
         }
     }
 
@@ -64,11 +66,15 @@ impl Text {
     }
 
     pub fn word(&mut self, text: &str, font: Font) -> Word {
-        if self.needs_system(text) {
+        if (!self.system && !self.family.is_empty()) || self.needs_system(text) {
             self.fonts.db_mut().load_system_fonts();
             self.system = true;
         }
-        let mut attrs = Attrs::new().family(Family::Name("Streamerz Sans"));
+        let mut attrs = Attrs::new().family(Family::Name(if self.family.is_empty() {
+            "Streamerz Sans"
+        } else {
+            &self.family
+        }));
         if font.bold {
             attrs = attrs.weight(Weight::BOLD);
         }

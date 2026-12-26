@@ -6,7 +6,7 @@ const MASKS: [i64; 16] = [3, 10, 9, 11, 2, 8, 1, 0, 4, 5, 6, 7, 12, 13, 14, 15];
 
 fn screens(e: &Engine) -> Vec<String> {
     let mut screens = vec![String::new()];
-    if let Some(live) = e.floating.borrow().as_ref() {
+    if let Some(live) = e.floating.borrow().get(CHAT) {
         screens.extend(
             live.info["screens"]
                 .as_array()
@@ -70,7 +70,10 @@ pub fn sections(e: &Engine) -> Vec<Value> {
     let about = if cfg!(windows) {
         String::new()
     } else if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && e.floating.borrow().as_ref().is_some_and(|l| l.info["backend"] == "x11")
+        && e.floating
+            .borrow()
+            .get(CHAT)
+            .is_some_and(|l| l.info["backend"] == "x11")
     {
         format!("{} {}", tr("floating.linux"), tr("floating.gnome"))
     } else {

@@ -1,0 +1,321 @@
+//! The saved list. Chat, the tray and older actions still address the same first window.
+use super::*;
+
+pub(super) const CHAT: &str = "chat";
+
+pub fn windows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Settings>, D::Error> {
+    use serde::de::Error;
+    let value = Value::deserialize(d)?;
+    let all: Vec<Settings> = match value {
+        Value::Null => return Ok(Vec::new()),
+        Value::Object(_) => vec![serde_json::from_value(value).map_err(D::Error::custom)?],
+        _ => serde_json::from_value(value).map_err(D::Error::custom)?,
+    };
+    for (n, s) in all.iter().enumerate() {
+        if s.id.is_empty()
+            || s.id.len() > 128
+            || all[..n]
+                .iter()
+                .any(|old| old.id == s.id || old.title().eq_ignore_ascii_case(s.title()))
+        {
+            return Err(D::Error::custom("Duplicate or missing floating window"));
+        }
+        s.validate(s).map_err(D::Error::custom)?;
+    }
+    Ok(all)
+}
+
+fn entries(list: &str) -> impl Iterator<Item = &str> {
+    list.split(',').map(str::trim).filter(|v| !v.is_empty())
+}
+
+impl Settings {
+    pub(super) fn title(&self) -> &str {
+        if self.name.is_empty() {
+            tr("floating.title")
+        } else {
+            &self.name
+        }
+    }
+    pub(super) fn validate(&self, previous: &Self) -> Result<(), String> {
+        let color = |s: &str| {
+            s.is_empty() || (s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|c| c.is_ascii_hexdigit()))
+        };
+        if self.id != previous.id
+            || self.name.len() > 128
+            || self.name.trim() != self.name
+            || (self.id != CHAT && self.name.is_empty())
+            || self.name.chars().any(char::is_control)
+            || !matches!(self.content.as_str(), "chat" | "events" | "text")
+            || (self.id == CHAT && self.content != "chat")
+            || [&self.kinds, &self.roles, &self.users, &self.words, &self.template]
+                .iter()
+                .any(|s| s.len() > 4096)
+            || self.font.len() > 128
+            || self.spacing > 64
+            || !color(&self.foreground)
+            || !color(&self.background)
+            || self.rules.len() > 128
+            || self.rules.iter().any(|(k, r)| {
+                k.len() > 128
+                    || r.template.len() > 4096
+                    || !color(&r.color)
+                    || r.seconds.is_some_and(|s| !(1..=300).contains(&s))
+                    || r.look
+                        .as_deref()
+                        .is_some_and(|l| !matches!(l, "default" | "bubble" | "compact"))
+            })
+        {
+            return Err(tr("floating.invalid").into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn matches(&self, line: &Value) -> bool {
+        let kind = line["kind"]
+            .as_str()
+            .unwrap_or(if line["event"].is_string() { "event" } else { "message" });
+        let user = line["user"].as_str().unwrap_or_default().trim_start_matches('@');
+        (self.content != "events" || kind != "message")
+            && (self.kinds.is_empty() || entries(&self.kinds).any(|k| k.eq_ignore_ascii_case(kind)))
+            && (self.users.is_empty()
+                || entries(&self.users).any(|u| user.eq_ignore_ascii_case(u.trim_start_matches('@'))))
+            && (self.roles.is_empty() || entries(&self.roles).any(|role| line[role] == true || line["role"] == role))
+            && (self.words.is_empty() || {
+                let text = format!(
+                    "{} {}",
+                    line["text"].as_str().unwrap_or_default(),
+                    line["event"].as_str().unwrap_or_default()
+                )
+                .to_lowercase();
+                entries(&self.words).any(|word| text.contains(&word.to_lowercase()))
+            })
+    }
+    fn rule(&self, line: &Value) -> Option<&Rule> {
+        self.rules.get(line["kind"].as_str().unwrap_or("message"))
+    }
+    pub(super) fn duration(&self, line: &Value) -> u32 {
+        self.rule(line).and_then(|r| r.seconds).unwrap_or(self.seconds)
+    }
+    pub(super) fn format(&self, line: &mut Value) {
+        let mut template = &self.template;
+        if let Some(rule) = self.rule(line) {
+            if !rule.template.is_empty() {
+                template = &rule.template;
+            }
+            if !rule.color.is_empty() {
+                line["foreground"] = json!(rule.color);
+            }
+            if let Some(look) = &rule.look {
+                line["look"] = json!(look);
+            }
+            if let Some(seconds) = rule.seconds {
+                line["seconds"] = seconds.into();
+            }
+        }
+        if !template.is_empty() {
+            let mut args = line["args"].as_object().cloned().unwrap_or_default();
+            if let Some(fields) = line.as_object() {
+                args.extend(
+                    fields
+                        .iter()
+                        .filter(|(_, v)| v.is_string() || v.is_number() || v.is_boolean())
+                        .map(|(k, v)| (k.clone(), v.clone())),
+                );
+            }
+            let text = crate::vars::expand(template, &args, &Default::default());
+            let mut formatted = json!({"text":text.chars().take(4096).collect::<String>(),"plain":true});
+            for key in ["platform", "userId", "msgId", "seconds", "look", "foreground"] {
+                if let Some(v) = line.get_mut(key) {
+                    formatted[key] = v.take();
+                }
+            }
+            *line = formatted;
+        }
+    }
+    pub(super) fn text(&self, e: &Engine) -> Value {
+        let text = crate::vars::expand(&self.template, &crate::model::Obj::new(), &e.config().globals);
+        json!({"line":{"text":text.chars().take(4096).collect::<String>(),"plain":true}})
+    }
+}
+
+pub(super) fn selected(e: &Engine, which: &str) -> Result<Settings, String> {
+    if which == CHAT {
+        return Ok(settings(e));
+    }
+    let c = e.config();
+    let all = &c.window.floating_windows;
+    all.iter()
+        .find(|s| s.id == which)
+        .or_else(|| all.iter().find(|s| s.title().eq_ignore_ascii_case(which)))
+        .cloned()
+        .ok_or_else(|| tr("floating.invalid").into())
+}
+
+fn report(e: &Engine, s: &Settings) -> Value {
+    json!({"settings":s,"name":s.title(),"window":e.floating.borrow().get(&s.id).map(|l|&l.info),"canExcludeCapture":cfg!(windows)})
+}
+
+fn store(e: &Rc<Engine>, s: &Settings) -> Result<(), String> {
+    if e.config()
+        .window
+        .floating_windows
+        .iter()
+        .any(|other| other.id != s.id && (other.title().eq_ignore_ascii_case(s.title()) || other.id == s.title()))
+        || (s.id != CHAT
+            && (s.title().eq_ignore_ascii_case(CHAT) || s.title().eq_ignore_ascii_case(tr("floating.title"))))
+    {
+        return Err(tr("floating.invalid").into());
+    }
+    e.change_window(|w| {
+        let all = &mut w.floating_windows;
+        if let Some(old) = all.iter_mut().find(|other| other.id == s.id) {
+            old.clone_from(s)
+        } else if s.id == CHAT {
+            all.insert(0, s.clone())
+        } else {
+            all.push(s.clone())
+        }
+        true
+    });
+    sync(e);
+    crate::host::changed();
+    Ok(())
+}
+
+pub(super) fn apply(e: &Rc<Engine>, before: &Settings, patch: &Value, notify: bool) -> Result<Value, String> {
+    let next = before.patch(patch)?;
+    if &next != before {
+        store(e, &next)?;
+        if notify
+            && next.id == CHAT
+            && (before.enabled != next.enabled || before.locked != next.locked || before.look != next.look)
+        {
+            let args = crate::model::Obj::from_iter([
+                ("floatingChatVisible".into(), next.enabled.into()),
+                ("floatingChatLocked".into(), next.locked.into()),
+                ("floatingChatLook".into(), next.look.clone().into()),
+            ]);
+            e.fire(
+                99882,
+                "Floating Chat Changed",
+                "Core/Overlays",
+                "overlays",
+                &args,
+                |_| true,
+            );
+        }
+    }
+    Ok(report(e, &next))
+}
+
+pub fn request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    let op = req["op"].as_str().unwrap_or("read");
+    if op == "list" {
+        let rows = e
+            .config()
+            .window
+            .floating_windows
+            .iter()
+            .map(|s| report(e, s))
+            .collect::<Vec<_>>();
+        return Ok(json!({"windows":rows}));
+    }
+    if matches!(op, "lockAll" | "hideAll" | "centerAll") {
+        e.change_window(|w| {
+            for s in &mut w.floating_windows {
+                match op {
+                    "lockAll" => s.locked = true,
+                    "hideAll" => s.enabled = false,
+                    _ => (s.x, s.y) = (65535, 65535),
+                }
+            }
+            !w.floating_windows.is_empty()
+        });
+        sync(e);
+        crate::host::changed();
+        return request(e, &json!({"op":"list"}));
+    }
+    let s = selected(e, req["window"].as_str().unwrap_or(CHAT))?;
+    let patch = match op {
+        "read" => return Ok(report(e, &s)),
+        "new" | "duplicate" => {
+            let mut new = if op == "duplicate" { s } else { Settings::default() };
+            new.id = crate::engine::uuid();
+            new.name = req["name"].as_str().unwrap_or_default().trim().into();
+            new.enabled = true;
+            new.locked = false;
+            new.key_code = 0;
+            if op == "duplicate" {
+                new.x = new.x.saturating_add(24).min(65535);
+                new.y = new.y.saturating_add(24).min(65535);
+            }
+            let next = new.patch(req.get("settings").filter(|v| !v.is_null()).unwrap_or(&json!({})))?;
+            store(e, &next)?;
+            return Ok(report(e, &next));
+        }
+        "delete" => {
+            e.change_window(|w| {
+                w.floating_windows.retain(|other| other.id != s.id);
+                true
+            });
+            sync(e);
+            crate::host::changed();
+            return Ok(json!({"deleted":s.id}));
+        }
+        "rename" => json!({"name":req["name"]}),
+        "show" | "hide" => json!({"enabled":op=="show"}),
+        "toggle" => json!({"enabled":!s.enabled}),
+        "toggleLock" => json!({"locked":!s.locked}),
+        "lock" | "unlock" => json!({"locked":op=="lock"}),
+        "center" => json!({"x":65535,"y":65535}),
+        "set" | "move" => req["settings"].clone(),
+        _ => return Err(tr("floating.invalid").into()),
+    };
+    apply(e, &s, &patch, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::tests::{engine, run};
+
+    #[test]
+    fn migrates_the_old_chat_and_keeps_each_window_separate() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            let old: crate::WindowState =
+                serde_json::from_value(json!({"floatingChat":{"x":232,"locked":true,"hidden":"sam"}})).unwrap();
+            e.change_window(|w| {
+                *w = old;
+                true
+            });
+            let ask = |v: Value| request(&e, &v).unwrap();
+            let gift = ask(
+                json!({"op":"new","name":"Gifts","settings":{"content":"events","kinds":"gift","twitch":false,"rules":{"gift":{"seconds":6,"template":"%user% x%repeatCount%"}}}}),
+            );
+            let id = &gift["settings"]["id"];
+            let s = selected(&e, "gifts").unwrap();
+            let mut line = json!({"platform":"tiktok","kind":"gift","user":"Kim","args":{"repeatCount":7}});
+            assert!(s.accepts(&line));
+            assert!(!s.accepts(&json!({"platform":"tiktok","kind":"follow"})));
+            s.format(&mut line);
+            assert_eq!(line["text"], "Kim x7");
+            assert_eq!(line["seconds"], 6);
+            ask(json!({"op":"duplicate","window":id,"name":"More"}));
+            assert!(request(&e, &json!({"op":"rename","window":id,"name":"more"})).is_err());
+            ask(json!({"op":"hide","window":"More"}));
+            assert!(selected(&e, "Gifts").unwrap().enabled);
+            let saved = json!(&e.config().window);
+            assert_eq!(saved["floatingWindows"][0]["x"], 232);
+            let next: crate::WindowState = serde_json::from_value(saved).unwrap();
+            assert_eq!(next.floating_windows[0].hidden, "sam");
+            assert!(next.floating_windows[0].locked);
+            assert!(!next.floating_windows[2].enabled);
+            ask(json!({"op":"delete","window":id}));
+            assert!(selected(&e, "Gifts").is_err());
+            assert_eq!(ask(json!({"op":"list"}))["windows"].as_array().unwrap().len(), 2);
+        });
+    }
+}

@@ -330,7 +330,7 @@ pub struct Engine {
     pub(crate) slobs: crate::slobs::Slobs,
     pub(crate) donations: RefCell<crate::donations::Live>,
     pub(crate) floating_allowed: std::cell::Cell<bool>,
-    pub(crate) floating: RefCell<Option<Box<crate::core::floating::Live>>>,
+    pub(crate) floating: RefCell<std::collections::HashMap<String, crate::core::floating::Live>>,
     pub(crate) hotkeys: RefCell<crate::hotkeys::Live>,
     pub(crate) live_wake: tokio::sync::Notify,
     /// A message was just sent to YouTube: its chat is read now, not after the wait between reads.

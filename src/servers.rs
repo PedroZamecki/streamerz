@@ -2492,7 +2492,7 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
             None => error(&id, "item: an object"),
         },
 
-        "StreamerzFloatingChat" if req["op"] == "shot" => match crate::core::floating::shot(e).await {
+        "StreamerzFloatingChat" if req["op"] == "shot" => match crate::core::floating::shot(e, req).await {
             Ok(v) => ok(&id, v),
             Err(err) => error(&id, &err),
         },
@@ -2693,7 +2693,7 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
     }
 }
 
-fn next_websocket_id() -> u64 {
+pub(crate) fn next_websocket_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)

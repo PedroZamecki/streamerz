@@ -1,6 +1,7 @@
 //! The floating view is another consumer of the bounded Chat feed. It owns no accounts.
 //! The only long-lived state when hidden is the user's saved choices.
 pub mod options;
+mod windows;
 use crate::{
     engine::{
         events::{self, EventQueue},
@@ -16,10 +17,26 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     time::timeout,
 };
+use windows::{apply, selected, CHAT};
+pub use windows::{request, windows};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
+    pub id: String,
+    name: String,
+    content: String,
+    kinds: String,
+    words: String,
+    roles: String,
+    users: String,
+    template: String,
+    font: String,
+    foreground: String,
+    background: String,
+    spacing: u32,
+    fade: bool,
+    rules: std::collections::BTreeMap<String, Rule>,
     pub enabled: bool,
     pub locked: bool,
     screen: String,
@@ -47,9 +64,31 @@ pub struct Settings {
     pub key_code: i64,
     pub modifier_mask: i64,
 }
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct Rule {
+    template: String,
+    seconds: Option<u32>,
+    color: String,
+    look: Option<String>,
+}
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            id: CHAT.into(),
+            name: String::new(),
+            content: "chat".into(),
+            kinds: String::new(),
+            words: String::new(),
+            roles: String::new(),
+            users: String::new(),
+            template: String::new(),
+            font: String::new(),
+            foreground: String::new(),
+            background: String::new(),
+            spacing: 0,
+            fade: true,
+            rules: Default::default(),
             enabled: false,
             locked: false,
             screen: String::new(),
@@ -114,6 +153,7 @@ impl Settings {
         if !cfg!(windows) && next.exclude_capture && patch.get("excludeCapture").is_some() {
             return Err(tr("floating.linux").into());
         }
+        next.validate(self)?;
         Ok(next)
     }
     /// What decides which lines come and with which pictures: once it changes, the ones on the screen come again.
@@ -122,6 +162,15 @@ impl Settings {
             [self.twitch, self.youtube, self.kick, self.tiktok, self.events],
             [self.hide_commands, self.hide_bots, self.badges, self.avatars],
             self.hidden.as_str(),
+            (
+                &self.content,
+                &self.kinds,
+                &self.users,
+                &self.words,
+                &self.roles,
+                &self.template,
+                &self.rules,
+            ),
         )
     }
     fn accepts(&self, line: &Value) -> bool {
@@ -135,6 +184,7 @@ impl Settings {
         let name = line["user"].as_str().unwrap_or_default().trim_start_matches('@');
         let is = |s: &str| name.eq_ignore_ascii_case(s.trim().trim_start_matches('@'));
         shown
+            && self.matches(line)
             && line["deleted"] != true
             && (self.events || (!line["event"].is_string() && !line["kind"].is_string()))
             && !(self.hide_commands
@@ -159,19 +209,23 @@ impl Settings {
 }
 
 pub struct Live {
+    listener: u64,
     _task: crate::emote_events::Abort,
     settings: watch::Sender<Settings>,
     shot: mpsc::Sender<oneshot::Sender<Value>>,
     info: Value,
 }
 pub fn settings(e: &Engine) -> Settings {
-    e.config().window.floating_chat.as_deref().cloned().unwrap_or_default()
-}
-fn report(e: &Engine) -> Value {
-    json!({"settings":settings(e),"window":e.floating.borrow().as_ref().map(|l|&l.info),"canExcludeCapture":cfg!(windows)})
+    e.config()
+        .window
+        .floating_windows
+        .iter()
+        .find(|s| s.id == CHAT)
+        .cloned()
+        .unwrap_or_default()
 }
 pub fn update(e: &Rc<Engine>, patch: &Value) -> Result<Value, String> {
-    apply(e, patch, true)
+    apply(e, &settings(e), patch, true)
 }
 pub fn action(e: &Rc<Engine>, code: u64, value: &str) -> Result<(), String> {
     let patch = match code {
@@ -183,35 +237,7 @@ pub fn action(e: &Rc<Engine>, code: u64, value: &str) -> Result<(), String> {
         _ => return Err(tr("floating.invalid").into()),
     };
     // A change made by an action must never run that action again.
-    apply(e, &patch, false).map(|_| ())
-}
-fn apply(e: &Rc<Engine>, patch: &Value, notify: bool) -> Result<Value, String> {
-    let before = settings(e);
-    let next = before.patch(patch)?;
-    if before != next {
-        e.change_window(|w| {
-            w.floating_chat = Some(Box::new(next.clone()));
-            true
-        });
-        sync(e);
-        if notify && (before.enabled != next.enabled || before.locked != next.locked || before.look != next.look) {
-            let args = crate::model::Obj::from_iter([
-                ("floatingChatVisible".into(), next.enabled.into()),
-                ("floatingChatLocked".into(), next.locked.into()),
-                ("floatingChatLook".into(), next.look.into()),
-            ]);
-            e.fire(
-                99882,
-                "Floating Chat Changed",
-                "Core/Overlays",
-                "overlays",
-                &args,
-                |_| true,
-            );
-        }
-        crate::host::changed();
-    }
-    Ok(report(e))
+    apply(e, &settings(e), &patch, false).map(|_| ())
 }
 pub fn toggle(e: &Rc<Engine>, lock: bool) {
     let s = settings(e);
@@ -224,18 +250,6 @@ pub fn toggle(e: &Rc<Engine>, lock: bool) {
         crate::warn(err)
     }
 }
-pub fn request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
-    match req["op"].as_str().unwrap_or("read") {
-        "read" => Ok(report(e)),
-        "show" | "hide" => update(e, &json!({"enabled":req["op"]=="show"})),
-        "lock" | "unlock" => update(e, &json!({"locked":req["op"]=="lock"})),
-        "center" => update(e, &json!({"x":65535,"y":65535})),
-        "set" | "move" => update(e, &req["settings"]),
-        _ => Err("Unknown floating chat operation".into()),
-    }
-}
-
-const LISTENER: u64 = u64::MAX - 123;
 const ERROR: &str = "chat.floating";
 
 /// Why there is no window although it is on.
@@ -249,14 +263,14 @@ enum Trouble {
     Display,
 }
 impl Trouble {
-    fn tell(self) {
+    fn tell(self, key: &str, name: &str) {
         let (about, then) = match self {
             Self::Closed => (tr("floating.retry"), tr("floating.retry_do")),
             Self::Denied => (tr("floating.denied"), tr("floating.denied_do")),
             Self::Display => (tr("floating.display"), tr("floating.display_do")),
         };
-        let error = crate::error::StreamerzError::new("floating_chat", tr("floating.title"), about, then);
-        crate::error::record_active(ERROR, error);
+        let error = crate::error::StreamerzError::new("floating_chat", name, about, then);
+        crate::error::record_active(key, error);
     }
 }
 pub fn sync(e: &Rc<Engine>) {
@@ -264,22 +278,50 @@ pub fn sync(e: &Rc<Engine>) {
     if !e.floating_allowed.get() {
         return;
     }
-    let enabled = e.config().window.floating_chat.as_ref().is_some_and(|s| s.enabled);
-    if !enabled {
-        if e.floating.borrow_mut().take().is_some() {
-            e.unlisten(LISTENER);
-            crate::error::clear_active(ERROR);
-            e.hotkeys_sync();
-        }
-        return;
-    }
-    e.hotkeys_sync();
-    let options = settings(e);
+    let config = e.config();
+    let windows = &config.window.floating_windows;
     let mut live = e.floating.borrow_mut();
-    if let Some(running) = live.as_ref() {
-        running.settings.send_replace(options);
-        return;
+    live.retain(|id, running| {
+        if windows
+            .iter()
+            .any(|s| s.enabled && s.id == *id && s.content == running.settings.borrow().content)
+        {
+            return true;
+        }
+        e.unlisten(running.listener);
+        crate::error::clear_active(&error_key(id));
+        false
+    });
+    for s in windows.iter().filter(|s| s.enabled) {
+        if let Some(running) = live.get(&s.id) {
+            running.settings.send_if_modified(|had| {
+                if had == s {
+                    return false;
+                }
+                had.clone_from(s);
+                true
+            });
+        } else {
+            live.insert(s.id.clone(), start(e, s.clone()));
+        }
     }
+    drop(live);
+    drop(config);
+    e.hotkeys_sync();
+}
+
+fn error_key(id: &str) -> String {
+    if id == CHAT {
+        ERROR.into()
+    } else {
+        format!("{ERROR}.{id}")
+    }
+}
+
+fn start(e: &Rc<Engine>, options: Settings) -> Live {
+    let listener = crate::servers::next_websocket_id();
+    let id = options.id.clone();
+    let key = error_key(&id);
     let (settings, mut changes) = watch::channel(options);
     let (shot, mut shots) = mpsc::channel(1);
     let engine = e.clone();
@@ -287,15 +329,22 @@ pub fn sync(e: &Rc<Engine>) {
         let mut retries = 0;
         let mut recent = Recent::default();
         // From here on it hears everything, whether its window is there or not.
-        let mut queue = listen(&engine);
-        for (age, line) in engine.chat_since(u64::from(changes.borrow().seconds) * 1000) {
-            recent.add(crate::fmt::now_ms().saturating_sub(age), line);
+        let mut queue = listen(&engine, listener, &changes.borrow());
+        if changes.borrow().content == "chat" {
+            for (age, line) in engine.chat_since(u64::from(changes.borrow().seconds) * 1000) {
+                recent.add(crate::fmt::now_ms().saturating_sub(age), line);
+            }
         }
         loop {
             let start = std::time::Instant::now();
             let result = session(&engine, &mut changes, &mut shots, &queue, &mut recent).await;
-            if let Some(live) = engine.floating.borrow_mut().as_mut() {
-                live.info = Value::Null
+            if let Some(live) = engine.floating.borrow_mut().get_mut(&id) {
+                live.info = if result.is_ok() {
+                    json!({"stopped":true})
+                } else {
+                    Value::Null
+                };
+                crate::host::changed();
             }
             if changes.has_changed().is_err() {
                 // It was turned off, from here or by its own X. This task is about to end: nothing went wrong.
@@ -304,15 +353,15 @@ pub fn sync(e: &Rc<Engine>) {
             let reason = match result {
                 Err(reason) => reason,
                 Ok(trouble) => {
-                    trouble.tell();
-                    engine.unlisten(LISTENER);
+                    trouble.tell(&key, changes.borrow().title());
+                    engine.unlisten(listener);
                     // Starting the same window again cannot fix a missing protocol or denied policy.
                     while changes.changed().await.is_ok() {
                         if trouble != Trouble::Denied || !changes.borrow().exclude_capture {
                             break;
                         }
                     }
-                    queue = listen(&engine);
+                    queue = listen(&engine, listener, &changes.borrow());
                     continue;
                 }
             };
@@ -322,30 +371,38 @@ pub fn sync(e: &Rc<Engine>) {
             // Once, it is just opened again. Only when it keeps closing is there something to tell.
             crate::warn(format!("Floating chat stopped and is opened again: {reason}"));
             if retries == 1 {
-                Trouble::Closed.tell();
+                Trouble::Closed.tell(&key, changes.borrow().title());
             }
             let wait = crate::http::reconnect_delay(&mut retries, 60);
-            away(&engine, &mut changes, &mut queue, &mut recent, wait).await;
+            away(&engine, listener, &mut changes, &mut queue, &mut recent, wait).await;
         }
     });
-    *live = Some(Box::new(Live {
+    Live {
+        listener,
         _task: crate::emote_events::Abort(task),
         settings,
         shot,
         info: Value::Null,
-    }));
+    }
 }
 
-fn listen(e: &Engine) -> Rc<EventQueue> {
+fn listen(e: &Engine, listener: u64, s: &Settings) -> Rc<EventQueue> {
     let queue = Rc::new(EventQueue::default());
     let mut subs = events::Subs::new();
-    events::update(&mut subs, &json!({"Chat":["Line","Alert","Removed"]}), true);
-    e.listen_external(LISTENER, &subs, &queue);
+    let wanted = match s.content.as_str() {
+        "events" => json!({"Chat":["Alert","Removed"]}),
+        "text" => json!({"Misc":["GlobalVariableCreated","GlobalVariableUpdated","GlobalVariableDeleted"]}),
+        "chat" => json!({"Chat":["Line","Alert","Removed"]}),
+        _ => Value::Null,
+    };
+    events::update(&mut subs, &wanted, true);
+    e.listen_external(listener, &subs, &queue);
     queue
 }
 /// The window is gone for `wait`, or until a setting changes. What is said meanwhile is kept for the next one.
 async fn away(
     e: &Engine,
+    listener: u64,
     changes: &mut watch::Receiver<Settings>,
     queue: &mut Rc<EventQueue>,
     recent: &mut Recent,
@@ -356,7 +413,7 @@ async fn away(
     loop {
         tokio::select! {
             biased;
-            _=queue.overloaded()=>*queue=listen(e),
+            _=queue.overloaded()=>*queue=listen(e, listener, &changes.borrow()),
             _=&mut wait=>return,
             _=changes.changed()=>return,
             event=queue.front()=>{
@@ -482,7 +539,7 @@ fn style(e: &Engine) -> Value {
 fn config(s: &Settings, style: &Value) -> Value {
     let mut all = style.clone();
     all["settings"] = json!(s);
-    all["title"] = tr("floating.title").into();
+    all["title"] = s.title().into();
     all["lockLabel"] = tr("floating.lock").into();
     // Shown while it is unlocked and nobody wrote yet: how it will look, and what to do.
     if !s.locked {
@@ -499,9 +556,10 @@ fn config(s: &Settings, style: &Value) -> Value {
 }
 /// A line as the window gets it, or nothing when it is hidden there.
 fn ready(e: &Engine, s: &Settings, mut line: Value, missing: &mut std::collections::HashSet<String>) -> Option<Value> {
-    if !s.accepts(&line) || (s.hide_bots && bot(e, &line)) {
+    if s.content == "text" || !s.accepts(&line) || (s.hide_bots && bot(e, &line)) {
         return None;
     }
+    s.format(&mut line);
     pictures(&mut line, s, missing);
     if let Some(line) = line.as_object_mut() {
         line.remove("args");
@@ -515,6 +573,7 @@ async fn session(
     queue: &EventQueue,
     recent: &mut Recent,
 ) -> Result<Trouble, Failure> {
+    let mut opts = changes.borrow_and_update().clone();
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
@@ -526,7 +585,6 @@ async fn session(
         .spawn()?;
     let mut pipe = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut opts = changes.borrow_and_update().clone();
     let mut look = style(e);
     write(&mut pipe, config(&opts, &look)).await?;
     let mut missing = std::collections::HashSet::<String>::new();
@@ -538,10 +596,13 @@ async fn session(
     loop {
         if std::mem::take(&mut again) {
             write(&mut pipe, json!({"clear":true})).await?;
+            if opts.content == "text" {
+                write(&mut pipe, opts.text(e)).await?;
+            }
             let now = crate::fmt::now_ms();
             for (at, line) in &recent.0 {
                 let age = now.saturating_sub(*at);
-                if age >= u64::from(opts.seconds) * 1000 {
+                if age >= u64::from(opts.duration(line)) * 1000 {
                     continue;
                 }
                 if let Some(line) = ready(e, &opts, line.clone(), &mut missing) {
@@ -560,12 +621,12 @@ async fn session(
                 }
                 if v["backend"].is_string(){
                     if pending.is_none(){deadline=None}
-                    if let Some(live)=e.floating.borrow_mut().as_mut(){live.info=v}
-                    crate::error::clear_active(ERROR);
+                    if let Some(live)=e.floating.borrow_mut().get_mut(&opts.id){live.info=v}
+                    crate::error::clear_active(&error_key(&opts.id));
                     crate::host::changed();
-                }else if v["move"].is_object(){update(e,&v["move"])?;}
-                else if v["lock"]==true{update(e,&json!({"locked":true}))?;}
-                else if v["hide"]==true{update(e,&json!({"enabled":false}))?;}
+                }else if v["move"].is_object(){apply(e,&selected(e,&opts.id)?,&v["move"],true)?;}
+                else if v["lock"]==true{apply(e,&selected(e,&opts.id)?,&json!({"locked":true}),true)?;}
+                else if v["hide"]==true{apply(e,&selected(e,&opts.id)?,&json!({"enabled":false}),true)?;}
                 else if let Some(shot)=v.get("shot"){
                     if let Some(tx)=pending.take(){let _=tx.send(shot.clone());deadline=None;}
                 }
@@ -601,6 +662,11 @@ async fn session(
                 if !files.is_empty(){write(&mut pipe,json!({"files":files})).await?;}
             }
             event=queue.front()=>{
+                if opts.content=="text" {
+                    queue.sent();
+                    again=true;
+                    continue;
+                }
                 let heard=recent.hear(&event);
                 queue.sent();
                 let Some((removed,line))=heard else {continue};
@@ -616,12 +682,12 @@ async fn session(
     }
 }
 
-pub async fn shot(e: &Rc<Engine>) -> Result<Value, String> {
+pub async fn shot(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let (tx, rx) = oneshot::channel();
     e.floating
         .borrow()
-        .as_ref()
-        .ok_or("Floating chat is off")?
+        .get(&selected(e, req["window"].as_str().unwrap_or(CHAT))?.id)
+        .ok_or("Floating window is off")?
         .shot
         .try_send(tx)
         .map_err(|_| "Floating chat is busy")?;
@@ -647,15 +713,15 @@ mod tests {
             let e = engine(json!({"actions":[]}));
             e.floating_allowed.set(true);
             sync(&e);
-            assert!(e.floating.borrow().is_none());
-            assert!(e.config().window.floating_chat.is_none());
+            assert!(e.floating.borrow().is_empty());
+            assert!(e.config().window.floating_windows.is_empty());
             for event in ["Line", "Alert", "Removed"] {
                 assert!(!e.listening("Chat", event))
             }
-            assert!(shot(&e).await.is_err());
+            assert!(shot(&e, &Value::Null).await.is_err());
             assert!(update(&e, &json!({"enabled":true,"seconds":301})).is_err());
-            assert!(e.floating.borrow().is_none());
-            assert!(e.config().window.floating_chat.is_none());
+            assert!(e.floating.borrow().is_empty());
+            assert!(e.config().window.floating_windows.is_empty());
         });
     }
 
@@ -699,7 +765,7 @@ mod tests {
     fn floating_chat_says_what_to_do_and_forgets_it_once_off() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for trouble in [Trouble::Closed, Trouble::Denied, Trouble::Display] {
-            trouble.tell();
+            trouble.tell(ERROR, tr("floating.title"));
             let told = crate::error::active_list();
             let told = told
                 .iter()
@@ -736,11 +802,18 @@ mod tests {
         run(async {
             let e = engine(json!({"actions":[]}));
             let (_change, mut changes) = watch::channel(Settings::default());
-            let (mut queue, mut recent) = (listen(&e), Recent::default());
+            let (mut queue, mut recent) = (listen(&e, 123, &Settings::default()), Recent::default());
             let say = |id: &str| e.emit("Chat", "Line", || json!({"platform":"twitch","msgId":id}));
             say("before");
             {
-                let gone = away(&e, &mut changes, &mut queue, &mut recent, Duration::from_millis(80));
+                let gone = away(
+                    &e,
+                    123,
+                    &mut changes,
+                    &mut queue,
+                    &mut recent,
+                    Duration::from_millis(80),
+                );
                 let talk = async {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     say("meanwhile");
@@ -755,9 +828,25 @@ mod tests {
             for n in 0..5000 {
                 say(&n.to_string());
             }
-            away(&e, &mut changes, &mut queue, &mut recent, Duration::from_millis(20)).await;
+            away(
+                &e,
+                123,
+                &mut changes,
+                &mut queue,
+                &mut recent,
+                Duration::from_millis(20),
+            )
+            .await;
             say("after");
-            away(&e, &mut changes, &mut queue, &mut recent, Duration::from_millis(20)).await;
+            away(
+                &e,
+                123,
+                &mut changes,
+                &mut queue,
+                &mut recent,
+                Duration::from_millis(20),
+            )
+            .await;
             assert_eq!(recent.0.back().unwrap().1["msgId"], "after");
         });
     }
@@ -788,7 +877,7 @@ mod tests {
             assert!(crate::mcp::validate_arguments("floating_chat", &json!({"op":"bad"})).is_err());
             let result = request(&e, &args).unwrap();
             assert_eq!(result["settings"]["keyCode"], 76);
-            assert!(e.floating.borrow().is_none(), "an offline scenario created a window");
+            assert!(e.floating.borrow().is_empty(), "an offline scenario created a window");
             e.fire_hotkey(76, 3);
             assert!(settings(&e).locked);
             for patch in [
@@ -804,7 +893,7 @@ mod tests {
             }
             let saved = serde_json::to_vec(&e.config().window).unwrap();
             let w: crate::WindowState = serde_json::from_slice(&saved).unwrap();
-            assert_eq!(w.floating_chat.as_deref(), Some(&settings(&e)));
+            assert_eq!(w.floating_windows.first(), Some(&settings(&e)));
             action(&e, 99884, "unlock").unwrap();
             action(&e, 99885, "bubble").unwrap();
             action(&e, 99883, "").unwrap();
