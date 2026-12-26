@@ -1483,22 +1483,11 @@ thread_local! {
     static ACTIVE_DRAFT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static NEXT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
     static THUMBNAILS: std::cell::RefCell<BTreeMap<String, Vec<u8>>> = const { std::cell::RefCell::new(BTreeMap::new()) };
-    static PENDING_HANDOFF: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Returns the latest pending handoff payload built by [`customize_overlay_with_ai`], if any.
-pub fn pending_ai_handoff() -> Option<Value> {
-    PENDING_HANDOFF.with_borrow(|slot| slot.clone())
-}
-
-/// Takes and clears the pending handoff payload built by [`customize_overlay_with_ai`].
-pub fn take_ai_handoff() -> Option<Value> {
-    PENDING_HANDOFF.with_borrow_mut(|slot| slot.take())
 }
 
 /// Core handoff hook for the generator's MCP customization action (also callable with an
-/// installed overlay row ID or group name). Produces the safe `Brief` and editable starter prompt,
-/// stores the pending handoff, and publishes an `OverlayGenerator.CustomizeWithAi` engine event.
+/// installed overlay row ID or group name). Produces the safe `Brief` and editable starter prompt, and
+/// publishes an `OverlayGenerator.CustomizeWithAi` engine event.
 pub fn customize_overlay_with_ai(engine: &Rc<Engine>, id: &str) -> Result<Value, String> {
     let clean = id.trim();
     let draft = DRAFTS.with_borrow(|m| m.get(clean).cloned());
@@ -1570,7 +1559,6 @@ pub fn customize_overlay_with_ai(engine: &Rc<Engine>, id: &str) -> Result<Value,
         "prompt": prompt,
         "obsLayoutAvailable": false,
     });
-    PENDING_HANDOFF.with_borrow_mut(|slot| *slot = Some(payload.clone()));
     engine.emit("OverlayGenerator", "CustomizeWithAi", || payload.clone());
     let mut out = action_ok("done", rev, None, Some(entity_id));
     out["brief"] = payload["brief"].clone();
@@ -3061,9 +3049,6 @@ mod tests {
             let handoff = customize_overlay_with_ai(&e, &saved_id).unwrap();
             assert_eq!(handoff["state"], "done");
             assert_eq!(handoff["intent"]["op"], "ask");
-            assert!(pending_ai_handoff().is_some());
-            assert!(take_ai_handoff().is_some());
-            assert!(pending_ai_handoff().is_none());
             let _ = crate::core::ai_assistant::set_enabled(&e, false);
         });
     }

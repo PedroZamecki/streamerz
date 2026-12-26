@@ -6,7 +6,12 @@
 //! the engine already holds and a few known local files (OBS's and Pear Desktop's own settings).
 //! Passwords found in those files never leave this module.
 
-use crate::{agents::Places, engine::Engine, model::Obj, Config};
+use crate::{
+    agents::Places,
+    engine::Engine,
+    model::{s, Obj},
+    Config,
+};
 use serde_json::{json, Value};
 #[cfg(test)]
 use std::path::Path;
@@ -55,10 +60,6 @@ fn fixes(mut item: Value, ui: Value, mcp: Value) -> Value {
         item["mcpFix"] = mcp;
     }
     item
-}
-
-fn s<'a>(o: &'a Obj, key: &str) -> &'a str {
-    o.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
 fn on(o: &Obj, key: &str) -> bool {
@@ -453,11 +454,7 @@ pub fn doctor(engine: &Rc<Engine>, scope: &str, selected: &[String]) -> Result<V
     if !SCOPES.contains(&scope) {
         return Err(format!("scope: one of {}", SCOPES.join(", ")));
     }
-    let server = crate::agents::Server::this(crate::core::read::mcp_url(
-        &engine.config().websockets.address,
-        engine.config().websockets.port.into(),
-        &engine.config().websockets.endpoint,
-    ));
+    let server = crate::agents::Server::this(crate::core::read::own_mcp_url(&engine.config()));
     let agents = if matches!(scope, "all" | "agents") {
         crate::agents::found(&Places::here(), &server)
     } else {
@@ -912,11 +909,7 @@ pub fn setup_overview(engine: &Rc<Engine>) -> Value {
     let places = Places::here();
     let (server, workspace, setup_completed, servers, stream_apps, integrations, counts) = {
         let c = engine.config();
-        let server = crate::agents::Server::this(crate::core::read::mcp_url(
-            &c.websockets.address,
-            c.websockets.port.into(),
-            &c.websockets.endpoint,
-        ));
+        let server = crate::agents::Server::this(crate::core::read::own_mcp_url(&c));
         let overlays = overlay_groups(&c);
         let setup_completed = c.setup_completed;
         let servers = json!({

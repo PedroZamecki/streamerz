@@ -22,6 +22,7 @@
 //! asked: this page opens no connection by itself. The study behind it is `docs/STREAM-PAGE.md`.
 
 use super::accounts::same_account as same;
+use super::view::{button, buttons, state};
 use crate::oauth::token_ready;
 use crate::{
     automation::schema::{F, W},
@@ -725,7 +726,7 @@ fn find_kick_category_id(data: &Value, name: &str) -> Option<u64> {
 /// words, when there is something to say (a clip's link).
 async fn run(e: &Rc<Engine>, platform: usize, job: &Job, youtube_id: &str) -> Result<String, String> {
     let who = || vec![("broadcaster_id", "{broadcaster_id}")];
-    let off = || seen().access.why[platform].clone();
+    let off = || SEEN.with_borrow(|s| s.access.why[platform].clone());
     match (platform, job) {
         (TWITCH, Job::Twitch { category, body }) => {
             let twitch = e.twitch().ok_or_else(off)?;
@@ -816,7 +817,7 @@ async fn run(e: &Rc<Engine>, platform: usize, job: &Job, youtube_id: &str) -> Re
                 kick.api("PATCH", "/channels", Some(Value::Object(patch))).await?;
             }
             // Off air Kick keeps it for the next live but says it back only then: remember it.
-            if seen().info[KICK].live != Some(true) && (title.is_some() || category.is_some()) {
+            if SEEN.with_borrow(|s| s.info[KICK].live != Some(true)) && (title.is_some() || category.is_some()) {
                 KICK_NEXT.with_borrow_mut(|next| {
                     let (old_title, old_category) = next.take().unwrap_or_default();
                     *next = Some((
@@ -1489,24 +1490,52 @@ async fn look_obs(e: &Rc<Engine>) -> (Vec<ObsState>, Vec<(String, crate::core::o
             .collect()
     };
     let prefs = e.config().obs_output_prefs.clone();
-    let mut out = Vec::with_capacity(targets.len());
-    let mut inventories = Vec::with_capacity(targets.len());
-    for (id, name) in targets {
-        let conn_id = id.as_deref().unwrap_or("default");
-        if let Ok(mut inv) = crate::core::outputs::discover(obs.as_ref(), conn_id).await {
-            crate::core::outputs::apply_prefs(&mut inv, &prefs);
-            crate::core::outputs::seen_outputs(e, conn_id, &inv);
-            inventories.push((name.clone(), inv));
+    let results = futures_util::future::join_all(targets.into_iter().map(|(id, name)| {
+        let obs = obs.clone();
+        async move {
+            let conn_id = id.as_deref().unwrap_or("default");
+            let found = crate::core::outputs::discover(obs.as_ref(), conn_id).await;
+            let fallback = if found.is_err() && id.is_none() {
+                obs.send_request(None, "GetStreamStatus", json!({})).await.ok()
+            } else {
+                None
+            };
+            (id, name, found, fallback)
         }
-        if let Ok(status) = obs.send_request(id.as_deref(), "GetStreamStatus", json!({})).await {
-            out.push(ObsState {
-                name,
-                streaming: status["outputActive"].as_bool() == Some(true),
-                reconnecting: status["outputReconnecting"].as_bool() == Some(true),
-                congestion: status["outputCongestion"].as_f64().unwrap_or(0.0),
-                skipped_frames: status["outputSkippedFrames"].as_u64().unwrap_or(0),
-                total_frames: status["outputTotalFrames"].as_u64().unwrap_or(0),
-            });
+    }))
+    .await;
+    let mut out = Vec::with_capacity(results.len());
+    let mut inventories = Vec::with_capacity(results.len());
+    for (id, name, found, fallback) in results {
+        let conn_id = id.as_deref().unwrap_or("default");
+        match found {
+            Ok(mut inv) => {
+                if let Some(st) = inv.stream_status {
+                    out.push(ObsState {
+                        name: name.clone(),
+                        streaming: st.active,
+                        reconnecting: st.reconnecting,
+                        congestion: st.congestion,
+                        skipped_frames: st.skipped_frames,
+                        total_frames: st.total_frames,
+                    });
+                }
+                crate::core::outputs::apply_prefs(&mut inv, &prefs);
+                crate::core::outputs::seen_outputs(e, conn_id, &inv);
+                inventories.push((name, inv));
+            }
+            Err(_) => {
+                if let Some(status) = fallback {
+                    out.push(ObsState {
+                        name,
+                        streaming: status["outputActive"].as_bool() == Some(true),
+                        reconnecting: status["outputReconnecting"].as_bool() == Some(true),
+                        congestion: status["outputCongestion"].as_f64().unwrap_or(0.0),
+                        skipped_frames: status["outputSkippedFrames"].as_u64().unwrap_or(0),
+                        total_frames: status["outputTotalFrames"].as_u64().unwrap_or(0),
+                    });
+                }
+            }
         }
     }
     (out, inventories)
@@ -1788,7 +1817,7 @@ pub fn tiktok_paused(paused: bool) {
 /// OBS connected, disconnected, or changed stream state: refresh OBS status next time the page reads.
 pub fn obs_changed() {
     ASKED.set(None);
-    if seen().received > 0 {
+    if SEEN.with_borrow(|s| s.received > 0) {
         crate::host::changed();
     }
 }
@@ -2080,9 +2109,6 @@ pub fn read_request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Strin
 
 // The page
 
-fn button(id: &str, label: &str, icon: &str) -> Value {
-    json!({"id": id, "label": label, "icon": icon})
-}
 /// A button that opens a form; off with the reason on hover when it can't run.
 fn form_button(id: &str, kind: &str, label: &str, icon: &str, why: &str) -> Value {
     let mut button = button(id, label, icon);
@@ -2095,12 +2121,6 @@ fn off_unless(mut button: Value, why: &str) -> Value {
         button["tooltip"] = why.into();
     }
     button
-}
-fn buttons(list: Vec<Value>) -> Value {
-    json!({"type": "buttons", "buttons": list})
-}
-fn state(health: &str, text: &str) -> Value {
-    json!({"health": health, "text": text})
 }
 /// Why nothing that takes this can run: busy, else the first platform's reason (off air, for what
 /// needs a live), else "".
@@ -3128,7 +3148,7 @@ pub(super) fn form_json(
     item: Value,
     notes: Vec<String>,
 ) -> Value {
-    let object = item.as_object().cloned().unwrap_or_default();
+    let object = item.as_object();
     let fields: Vec<Value> = fields
         .iter()
         .map(|(&(key, label, ref widget), off)| {
@@ -3164,7 +3184,7 @@ pub(super) fn form_json(
                 _ => label,
             };
             let mut field = json!({"key": key, "label": label, "widget": widget, "holds": widget.about(),
-                "value": crate::automation::edits::shown(widget, object.get(key))});
+                "value": crate::automation::edits::shown(widget, object.and_then(|o| o.get(key)))});
             if let W::Pick(options) = widget {
                 field["widget"]["options"] = json!(options);
             }
@@ -3258,7 +3278,7 @@ pub(super) fn setup_form(engine: &Engine) -> Result<Value, String> {
         .map(|a| a.channel_id.as_str())
         .filter(|id| !id.is_empty())
         .unwrap_or(&config.youtube.channel_id);
-    super::stream_studio::youtube_setup_form(channel, &seen().info[YOUTUBE].stream_inputs)
+    SEEN.with_borrow(|s| super::stream_studio::youtube_setup_form(channel, &s.info[YOUTUBE].stream_inputs))
 }
 
 /// The form for one of the page's kinds, filled with what the platforms say now.
@@ -5169,14 +5189,6 @@ mod tests {
                     })
                 })
             }
-            fn send_batch<'a>(
-                &'a self,
-                _: Option<&'a str>,
-                _: bool,
-                _: Vec<Value>,
-            ) -> crate::ports::Fut<'a, Result<Vec<Value>, String>> {
-                unreachable!()
-            }
             fn is_connected(&self, _: Option<&str>) -> bool {
                 true
             }
@@ -5915,8 +5927,7 @@ mod tests {
                 required: true,
                 key: id.into(),
             }],
-            canvases: Vec::new(),
-            capabilities: Vec::new(),
+            ..crate::core::outputs::Inventory::default()
         };
         s.obs_inventories = vec![
             ("Studio A".into(), inv("a", "obs:a", "kick", "user")),
@@ -5949,6 +5960,40 @@ mod tests {
             assert!(seen().trouble, "disconnected OBS error must surface in status note");
             assert!(!seen().note.is_empty());
             assert!(!seen().busy);
+        });
+    }
+
+    #[test]
+    fn look_obs_reads_stream_status_once_per_connection() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let config: crate::Config = serde_json::from_value(json!({
+                "obs": {"connections": [{"id": "obs-main", "name": "Main OBS"}]}
+            }))
+            .unwrap();
+            let engine = Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
+            let obs = Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            obs.answer(
+                "GetStreamStatus",
+                json!({
+                    "outputActive": true,
+                    "outputReconnecting": false,
+                    "outputCongestion": 0.1,
+                    "outputSkippedFrames": 3,
+                    "outputTotalFrames": 1000
+                }),
+            );
+            engine.set_obs(obs.clone());
+
+            let (states, inventories) = look_obs(&engine).await;
+            assert_eq!(obs.requests("GetStreamStatus").len(), 1);
+            assert_eq!(states.len(), 1);
+            assert_eq!(inventories.len(), 1);
+            assert!(states[0].streaming);
+            assert_eq!(states[0].skipped_frames, 3);
+            assert_eq!(states[0].total_frames, 1000);
+            crate::core::outputs::forget_streaming("obs-main");
         });
     }
 

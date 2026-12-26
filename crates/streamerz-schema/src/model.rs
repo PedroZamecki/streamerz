@@ -13,6 +13,11 @@ use std::sync::Arc;
 /// depend on their `type` (see types.rs).
 pub type Obj = Map<String, Value>;
 
+/// A text of an object, empty when it has none.
+pub fn s<'a>(o: &'a Obj, key: &str) -> &'a str {
+    o.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
 /// Streamer.bot's `data/actions.json`.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -151,15 +156,6 @@ pub fn from_json<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, String> 
     serde_json::from_slice(b.strip_prefix(BOM).unwrap_or(b)).map_err(|e| e.to_string())
 }
 
-pub fn read_actions(b: &[u8]) -> Result<ActionsFile, String> {
-    from_json(b)
-}
-
-/// actions.json as Streamer.bot writes it: BOM, then compact JSON.
-pub fn write_actions(a: &ActionsFile) -> Vec<u8> {
-    [BOM, &to_json(a, false)].concat()
-}
-
 /// An import string's JSON (as Streamer.bot wrote it).
 pub fn unpack(s: &str) -> Result<Vec<u8>, String> {
     let raw = base64::engine::general_purpose::STANDARD
@@ -222,6 +218,15 @@ mod tests {
             assert!(s.starts_with("U0JBRR+LCAAAAAAABA"), "{f}: {s}"); // "SBAE", .NET's gzip header
             round_trip_export(&s);
         }
+    }
+
+    fn read_actions(b: &[u8]) -> Result<ActionsFile, String> {
+        from_json(b)
+    }
+
+    /// actions.json as Streamer.bot writes it: BOM, then compact JSON.
+    fn write_actions(a: &ActionsFile) -> Vec<u8> {
+        [BOM, &to_json(a, false)].concat()
     }
 
     #[test]

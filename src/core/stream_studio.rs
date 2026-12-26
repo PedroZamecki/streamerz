@@ -1994,8 +1994,7 @@ mod tests {
                     true,
                 ),
             ],
-            canvases: vec![],
-            capabilities: vec![],
+            ..Inventory::default()
         };
         let ctx = StreamContext {
             received: 1,
@@ -2080,8 +2079,7 @@ mod tests {
                     Some(false),
                     true,
                 )],
-                canvases: vec![],
-                capabilities: vec![],
+                ..Inventory::default()
             };
             let ctx = StreamContext {
                 received: 1,

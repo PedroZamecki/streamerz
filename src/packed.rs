@@ -15,6 +15,23 @@ impl Packed {
         Packed(String::from_utf8(text).unwrap_or_default().into())
     }
 
+    /// Whether these fields are the ones kept, in the same order: told without writing them down.
+    pub fn is<'a>(&self, fields: impl IntoIterator<Item = (&'a String, &'a Value)>) -> bool {
+        struct Left<'a>(&'a [u8]);
+        impl std::io::Write for Left<'_> {
+            fn write(&mut self, part: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.strip_prefix(part).ok_or(std::io::ErrorKind::InvalidData)?;
+                Ok(part.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut left = Left(self.0.as_bytes());
+        let told = serde_json::Serializer::new(&mut left).collect_map(fields).is_ok();
+        told && left.0.is_empty()
+    }
+
     pub fn read(&self) -> Obj {
         serde_json::from_str(&self.0).unwrap_or_default()
     }
@@ -38,6 +55,11 @@ mod tests {
         let kept = Packed::new(was);
         assert_eq!(&kept.read(), was);
         assert!(kept.read().keys().eq(was.keys()), "in the same order");
+        assert!(kept.is(was));
+        assert!(!kept.is(was.iter().skip(1)) && !kept.is(was.iter().take(3)));
+        let mut other = was.clone();
+        other.insert("int".into(), 2.into());
+        assert!(!kept.is(&other));
         assert_eq!(kept.get("whole"), Some(json!(1.0)));
         assert_eq!(kept.get("x"), None, "a field of a field isn't one of its own");
         assert_eq!(kept.get("nope"), None);

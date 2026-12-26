@@ -7,7 +7,7 @@
 use crate::commands::Chat;
 use crate::engine::Engine;
 use crate::model::Obj;
-use crate::runner::{ask, ConnectionCommand, Handle, ReplyErrors};
+use crate::runner::{ask, signed_out, ConnectionCommand, Handle, ReplyErrors};
 use crate::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -109,7 +109,6 @@ pub const T_YT_MEMBER_MILESTONE: u32 = 4009;
 pub const T_YT_SPONSOR_ONLY_STARTED: u32 = 4010;
 pub const T_YT_SPONSOR_ONLY_ENDED: u32 = 4011;
 pub const T_YT_STATISTICS_UPDATED: u32 = 4012;
-pub const T_YT_BROADCAST_UPDATED: u32 = 4013;
 pub const T_YT_MEMBERSHIP_GIFT: u32 = 4014;
 pub const T_YT_GIFT_MEMBERSHIP_RECEIVED: u32 = 4015;
 pub const T_YT_FIRST_WORDS: u32 = 4016;
@@ -117,8 +116,6 @@ pub const T_YT_PRESENT_VIEWERS: u32 = 4017;
 pub const T_YT_NEW_SUBSCRIBER: u32 = 4018;
 pub const T_YT_BROADCAST_MONITORING_STARTED: u32 = 4019;
 pub const T_YT_BROADCAST_MONITORING_ENDED: u32 = 4020;
-pub const T_YT_BROADCAST_ADDED: u32 = 4021;
-pub const T_YT_BROADCAST_REMOVED: u32 = 4022;
 pub const T_YT_SEVENTV_EMOTE_ADDED: u32 = 4023;
 pub const T_YT_SEVENTV_EMOTE_REMOVED: u32 = 4024;
 pub const T_YT_BTTV_EMOTE_ADDED: u32 = 4025;
@@ -127,10 +124,8 @@ pub const T_YT_POLL_CLOSED: u32 = 4027;
 pub const T_YT_POLL_STARTED: u32 = 4028;
 pub const T_YT_POLL_UPDATED: u32 = 4029;
 pub const T_YT_JEWELS_GIFTED: u32 = 4030;
-pub const T_YT_USER_TIMEDOUT: u32 = 4031;
 
 pub const YOUTUBE_API_BASE: &str = "https://www.googleapis.com/youtube/v3";
-pub const YOUTUBE_INNERTUBE_URL: &str = "https://www.youtube.com/youtubei/v1/live_chat/get_live_chat";
 
 pub const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
@@ -157,14 +152,7 @@ pub async fn public_profile(channel: &str) -> (Option<String>, Option<String>, O
         return (None, None, None);
     }
     let path = channel_path(clean);
-    // The cookie keeps the consent page out of the way.
-    let headers = [
-        ("Accept-Language".to_string(), "en".to_string()),
-        ("Cookie".to_string(), "SOCS=CAI; CONSENT=YES+1".to_string()),
-        ("User-Agent".to_string(), UA.to_string()),
-    ];
-    let url = format!("https://www.youtube.com{path}");
-    let Ok(r) = crate::http::request("GET", &url, &headers, b"").await else {
+    let Ok(r) = page(&format!("{YOUTUBE_WEB}{path}")).await else {
         return (None, None, None);
     };
     if r.status != 200 {
@@ -259,13 +247,7 @@ pub async fn resolve_channel_id(channel: &str) -> Option<String> {
     if c.starts_with("UC") && c.len() >= 20 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return Some(c.to_string());
     }
-    let headers = [
-        ("Accept-Language".to_string(), "en".to_string()),
-        ("Cookie".to_string(), "SOCS=CAI; CONSENT=YES+1".to_string()),
-        ("User-Agent".to_string(), UA.to_string()),
-    ];
-    let url = format!("https://www.youtube.com{}", channel_path(c));
-    let r = crate::http::request("GET", &url, &headers, b"").await.ok()?;
+    let r = page(&format!("{YOUTUBE_WEB}{}", channel_path(c))).await.ok()?;
     if r.status != 200 {
         return None;
     }
@@ -392,8 +374,6 @@ pub enum YouTubeCmd {
     Connect,
     /// The live video being read ("" when none).
     LiveVideo(oneshot::Sender<String>),
-    /// The channel's live broadcast, else its next one, as (video id, title).
-    NextBroadcast(oneshot::Sender<Result<Option<(String, String)>, String>>),
     /// One Data API GET as the broadcaster (path and query under /youtube/v3), the JSON answer.
     Api {
         path: String,
@@ -688,13 +668,7 @@ impl YouTubeHandle {
         if video.is_empty() {
             return Ok((None, String::new()));
         }
-        let headers = [
-            ("User-Agent".to_string(), UA.to_string()),
-            ("Accept-Language".to_string(), "en".to_string()),
-        ];
-        let page = crate::http::request("GET", &format!("{YOUTUBE_WEB}/watch?v={video}"), &headers, b"")
-            .await?
-            .text();
+        let page = page(&format!("{YOUTUBE_WEB}/watch?v={video}")).await?.text();
         let start = find(&page, "startTimestamp").and_then(|t| {
             // "2026-10-24T09:00:05+00:00"
             crate::fmt::parse_iso(t)
@@ -712,12 +686,6 @@ impl YouTubeHandle {
 
     pub async fn live_started(&self) -> Result<Option<i64>, String> {
         Ok(self.live_page().await?.0)
-    }
-
-    /// The channel's live broadcast, else its next one (scheduled, or the ready one its next live
-    /// uses), as (video id, title); None when there is neither.
-    pub async fn next_broadcast(&self) -> Result<Option<(String, String)>, String> {
-        ask(&self.tx, REPLY_ERRORS, YouTubeCmd::NextBroadcast).await
     }
 
     /// One Data API read as the broadcaster: `path` is under /youtube/v3, with its query
@@ -824,9 +792,6 @@ pub fn start(engine: Rc<Engine>, cfg: &Arc<watch::Sender<Config>>) -> YouTubeHan
                 YouTubeCmd::LiveVideo(resp) => {
                     let _ = resp.send(runner.live.borrow().0.clone());
                 }
-                YouTubeCmd::NextBroadcast(resp) => {
-                    let _ = resp.send(find_next_broadcast(&runner.engine, &runner.cfg).await);
-                }
                 YouTubeCmd::Api { path, resp } => {
                     let _ = resp.send(api_get(&runner.engine, &runner.cfg, &path).await);
                 }
@@ -846,7 +811,7 @@ pub fn start(engine: Rc<Engine>, cfg: &Arc<watch::Sender<Config>>) -> YouTubeHan
                         );
                         runner.engine.emit("YouTube", "BroadcastMonitoringStarted", || &args);
 
-                        let logout = broadcaster_logout(&runner.cfg);
+                        let logout = signed_out(&runner.cfg, |c| c.youtube.broadcaster.is_some());
                         let runner_clone = runner.clone();
                         poll_task = Some(crate::emote_events::Abort(tokio::task::spawn_local(async move {
                             runner_clone.monitor(logout, runner_clone.run_poll_loop()).await;
@@ -1106,21 +1071,6 @@ pub async fn login(cfg: &Arc<watch::Sender<Config>>) -> Result<YouTubeAccount, S
             expires_at: t.expires_at,
         },
     })
-}
-
-/// A broadcaster logout stops the active reader without requiring an extra command or a timer.
-fn broadcaster_logout(cfg: &watch::Sender<Config>) -> impl Future<Output = ()> {
-    let mut config = cfg.subscribe();
-    let mut signed_in = config.borrow().youtube.broadcaster.is_some();
-    async move {
-        let _ = config
-            .wait_for(|c| {
-                let was_signed_in = signed_in;
-                signed_in = c.youtube.broadcaster.is_some();
-                was_signed_in && !signed_in
-            })
-            .await;
-    }
 }
 
 #[derive(Clone)]
@@ -1675,23 +1625,28 @@ pub fn channel_path(channel: &str) -> String {
     }
 }
 
-/// The channel's current live video (the page `<channel>/live` redirects to it), if live.
-async fn live_video(web: &str, channel: &str) -> Result<String, String> {
+/// A page of youtube.com, as a browser with no login gets it. The cookie keeps the consent page out of the way.
+async fn page(url: &str) -> Result<crate::http::Response, String> {
     let headers = [
         ("User-Agent".to_string(), UA.to_string()),
         ("Accept-Language".to_string(), "en".to_string()),
+        ("Cookie".to_string(), "SOCS=CAI; CONSENT=YES+1".to_string()),
     ];
-    let r = crate::http::request("GET", &format!("{web}{}/live", channel_path(channel)), &headers, b"").await?;
-    let page = r.text();
-    let canon = page
-        .split("<link rel=\"canonical\" href=\"")
+    crate::http::read("GET", url, &headers, b"").await
+}
+
+/// The address a page says is its own.
+fn canonical(page: &str) -> &str {
+    page.split("<link rel=\"canonical\" href=\"")
         .nth(1)
         .and_then(|x| x.split('"').next())
-        .unwrap_or("");
-    match canon.split_once("watch?v=") {
-        Some((_, v)) if page.contains("\"isLive\":true") => Ok(v.to_string()),
-        _ => Err("not live".into()),
-    }
+        .unwrap_or("")
+}
+
+/// The channel's live video, from its `/live` page: YouTube answers with the video's page.
+fn live_video(page: &str) -> Option<String> {
+    let (_, video) = canonical(page).split_once("watch?v=")?;
+    page.contains("\"isLive\":true").then(|| video.to_string())
 }
 
 /// Extract `ytInitialData` object from an HTML page, if present.
@@ -1763,38 +1718,50 @@ pub fn extract_live_streams_from_data(val: &Value, out: &mut Vec<(String, String
     scan(val, out);
 }
 
-/// Discover active livestreams on a YouTube channel.
-/// Returns a list of `(video_id, title)`.
-async fn discover_channel_lives(web: &str, channel: &str, run_once: bool) -> Vec<(String, String)> {
-    let mut lives: Vec<(String, String)> = Vec::new();
-    if run_once || web != YOUTUBE_WEB {
-        if let Ok(canon_id) = live_video(web, channel).await {
-            lives.push((canon_id, "YouTube Live".to_string()));
-        }
-        return lives;
-    }
-    let headers = [
-        ("User-Agent".to_string(), UA.to_string()),
-        ("Accept-Language".to_string(), "en".to_string()),
-        ("Cookie".to_string(), "SOCS=CAI; CONSENT=YES+1".to_string()),
+/// The lives a channel's page lists.
+fn listed_lives(page: &str) -> Vec<(String, String)> {
+    // Reading the page's data takes megabytes: only when a live is somewhere in it.
+    const MARKS: [&str; 5] = [
+        "LIVE\"",
+        "LIVE_NOW",
+        "\"isLive\":true",
+        "\"label\":\"Live\"",
+        "\"label\":\"live\"",
     ];
-
-    // 1. Fetch channel's /streams page (where YouTube lists live and upcoming streams)
-    let streams_url = format!("{web}{}/streams", channel_path(channel));
-    if let Ok(r) = crate::http::request("GET", &streams_url, &headers, b"").await {
-        let text = r.text();
-        if let Some(val) = extract_initial_data(&text) {
-            extract_live_streams_from_data(&val, &mut lives);
+    let mut lives = Vec::new();
+    if MARKS.iter().any(|mark| page.contains(mark)) {
+        if let Some(data) = extract_initial_data(page) {
+            extract_live_streams_from_data(&data, &mut lives);
         }
     }
+    lives
+}
 
-    // 2. Fetch channel's /live page to ensure canonical live is present
-    if let Ok(canon_id) = live_video(web, channel).await {
-        if !lives.iter().any(|(id, _)| id == &canon_id) {
-            lives.push((canon_id, "YouTube Live".to_string()));
+/// Discover active livestreams on a YouTube channel (`all` of them, or its main one).
+/// Returns a list of `(video_id, title)`.
+async fn discover_channel_lives(web: &str, channel: &str, all: bool) -> Vec<(String, String)> {
+    let address = format!("{web}{}", channel_path(channel));
+    let answer = page(&format!("{address}/live")).await;
+    let live = answer
+        .as_ref()
+        .map(|r| String::from_utf8_lossy(&r.body))
+        .unwrap_or_default();
+    let main = live_video(&live);
+    let mut lives = if !all {
+        Vec::new()
+    } else if canonical(&live).contains("/channel/") {
+        // Not live: `/live` answers with the very page `/streams` has, the channel's list of lives.
+        listed_lives(&live)
+    } else {
+        // It may have more than one on, which only the list tells.
+        match page(&format!("{address}/streams")).await {
+            Ok(r) => listed_lives(&String::from_utf8_lossy(&r.body)),
+            Err(_) => Vec::new(),
         }
+    };
+    if let Some(id) = main.filter(|id| !lives.iter().any(|(listed, _)| listed == id)) {
+        lives.push((id, "YouTube Live".to_string()));
     }
-
     lives
 }
 
@@ -1865,7 +1832,7 @@ async fn call(token: &str, method: &str, path: &str, body: Option<&[u8]>) -> Res
     } else {
         &headers[..1]
     };
-    crate::http::request(method, &url, headers, body.unwrap_or_default()).await
+    crate::http::call(method, &url, headers, body.unwrap_or_default()).await
 }
 
 /// One Data API GET as the broadcaster: the JSON answer, or YouTube's own error message.
@@ -1993,7 +1960,8 @@ async fn oauth_broadcast_hint(
 /// Failed reads in a row before a chat session is given up and looked up again.
 const RETRIES: u32 = 8;
 
-pub async fn read_chat(
+#[cfg(test)]
+async fn read_chat(
     engine: &Rc<Engine>,
     cfg: &Arc<watch::Sender<Config>>,
     connected: &Arc<AtomicBool>,
@@ -2030,10 +1998,6 @@ pub async fn read_chat_with_standby(
             crate::host::changed();
         }
     };
-    let headers = [
-        ("User-Agent".to_string(), UA.to_string()),
-        ("Accept-Language".to_string(), "en".to_string()),
-    ];
     let mut last_offline_note = String::new();
     let api = Rc::new(BackgroundApi::default());
     let mut last_oauth_check: Option<Instant> = None;
@@ -2066,7 +2030,7 @@ pub async fn read_chat_with_standby(
         let video = if !video_cfg.is_empty() {
             Ok(video_cfg.clone())
         } else {
-            let lives = discover_channel_lives(web, &channel, run_once).await;
+            let lives = discover_channel_lives(web, &channel, !run_once && web == YOUTUBE_WEB).await;
             if lives.iter().any(|(id, _)| *id == picked) {
                 Ok(picked.clone())
             } else if lives.len() > 1 {
@@ -2097,7 +2061,7 @@ pub async fn read_chat_with_standby(
             }
         };
         let start = match video {
-            Ok(v) => crate::http::request("GET", &format!("{web}/live_chat?is_popout=1&v={v}"), &headers, b"")
+            Ok(v) => page(&format!("{web}/live_chat?is_popout=1&v={v}"))
                 .await
                 .map(|r| (v, r.text())),
             Err(e) => Err(e),
@@ -2218,7 +2182,7 @@ pub async fn read_chat_with_standby(
         loop {
             let body =
                 json!({"context": {"client": {"clientName": "WEB", "clientVersion": version}}, "continuation": cont});
-            let r = crate::http::request(
+            let r = crate::http::read(
                 "POST",
                 &url,
                 &json_headers,
@@ -3216,12 +3180,7 @@ async fn while_live(engine: Rc<Engine>, cfg: Arc<watch::Sender<Config>>, api: Rc
         tick.tick().await;
         n += 1;
         if engine.viewers_wanted() {
-            let headers = [
-                ("User-Agent".to_string(), UA.to_string()),
-                ("Accept-Language".to_string(), "en".to_string()),
-            ];
-            let url = format!("{YOUTUBE_WEB}/watch?v={video}");
-            let count = match crate::http::request("GET", &url, &headers, b"").await {
+            let count = match page(&format!("{YOUTUBE_WEB}/watch?v={video}")).await {
                 Ok(r) if r.status == 200 => live_viewer_count(&r.text()),
                 _ => None,
             };
@@ -3629,6 +3588,64 @@ mod tests {
         assert_eq!(clean_youtube_channel("@MyCreatorHandle"), "MyCreatorHandle");
     }
 
+    /// Standby asks for one page; the list of lives is only asked for when that page isn't it.
+    #[test]
+    fn a_live_is_found_with_as_few_pages_as_it_takes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let channel = r#"<link rel="canonical" href="https://www.youtube.com/channel/UC1">"#;
+        let video = r#"<link rel="canonical" href="https://www.youtube.com/watch?v=mainlive111">"#;
+        let list = |id: &str| {
+            format!(
+                r#"{channel}<script>var ytInitialData = {{"videoId":"{id}","title":{{"simpleText":"T"}},"badges":[{{"metadataBadgeRenderer":{{"style":"BADGE_STYLE_TYPE_LIVE_NOW"}}}}]}};</script>"#
+            )
+        };
+        let live = format!(r#"{video}"isLive":true"#);
+        // What /live and /streams say; the lives found, and the pages asked.
+        let cases = [
+            (Some(channel.to_owned()), String::new(), vec![], 1),
+            (Some(list("otherlive11")), String::new(), vec!["otherlive11"], 1),
+            (
+                Some(live.clone()),
+                list("otherlive11"),
+                vec!["otherlive11", "mainlive111"],
+                2,
+            ),
+            (Some(live), list("mainlive111"), vec!["mainlive111"], 2),
+            // A scheduled one, a page that isn't the channel's, and no answer.
+            (Some(video.to_owned()), list("otherlive11"), vec!["otherlive11"], 2),
+            (Some(String::new()), list("otherlive11"), vec!["otherlive11"], 2),
+            (None, list("otherlive11"), vec!["otherlive11"], 2),
+        ];
+        crate::engine::tests::run(async move {
+            for (live, streams, want, pages) in cases {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let web = format!("http://{}", l.local_addr().unwrap());
+                let asked = Rc::new(std::cell::Cell::new(0));
+                let count = asked.clone();
+                let server = tokio::task::spawn_local(async move {
+                    while let Ok((mut s, _)) = l.accept().await {
+                        let mut buf = [0u8; 2048];
+                        let n = s.read(&mut buf).await.unwrap();
+                        count.set(count.get() + 1);
+                        let page = if buf[..n].starts_with(b"GET /@ana/live ") {
+                            live.clone()
+                        } else {
+                            Some(streams.clone())
+                        };
+                        if let Some(page) = page {
+                            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", page.len());
+                            s.write_all((head + &page).as_bytes()).await.unwrap();
+                        }
+                    }
+                });
+                let found = discover_channel_lives(&web, "ana", true).await;
+                let ids: Vec<_> = found.iter().map(|(id, _)| id.as_str()).collect();
+                assert_eq!((ids, asked.get()), (want, pages));
+                server.abort();
+            }
+        });
+    }
+
     #[test]
     fn multiple_livestreams_detection() {
         let html = r#"
@@ -3715,7 +3732,7 @@ mod tests {
             let reader = async move {
                 let _ = recv.await;
             };
-            let logout = broadcaster_logout(&cfg);
+            let logout = signed_out(&cfg, |c| c.youtube.broadcaster.is_some());
             let mut monitor = std::pin::pin!(runner.monitor(logout, reader));
             assert!(futures_util::poll!(&mut monitor).is_pending());
             cfg.send_modify(|c| c.youtube.broadcaster = None);

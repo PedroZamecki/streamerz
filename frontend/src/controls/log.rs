@@ -96,6 +96,10 @@ impl LogView {
             let gone = self
                 .lines
                 .partition_point(|line| line["n"].as_u64().unwrap_or(0) < first);
+            // The new ones are all of a kind that isn't shown.
+            if gone == 0 && lines.is_empty() {
+                return;
+            }
             self.lines.drain(..gone);
             self.scroller.update(cx, |scroller, cx| {
                 if gone > 0 {

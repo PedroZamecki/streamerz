@@ -273,3 +273,14 @@ module otherwise. "Display" needs a hidden X display.
 
 Commands and results of the version being worked on go here, with what couldn't be run said plainly. They go in its pull
 request, and the next version starts this section again.
+
+### 1.17.0, the clean up (833085ca)
+
+| What | Result |
+|---|---|
+| `python3 -P dev/check.py --windows` | 21 steps passed: format, lint, secrets, audit, locales, workflows, scripts, voice, Windows type check |
+| Rust workspace, window | 2,009 and 303 passed, 21 ignored (they need a real service) |
+| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed |
+| `dev/hidden.py`, `dev/busy.py` against 1.16.0 | In PERFORMANCE.md |
+| `dev/crash.py` on the release build | Back with OBS within 0.4 s after each crash, stays closed after the fourth |
+| Not run yet | A real Windows computer, `--release` packaging, live accounts, signing, GitHub-only checks |

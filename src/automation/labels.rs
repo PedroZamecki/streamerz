@@ -5,14 +5,10 @@ use crate::edit;
 use crate::engine::plugins::{SUB_PLUGIN, T_PLUGIN};
 use crate::engine::DEFAULT_QUEUE;
 use crate::i18n::{tr, trf};
-use crate::model::Obj;
+use crate::model::{s, Obj};
 use crate::types::{name, SUB_ACTION_INFO, TRIGGERS};
 use crate::Config;
 use serde_json::Value;
-
-fn s<'a>(o: &'a Obj, k: &str) -> &'a str {
-    o.get(k).and_then(Value::as_str).unwrap_or("")
-}
 
 fn short(t: &str) -> String {
     let t = t.replace(['\r', '\n'], " ");

@@ -1921,14 +1921,6 @@ mod tests {
             };
             Box::pin(async move { reply })
         }
-        fn send_batch<'a>(
-            &'a self,
-            _: Option<&'a str>,
-            _: bool,
-            r: Vec<Value>,
-        ) -> crate::ports::Fut<'a, Result<Vec<Value>, String>> {
-            Box::pin(async move { Ok(r) })
-        }
         fn is_connected(&self, _: Option<&str>) -> bool {
             true
         }

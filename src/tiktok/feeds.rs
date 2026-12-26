@@ -181,10 +181,6 @@ impl Check {
         self.up.iter().any(Option::is_some)
     }
 
-    pub fn misses(&self, feed: Feed) -> u32 {
-        self.misses[feed as usize]
-    }
-
     /// `feed` got message `id`: true when no way had it yet (it is new, so it fires).
     pub fn saw(&mut self, feed: Feed, id: u64, now: Instant) -> bool {
         if id == 0 {
@@ -334,7 +330,7 @@ mod tests {
         assert!(check.sweep(at(start, 20)).is_empty(), "too soon: they may still come");
         assert_eq!(check.sweep(at(start, 60)), vec![Feed::Extension]);
         assert_eq!(
-            check.misses(Feed::Extension),
+            check.misses[Feed::Extension as usize],
             0,
             "its count starts over once reconnected"
         );

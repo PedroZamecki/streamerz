@@ -126,6 +126,7 @@ pub async fn run(
             tokio::time::sleep(std::time::Duration::from_secs(8)).await;
             // Not if the window was opened meanwhile.
             if !crate::host::attached() {
+                crate::trim_memory();
                 crate::release_code_pages();
             }
         });

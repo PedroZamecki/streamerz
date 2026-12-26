@@ -103,6 +103,11 @@ impl AiDrawer {
             .on_click(cx.listener(|drawer, _, window, cx| drawer.go_to(None, window, cx)))
     }
 
+    /// Whether the workspace sidebar of chats is shown.
+    pub(super) fn has_side(&self) -> bool {
+        self.search.is_some() && self.wide()
+    }
+
     /// The chats beside the conversation, where there is room for them.
     pub(super) fn side(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let search = self.search.as_ref().filter(|_| self.wide())?;

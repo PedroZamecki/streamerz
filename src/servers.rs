@@ -5,7 +5,7 @@
 
 use crate::core::protocol::unless_held;
 use crate::engine::{events, Engine};
-use crate::model::Obj;
+use crate::model::{s as field, Obj};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -291,10 +291,6 @@ impl Drop for RemoteGuard {
 
 fn text_of(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
-}
-
-fn field<'a>(o: &'a Obj, k: &str) -> &'a str {
-    o.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
 /// Fire a WebSocket client/custom server trigger (filtered by its clientId/serverId) and its event.

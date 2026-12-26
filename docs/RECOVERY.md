@@ -44,6 +44,7 @@ happens twice?
 | Part | What goes wrong | What happens |
 |---|---|---|
 | Twitch, YouTube, Kick, TikTok | the connection drops or goes quiet, no network at start | connects again with growing waits; chat history fills the gap where the platform has it |
+| Twitch events | asking for one fails: no answer, "slow down", a problem at Twitch | told once and asked again with growing waits while the session lasts; the bot's session is opened again |
 | Twitch follows | follows while it was disconnected | read from the follower list after connecting again, up to an hour back, each told once |
 | Kick through the relay | the relay or the connection drops | goes on after the last event it got |
 | YouTube with several lives | the chat drops | goes on with the live that was picked, without asking again |
@@ -74,6 +75,8 @@ happens twice?
 | Voices, sound devices and what plays, on Windows | the thread that asked Windows first ends | nothing is taken away: `com::start` keeps it for the whole program |
 | File watchers, file tails, overlay folders, the desktop's theme | the folder goes away (a drive, a network folder) or isn't there yet | watched again when it is back; a tail reads the lines it missed |
 | Requests to a platform (chat, titles, moderation) | the network is gone for a moment | connects again within 2 seconds, before anything was sent |
+| A connection kept for the next read | the other side closed it, or the network changed meanwhile | asked again over a new one, after 5 seconds without a word at most. What does something (a message, a title) always gets a connection of its own and is never sent twice |
+| A gzipped answer | it is cut short, damaged, or over 16 MB once unzipped | the request failed, as with any other error: whoever asked never gets half an answer, and tries again as it always does |
 | Chat on Twitch and Kick | "slow down" | sent again after the wait they ask for, up to 5 seconds |
 | Chat on TikTok | the browser or its page is gone for a moment | waits its turn for up to 90 seconds; one whose answer was lost is looked for in the chat first |
 | Song requests | Streamerz or the player closes | the queue is on disk and goes on within 6 hours |

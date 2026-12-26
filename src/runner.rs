@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub(crate) struct ReplyErrors {
     pub down: &'static str,
@@ -33,6 +33,20 @@ pub(crate) async fn ask<C, T>(
         None => rx.await,
     };
     result.map_err(|_| errors.cancelled.to_string())?
+}
+
+/// Ends when the account `signed_in` tells of is signed out, without a command or a timer.
+pub(crate) fn signed_out(
+    cfg: &watch::Sender<crate::Config>,
+    signed_in: fn(&crate::Config) -> bool,
+) -> impl std::future::Future<Output = ()> {
+    let mut config = cfg.subscribe();
+    let mut before = signed_in(&config.borrow());
+    async move {
+        let _ = config
+            .wait_for(|c| std::mem::replace(&mut before, signed_in(c)) && !before)
+            .await;
+    }
 }
 
 pub trait ConnectionCommand {

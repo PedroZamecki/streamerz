@@ -257,7 +257,7 @@ fn on_platform(platform: &str, inner: Vec<Obj>) -> Obj {
 
 /// The reply on the platform the command came from, unless there is nothing to say.
 fn replies(reply: &str) -> Vec<Obj> {
-    ["twitch", "youtube", "kick", "tiktok"]
+    crate::engine::PLATFORMS
         .iter()
         .map(|p| {
             let said = with(

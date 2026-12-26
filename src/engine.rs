@@ -3,7 +3,7 @@
 //! signals, history and pending runs. It all runs on the runtime thread (a LocalSet); actions and
 //! persisted globals live in the config, so the window and the file see the same thing.
 
-use crate::model::{Action, Obj};
+use crate::model::{s, Action, Obj};
 use crate::packed::Packed;
 use crate::types::{name, SUB_ACTIONS, TRIGGERS};
 use crate::vars::{self, auto_type, text, Names};
@@ -425,10 +425,6 @@ struct GroupSettings {
 
 use crate::ports::Fut;
 
-fn s<'a>(o: &'a Obj, k: &str) -> &'a str {
-    o.get(k).and_then(Value::as_str).unwrap_or("")
-}
-
 fn b(o: &Obj, k: &str, default: bool) -> bool {
     o.get(k).and_then(Value::as_bool).unwrap_or(default)
 }
@@ -603,9 +599,10 @@ pub fn supported(kind: u32) -> bool {
     )
 }
 
+pub use chatlog::{platform_name, PLATFORMS};
 pub(crate) use rest::{poll_args, prediction_args};
 pub use speech::wav_length_ms;
-pub use tools::{twitch_extra_scope, CONTENT_LABELS, PLATFORMS, TWITCH_EXTRA_SCOPES, YOUTUBE_CATEGORIES};
+pub use tools::{twitch_extra_scope, CONTENT_LABELS, TWITCH_EXTRA_SCOPES};
 
 /// A random version 4 UUID.
 /// Dev mode is on for `STREAMERZ_DEV=1` (any value but empty or `0`): `STREAMERZ_DEV=0` leaves it off.
@@ -1064,37 +1061,6 @@ impl Engine {
         self.cfg.borrow().twitch.broadcaster.clone()
     }
 
-    pub fn send_twitch_message(
-        &self,
-        text: &str,
-        reply_id: Option<&str>,
-        use_bot: bool,
-        fallback: bool,
-    ) -> Result<(), String> {
-        let chunks = crate::twitch::split_chat_message(text);
-        if chunks
-            .first()
-            .is_some_and(|chunk| self.dev_out("twitch", chunk, use_bot))
-        {
-            for chunk in chunks.iter().skip(1) {
-                self.dev_out("twitch", chunk, use_bot);
-            }
-            return Ok(());
-        }
-        let tw = self.twitch().ok_or("Twitch is not connected")?;
-        let reply_id = reply_id.map(String::from);
-        tokio::task::spawn_local(async move {
-            for (i, chunk) in chunks.into_iter().enumerate() {
-                let parent = (i == 0).then(|| reply_id.clone()).flatten();
-                if let Err(e) = tw.send_message(chunk, parent, use_bot, fallback).await {
-                    crate::error(e);
-                    break;
-                }
-            }
-        });
-        Ok(())
-    }
-
     /// Run `f` on the config, and save it soon (once for a burst of changes).
     pub fn change(self: &Rc<Self>, f: impl FnOnce(&mut Config)) {
         // Overlay pages follow their group's settings: only looked at while one listens.
@@ -1380,46 +1346,6 @@ impl Engine {
             json!({
                 "instanceId": instance_id,
                 "instanceName": instance_name
-            })
-        });
-    }
-
-    pub fn fire_chat_window_action(
-        self: &Rc<Self>,
-        platform: &str,
-        user: &str,
-        user_id: &str,
-        text: &str,
-        message_id: &str,
-        action_name: &str,
-    ) {
-        let mut args = Obj::new();
-        args.insert("platform".into(), platform.into());
-        args.insert("user".into(), user.into());
-        args.insert("userId".into(), user_id.into());
-        args.insert("text".into(), text.into());
-        args.insert("messageId".into(), message_id.into());
-        args.insert("actionName".into(), action_name.into());
-        let act_str = action_name.to_string();
-        self.fire(
-            crate::decks::T_CHAT_WINDOW_ACTION,
-            "Chat Window Action",
-            "Misc",
-            "misc",
-            &args,
-            |t| {
-                let want = s(t, "actionName");
-                want.is_empty() || want == act_str
-            },
-        );
-        self.emit("Misc", "ChatWindowAction", || {
-            json!({
-                "platform": platform,
-                "user": user,
-                "userId": user_id,
-                "text": text,
-                "messageId": message_id,
-                "actionName": action_name
             })
         });
     }
@@ -3247,7 +3173,7 @@ pub(crate) mod tests {
             "queue": crate::engine::DEFAULT_QUEUE,
             "triggers": [{
                 "id": "t_midi",
-                "type": crate::inputs::T_MIDI_MESSAGE,
+                "type": 15001,
                 "enabled": true,
                 "channel": 1,
                 "commandCode": "NoteOn",
@@ -3256,10 +3182,10 @@ pub(crate) mod tests {
             "subActions": [
                 log("T midi %deviceName% %channel% %noteName% %velocity%"),
                 // MIDI subactions and keyboard press
-                json!({"type": crate::inputs::S_MIDI_NOTE_ON, "device": "Launchpad", "name": "L1", "channel": 1, "note": 60, "velocity": 127, "sendNoteOff": true, "duration": 100}),
-                json!({"type": crate::inputs::S_MIDI_CONTROL_CHANGE, "device": "Launchpad", "name": "L1", "channel": 1, "controller": 7, "value": 100}),
-                json!({"type": crate::inputs::S_MIDI_GENERIC, "device": "Launchpad", "name": "L1", "command": "PitchBend", "channel": 1, "data1": 0, "data2": 64}),
-                json!({"type": crate::inputs::S_KEYBOARD_PRESS, "key": "F13", "modifiers": 2})
+                json!({"type": 9001, "device": "Launchpad", "name": "L1", "channel": 1, "note": 60, "velocity": 127, "sendNoteOff": true, "duration": 100}),
+                json!({"type": 9002, "device": "Launchpad", "name": "L1", "channel": 1, "controller": 7, "value": 100}),
+                json!({"type": 9003, "device": "Launchpad", "name": "L1", "command": "PitchBend", "channel": 1, "data1": 0, "data2": 64}),
+                json!({"type": 1012, "key": "F13", "modifiers": 2})
             ]
         });
 
@@ -3328,59 +3254,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decks_stream_deck_and_chat_window_actions() {
+    fn stream_deck_sub_actions_with_no_plugin_let_the_action_go_on() {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        let a_chat = json!({
-            "id": "a_chat",
-            "name": "Chat Action",
-            "enabled": true,
-            "group": "",
-            "queue": crate::engine::DEFAULT_QUEUE,
-            "triggers": [{
-                "id": "t_chat",
-                "type": crate::decks::T_CHAT_WINDOW_ACTION,
-                "enabled": true,
-                "actionName": "shoutout"
-            }],
-            "subActions": [log("T chat %platform% %user% %actionName%")]
-        });
-
-        let a_sd = json!({
-            "id": "a_sd",
-            "name": "Stream Deck Action",
-            "enabled": true,
-            "group": "",
-            "queue": crate::engine::DEFAULT_QUEUE,
-            "triggers": [],
-            "subActions": [
-                log("T sd ran"),
-                json!({"type": crate::decks::S_STREAM_DECK_SET_TITLE, "buttonId": "btn_1", "title": "Active", "state": 0}),
-                json!({"type": crate::decks::S_STREAM_DECK_SET_BACKGROUND, "buttonId": "btn_1", "image": "bg.png", "color": "#ff0000", "state": 0}),
-                json!({"type": crate::decks::S_STREAM_DECK_SET_STATE, "buttonId": "btn_1", "state": 0}),
-                json!({"type": crate::decks::S_STREAM_DECK_SHOW_ALERT, "buttonId": "btn_1"}),
-                json!({"type": crate::decks::S_STREAM_DECK_SHOW_OK, "buttonId": "btn_1"}),
-                json!({"type": crate::decks::S_STREAM_DECK_TOGGLE_STATE, "buttonId": "btn_1"}),
-                json!({"type": crate::decks::S_STREAM_DECK_SET_VALUE, "buttonId": "btn_1", "value": "100"})
-            ]
-        });
-
-        let e = engine(json!({
-            "blocking": false,
-            "queues": [],
-            "actions": [a_chat, a_sd]
-        }));
+        let mut subs: Vec<Value> = [11001, 11002, 11004, 11005, 11006, 11007, 11008]
+            .map(|code| json!({"type": code, "buttonId": "btn_1", "title": "Active", "color": "#ff0000", "value": "100", "state": 0}))
+            .into();
+        subs.push(log("T sd ran"));
+        let e =
+            engine(json!({"blocking": false, "queues": [], "actions": [action("a_sd", "Stream Deck", json!(subs))]}));
 
         let out = run(async {
-            e.fire_chat_window_action("twitch", "alice", "123", "hello", "m1", "shoutout");
-            // The Stream Deck sub-actions push to the plugins (none here).
             e.queue("a_sd", Obj::new());
-
             settle().await;
         });
 
-        assert!(out.contains(&"T chat twitch alice shoutout".to_string()));
-        assert!(out.contains(&"T sd ran".to_string()));
+        assert!(out.contains(&"T sd ran".to_string()), "{out:?}");
     }
 
     #[test]
@@ -3402,20 +3291,20 @@ pub(crate) mod tests {
             "triggers": [],
             "subActions": [
                 // Write file
-                json!({"type": crate::fileio::S_WRITE_TO_FILE, "file": test_file_str, "text": "hello
+                json!({"type": 3, "file": test_file_str, "text": "hello
 world
 rust
 ", "append": false}),
                 // File Exists
-                json!({"type": crate::fileio::S_FILE_EXISTS, "file": test_file_str, "variableName": "f_exists"}),
+                json!({"type": 1039, "file": test_file_str, "variableName": "f_exists"}),
                 // Folder Exists
-                json!({"type": crate::fileio::S_FOLDER_EXISTS, "folder": dir_str, "variableName": "d_exists"}),
+                json!({"type": 1040, "folder": dir_str, "variableName": "d_exists"}),
                 // Read Specific Line
-                json!({"type": crate::fileio::S_READ_SPECIFIC_LINE, "file": test_file_str, "count": 2, "variableName": "line_two", "autoType": false, "parseVariables": false}),
+                json!({"type": 1021, "file": test_file_str, "count": 2, "variableName": "line_two", "autoType": false, "parseVariables": false}),
                 // Read Lines
-                json!({"type": crate::fileio::S_READ_LINES, "file": test_file_str, "variableName": "all_lines", "autoType": false, "parseVariables": false}),
+                json!({"type": 1006, "file": test_file_str, "variableName": "all_lines", "autoType": false, "parseVariables": false}),
                 // Read Random Line
-                json!({"type": crate::fileio::S_READ_RANDOM_LINE, "file": test_file_str, "variableName": "rand_line", "autoType": false, "parseVariables": false}),
+                json!({"type": 5, "file": test_file_str, "variableName": "rand_line", "autoType": false, "parseVariables": false}),
                 log("T file f_exists=%f_exists% d_exists=%d_exists% l2=%line_two% count=%all_lines.count%")
             ]
         });
@@ -3428,7 +3317,7 @@ rust
             "queue": crate::engine::DEFAULT_QUEUE,
             "triggers": [{
                 "id": "t_pstart",
-                "type": crate::fileio::T_PROCESS_STARTED,
+                "type": 703,
                 "enabled": true,
                 "processName": "obs64.exe"
             }],
@@ -3443,7 +3332,7 @@ rust
             "queue": crate::engine::DEFAULT_QUEUE,
             "triggers": [{
                 "id": "t_pstop",
-                "type": crate::fileio::T_PROCESS_STOPPED,
+                "type": 704,
                 "enabled": true,
                 "processName": "obs64.exe"
             }],

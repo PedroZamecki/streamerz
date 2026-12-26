@@ -230,8 +230,6 @@ pub fn trigger_categorize(name: &str) -> String {
     // Inputs & MIDI
     else if name.starts_with("Midi") {
         "Inputs & MIDI/MIDI Controller".into()
-    } else if name.starts_with("SpeechToText") {
-        "Inputs & MIDI/Voice Control".into()
     } else if name.starts_with("Key") || name.starts_with("Mouse") || name.starts_with("Input") {
         "Inputs & MIDI/Hotkeys & Mouse".into()
     }
@@ -818,6 +816,9 @@ mod tests {
         let desc35027 = trigger_description(35027, "KickAdBreakEnd", "Ad Break End", "Kick/Channel & Stream");
         assert_eq!(desc35027, crate::i18n::tr("limits.ads"));
         assert!(!crate::docs::available("trigger", 35027));
+        // TreatStream only sends its treats here: nothing says it connected.
+        assert!(crate::docs::available("trigger", 11001));
+        assert!((11002..=11004).all(|code| !crate::docs::available("trigger", code)));
         let desc41013 = trigger_description(41013, "TikTokRoomPin", "Room Pin", "TikTok/Chat");
         assert!(desc41013.contains("pinned or unpinned"));
 

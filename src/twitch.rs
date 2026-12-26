@@ -216,8 +216,6 @@ pub const T_REWARD_REDEMPTION: u32 = 112;
 pub const T_REWARD_CREATED: u32 = 113;
 pub const T_REWARD_UPDATED: u32 = 114;
 pub const T_REWARD_DELETED: u32 = 115;
-pub const T_COMMUNITY_GOAL_CONTRIBUTION: u32 = 116;
-pub const T_COMMUNITY_GOAL_ENDED: u32 = 117;
 pub const T_STREAM_UPDATE: u32 = 118;
 pub const T_POLL_CREATED: u32 = 125;
 pub const T_POLL_UPDATED: u32 = 126;
@@ -318,8 +316,6 @@ pub const T_SHARED_CHAT_USER_TIMED_OUT: u32 = 492;
 pub const T_SHARED_CHAT_USER_UNTIMED_OUT: u32 = 493;
 pub const T_SHARED_CHAT_MESSAGE_DELETED: u32 = 494;
 pub const T_SUSPICIOUS_USER_MESSAGE: u32 = 495;
-pub const T_MODIVERSARY: u32 = 497;
-pub const T_SHARED_MODIVERSARY: u32 = 498;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -484,15 +480,6 @@ pub enum TwitchCmd {
     },
     Connect,
     Disconnect,
-    GetStatus(oneshot::Sender<TwitchStatus>),
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct TwitchStatus {
-    pub connected: bool,
-    pub broadcaster: Option<String>,
-    pub bot: Option<String>,
-    pub session_id: Option<String>,
 }
 
 /// A cloneable handle to communicate with the Twitch task.
@@ -584,12 +571,6 @@ impl TwitchHandle {
         })
         .await
     }
-
-    pub async fn status(&self) -> TwitchStatus {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.send(TwitchCmd::GetStatus(resp_tx));
-        resp_rx.await.unwrap_or_default()
-    }
 }
 
 /// Start Device Code OAuth flow.
@@ -655,7 +636,7 @@ pub async fn fetch_user(client_id: &str, access_token: &str, login: Option<&str>
         ("Client-Id".into(), client_id.into()),
         ("Authorization".into(), format!("Bearer {access_token}")),
     ];
-    let res = crate::http::request("GET", &url, &headers, b"").await?;
+    let res = crate::http::read("GET", &url, &headers, b"").await?;
     if res.status != 200 {
         return Err(format!("Helix users failed: HTTP {} {}", res.status, res.text()));
     }
@@ -730,11 +711,7 @@ pub fn default_user_color(login_or_name: &str) -> &'static str {
 }
 
 /// Streamer.bot's `badges` (Name, Version, ImageUrl) and `badgeCount`, from a message's badges.
-pub fn set_badges(args: &mut Obj, badges: &[Value]) {
-    set_badges_with(args, badges, false);
-}
-
-fn set_badges_with(args: &mut Obj, badges: &[Value], global_only: bool) {
+fn set_badges(args: &mut Obj, badges: &[Value], global_only: bool) {
     let list: Vec<Value> = badges
         .iter()
         .map(|b| {
@@ -1037,10 +1014,7 @@ impl Runner {
     }
 
     async fn handle_cmd(&mut self, cmd: TwitchCmd) {
-        if !matches!(
-            cmd,
-            TwitchCmd::Connect | TwitchCmd::Disconnect | TwitchCmd::GetStatus(_)
-        ) {
+        if !matches!(cmd, TwitchCmd::Connect | TwitchCmd::Disconnect) {
             self.refresh_if_needed().await;
         }
         match cmd {
@@ -1050,16 +1024,6 @@ impl Runner {
             }
             TwitchCmd::Disconnect => {
                 self.disconnect();
-            }
-            TwitchCmd::GetStatus(resp) => {
-                let c = self.cfg.borrow();
-                let status = TwitchStatus {
-                    connected: self.is_connected.load(Ordering::Relaxed),
-                    broadcaster: c.twitch.broadcaster.as_ref().map(|b| b.login.clone()),
-                    bot: c.twitch.bot.as_ref().map(|b| b.login.clone()),
-                    session_id: self.session_id.clone(),
-                };
-                let _ = resp.send(status);
             }
             TwitchCmd::SendMessage {
                 text,
@@ -1280,7 +1244,7 @@ impl Runner {
             ("Client-Id".into(), client_id()),
             ("Authorization".into(), format!("Bearer {token}")),
         ];
-        let r = crate::http::request("GET", &url, &headers, b"").await?;
+        let r = crate::http::read("GET", &url, &headers, b"").await?;
         let user = serde_json::from_slice::<Value>(&r.body).unwrap_or_default()["data"][0].clone();
         let to_id = user["id"]
             .as_str()
@@ -1298,7 +1262,7 @@ impl Runner {
                 Some(n) => n,
                 None => {
                     let url = format!("{HELIX_URL}/streams?user_id={from_id}");
-                    match crate::http::request("GET", &url, &headers, b"").await {
+                    match crate::http::read("GET", &url, &headers, b"").await {
                         Ok(r) => live_viewers(&serde_json::from_slice(&r.body).unwrap_or_default()).unwrap_or(0),
                         Err(_) => 0,
                     }
@@ -1423,7 +1387,7 @@ impl Runner {
         } else {
             Vec::new()
         };
-        let res = crate::http::request(method, &url, &headers, &bytes).await?;
+        let res = crate::http::call(method, &url, &headers, &bytes).await?;
         if res.status >= 200 && res.status < 300 {
             if res.body.is_empty() {
                 Ok(Value::Null)
@@ -1798,6 +1762,7 @@ async fn run_eventsub_loop(
                 let (cfg_s, owner) = (cfg.clone(), broadcaster.clone());
                 // The welcome waits only for the history: the ~40 subscriptions take seconds.
                 engine.set_chat_modes("twitch", None);
+                let again = (sid.clone(), token.clone(), refused.clone());
                 let setup = tokio::task::spawn_local(async move {
                     let hist_fut = async {
                         if custom_eventsub || login.is_empty() {
@@ -1819,10 +1784,11 @@ async fn run_eventsub_loop(
                         // The one it replaces stops as it is dropped.
                         let old = std::mem::replace(&mut *bans.borrow_mut(), watcher);
                         drop(old);
-                        create_all_subscriptions(&sid, &token, &bid, &me, role, &refused).await;
+                        let failed = create_all_subscriptions(&sid, &token, &bid, &me, role, &refused).await;
                         if let Some(since) = missed.filter(|_| role.moderates() && !custom_eventsub) {
                             missed_follows(&e, &cfg_s, &owner, &token, since).await;
                         }
+                        failed
                     };
                     let welcome = async {
                         let mut hist = hist_fut.await;
@@ -1837,9 +1803,10 @@ async fn run_eventsub_loop(
                         }
                         e.chat_welcome("twitch", hist);
                     };
-                    tokio::join!(subs, seed(&e), welcome);
+                    let (failed, ..) = tokio::join!(subs, seed(&e), welcome);
                     e.refresh_chat_badges("twitch", badge_url);
                     e.twitch_check_pin();
+                    ask_again(&again.0, &again.1, failed, &again.2).await;
                 });
                 // A channel change closes this session: its setup must not go on (nor its history land
                 // in the new channel's chat).
@@ -2120,9 +2087,17 @@ async fn run_bot_eventsub_loop(
                     &refused,
                 )
                 .await;
-                if matches!(made, Sub::Stop) && refused.load(Ordering::Relaxed) {
-                    end = BotEnd::Refused;
-                    break;
+                match made {
+                    Sub::Stop if refused.load(Ordering::Relaxed) => {
+                        end = BotEnd::Refused;
+                        break;
+                    }
+                    // A session with nothing to hear is no use: opened again, after a while.
+                    Sub::Failed(why) => {
+                        crate::warn(format!("Twitch: the bot's whispers couldn't be asked for ({why})"));
+                        break;
+                    }
+                    _ => {}
                 }
                 heard = tokio::time::Instant::now();
             }
@@ -2236,7 +2211,7 @@ async fn missed_follows(
         "{HELIX_URL}/channels/followers?broadcaster_id={}&first=100",
         broadcaster.user_id
     );
-    let list = match crate::http::request("GET", &url, &headers, &[]).await {
+    let list = match crate::http::read("GET", &url, &headers, &[]).await {
         Ok(r) if r.status == 200 => serde_json::from_slice::<Value>(&r.body).unwrap_or_default(),
         _ => return,
     };
@@ -2266,7 +2241,7 @@ async fn channel_role(token: &str, bid: &str, me: &str, login: &str) -> crate::r
         ];
         // Twitch's own list of the channel's moderators, asked for us: a yes or no from Twitch.
         let url = format!("{HELIX_URL}/moderation/moderators?broadcaster_id={bid}&user_id={me}");
-        let listed = match crate::http::request("GET", &url, &headers, &[]).await {
+        let listed = match crate::http::read("GET", &url, &headers, &[]).await {
             Ok(r) if r.status == 200 => serde_json::from_slice::<Value>(&r.body)
                 .ok()
                 .map(|v| v["data"].as_array().is_some_and(|d| !d.is_empty())),
@@ -2278,7 +2253,7 @@ async fn channel_role(token: &str, bid: &str, me: &str, login: &str) -> crate::r
             // The list refused us (a scope the login lacks): only moderators may list the chatters.
             None => {
                 let url = format!("{HELIX_URL}/chat/chatters?broadcaster_id={bid}&moderator_id={me}&first=1");
-                match crate::http::request("GET", &url, &headers, &[]).await {
+                match crate::http::read("GET", &url, &headers, &[]).await {
                     Ok(r) if r.status == 200 => Role::Moderator,
                     _ => Role::Viewer,
                 }
@@ -2314,7 +2289,8 @@ async fn create_all_subscriptions(
     me: &str,
     role: crate::roles::Role,
     auth_refused: &AtomicBool,
-) {
+) -> Vec<Event> {
+    use futures_util::StreamExt;
     let subs = [
         (
             "channel.chat.message",
@@ -2526,12 +2502,33 @@ async fn create_all_subscriptions(
     // Twitch says what this account may have: nothing is assumed. What it refuses is told once, below.
     let mut refused = Vec::new();
     MODERATE_ON.set(false);
-    for (stype, ver, cond) in subs {
-        match create_sub(sid, token, stype, ver, cond, auth_refused).await {
-            Sub::Made => MODERATE_ON.set(MODERATE_ON.get() || stype == "channel.moderate"),
-            Sub::Refused => refused.push(stype),
-            Sub::Stop => break,
+    let mut failed = Vec::new();
+    let mut why = String::new();
+    let make = |(stype, ver, cond): Event| async move {
+        let sub = create_sub(sid, token, stype, ver, cond.clone(), auth_refused).await;
+        ((stype, ver, cond), sub)
+    };
+    // The chat's messages first, on their own; the rest a few at a time, told in this order.
+    let mut subs = subs.into_iter();
+    let chat = subs.next().map(make);
+    let rest = futures_util::stream::iter(subs).map(make).buffered(SUBS_AT_ONCE);
+    let mut made = std::pin::pin!(futures_util::stream::iter(chat).then(|chat| chat).chain(rest));
+    while let Some((event, sub)) = made.next().await {
+        match sub {
+            Sub::Made => MODERATE_ON.set(MODERATE_ON.get() || event.0 == "channel.moderate"),
+            Sub::Refused => refused.push(event.0),
+            Sub::Failed(e) => {
+                why = e;
+                failed.push(event);
+            }
+            Sub::Stop => return Vec::new(),
         }
+    }
+    if !failed.is_empty() {
+        crate::warn(format!(
+            "Twitch: {} of this channel's events couldn't be asked for ({why}); trying again",
+            failed.len()
+        ));
     }
     if !refused.is_empty() {
         crate::say(format!(
@@ -2541,13 +2538,41 @@ async fn create_all_subscriptions(
             refused.join(", ")
         ));
     }
+    failed
 }
+
+/// Asks again for the events that failed, with growing waits, for as long as the session lasts.
+async fn ask_again(sid: &str, token: &str, mut failed: Vec<Event>, auth_refused: &AtomicBool) {
+    let mut retries = 0;
+    while !failed.is_empty() {
+        tokio::time::sleep(crate::http::reconnect_delay(&mut retries, 300)).await;
+        for (stype, ver, cond) in std::mem::take(&mut failed) {
+            match create_sub(sid, token, stype, ver, cond.clone(), auth_refused).await {
+                Sub::Made if stype == "channel.moderate" => MODERATE_ON.set(true),
+                Sub::Made | Sub::Refused => {}
+                Sub::Failed(_) => failed.push((stype, ver, cond)),
+                Sub::Stop => return,
+            }
+        }
+        if failed.is_empty() {
+            crate::say("Twitch: every event of this channel is on again".into());
+        }
+    }
+}
+
+/// An event to ask for: its type, version and condition.
+type Event = (&'static str, &'static str, Value);
+
+/// Subscriptions asked for together: each takes Twitch a tenth of a second or two, and there are over 60.
+const SUBS_AT_ONCE: usize = 4;
 
 /// How a subscription went.
 enum Sub {
     Made,
     /// Twitch said this account can't have it.
     Refused,
+    /// No answer, or Twitch had a problem: worth asking again.
+    Failed(String),
     /// The rest shouldn't be tried (the token or the session is gone).
     Stop,
 }
@@ -2596,13 +2621,14 @@ async fn create_sub(
         }
     }))
     .unwrap();
-    let res = match crate::http::request("POST", &url, &headers, &body).await {
+    // Asked twice, it is there once (409).
+    let res = match crate::http::read("POST", &url, &headers, &body).await {
         Ok(r) => r,
-        Err(e) => {
-            crate::error(format!("Twitch: create sub {sub_type}: {e}"));
-            return Sub::Made;
-        }
+        Err(e) => return Sub::Failed(e),
     };
+    if matches!(res.status, 429 | 500..) {
+        return Sub::Failed(format!("HTTP {}", res.status));
+    }
     if res.status == 401 {
         auth_refused.store(true, Ordering::Relaxed);
         crate::warn("Twitch: token rejected (HTTP 401); refreshing...".into());
@@ -2618,7 +2644,7 @@ async fn create_sub(
         crate::debug(format!("Twitch: {sub_type} refused: {}", res.text()));
         return Sub::Refused;
     }
-    if res.status != 202 && res.status != 200 {
+    if !matches!(res.status, 200 | 202 | 409) {
         crate::error(format!(
             "Twitch: create sub {sub_type} HTTP {}: {}",
             res.status,
@@ -2842,7 +2868,7 @@ pub(crate) fn handle_notification(
             let mut args = Obj::new();
             populate_broadcaster_vars(&mut args, broadcaster);
             populate_user_vars(&mut args, chatter_id, chatter_login, chatter_name, role, sub);
-            set_badges_with(&mut args, source_badges.unwrap_or(local_badges), is_shared);
+            set_badges(&mut args, source_badges.unwrap_or(local_badges), is_shared);
             if is_shared {
                 args.insert("fromSharedChat".into(), true.into());
                 event_by(&mut args, event, "source_broadcaster", "sourceBroadcaster");
@@ -5114,7 +5140,7 @@ pub async fn load_public_badges(channel_id: &str) {
     }
     for (q, at, is_channel) in queries {
         let body = json!({ "query": q }).to_string();
-        let Ok(r) = crate::http::request("POST", "https://gql.twitch.tv/gql", &headers, body.as_bytes()).await else {
+        let Ok(r) = crate::http::read("POST", "https://gql.twitch.tv/gql", &headers, body.as_bytes()).await else {
             continue;
         };
         let Ok(v) = serde_json::from_slice::<Value>(&r.body) else {
@@ -5184,7 +5210,7 @@ pub async fn public_profile(user_id: &str) -> Option<Value> {
     let q = json!({
         "query": format!("{{ user(id: \"{user_id}\") {{ bannerImageURL createdAt profileImageURL(width: 150) }} }}")
     });
-    let r = crate::http::request("POST", "https://gql.twitch.tv/gql", &headers, q.to_string().as_bytes())
+    let r = crate::http::read("POST", "https://gql.twitch.tv/gql", &headers, q.to_string().as_bytes())
         .await
         .ok()?;
     let v: Value = serde_json::from_slice(&r.body).ok()?;
@@ -5247,11 +5273,6 @@ pub fn points_icon() -> String {
     SEEN.with_borrow(|s| s.points_icon.clone())
 }
 
-/// The primary brand colour of the channel, if known (#RRGGBB).
-pub fn channel_primary_color() -> String {
-    SEEN.with_borrow(|s| s.primary_color.clone())
-}
-
 /// Sets the channel's primary brand colour.
 pub fn set_channel_primary_color(hex: &str) {
     let clean = hex.trim().trim_start_matches('#');
@@ -5276,7 +5297,7 @@ pub async fn load_public_rewards(channel_id: &str) {
     );
     let body = json!({ "query": q }).to_string();
     SEEN.with_borrow_mut(|s| s.rewards_asked = Some(std::time::Instant::now()));
-    let Ok(r) = crate::http::request("POST", "https://gql.twitch.tv/gql", &headers, body.as_bytes()).await else {
+    let Ok(r) = crate::http::read("POST", "https://gql.twitch.tv/gql", &headers, body.as_bytes()).await else {
         return;
     };
     if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
@@ -6256,7 +6277,7 @@ pub(crate) mod tests {
         absorb_public_rewards(&json!({"customRewards": [{"id": "r7", "title": "Public", "cost": 2}]}));
         assert_eq!(reward_look("r7").unwrap().title, "Own");
         set_channel_primary_color("FFB4CB");
-        assert_eq!(channel_primary_color(), "#FFB4CB");
+        assert_eq!(SEEN.with_borrow(|s| s.primary_color.clone()), "#FFB4CB");
     }
 
     #[test]
@@ -6697,20 +6718,106 @@ pub(crate) mod tests {
         url
     }
 
-    /// A local subscriptions endpoint that answers every request with `status`.
-    async fn mock_subs(status: u16) -> String {
+    /// A local subscriptions endpoint: `status` answers each request, given how many came before it.
+    async fn mock_subs(status: impl Fn(usize) -> u16 + 'static) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/eventsub/subscriptions", listener.local_addr().unwrap());
         tokio::task::spawn_local(async move {
+            let mut asked = 0;
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf).await;
+                let status = status(asked);
+                asked += 1;
                 let reply = format!("HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
                 let _ = stream.write_all(reply.as_bytes()).await;
             }
         });
         url
+    }
+
+    /// An event Twitch had no answer for is asked for again, and only that one.
+    #[test]
+    fn an_event_that_failed_is_asked_for_again() {
+        crate::engine::tests::run(async {
+            let asked = Rc::new(std::cell::Cell::new(0));
+            let count = asked.clone();
+            let url = mock_subs(move |n| {
+                count.set(n + 1);
+                match n {
+                    0 => 503,
+                    9 => 429,
+                    _ => 202,
+                }
+            })
+            .await;
+            SUBS_URL.with_borrow_mut(|s| *s = url);
+            let refused = AtomicBool::new(false);
+            let failed = create_all_subscriptions("s", "t", "1", "1", crate::roles::Role::Broadcaster, &refused).await;
+            let all = asked.get();
+            assert_eq!(failed.len(), 2);
+            assert_eq!(failed[0].0, "channel.chat.message");
+            ask_again("s", "t", failed, &refused).await;
+            assert_eq!(asked.get(), all + 2);
+            SUBS_URL.with_borrow_mut(|s| *s = format!("{HELIX_URL}/eventsub/subscriptions"));
+        });
+    }
+
+    /// The chat's messages first and alone, then the rest a few at a time; none after the login was refused.
+    #[test]
+    fn events_are_asked_for_a_few_at_a_time_and_stop_with_the_login() {
+        use std::cell::Cell;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (refused_at, asked) in [(usize::MAX, 64..=64), (0, 1..=1), (10, 11..=14)] {
+            crate::engine::tests::run(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/eventsub/subscriptions", listener.local_addr().unwrap());
+                let (kinds, now, most) = (
+                    Rc::new(RefCell::new(Vec::new())),
+                    Rc::new(Cell::new(0)),
+                    Rc::new(Cell::new(0)),
+                );
+                let (seen, busy, peak) = (kinds.clone(), now.clone(), most.clone());
+                tokio::task::spawn_local(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let (seen, busy, peak) = (seen.clone(), busy.clone(), peak.clone());
+                        tokio::task::spawn_local(async move {
+                            let mut buf = [0u8; 4096];
+                            while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                                let at = seen.borrow().len();
+                                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                let body: Value = serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+                                seen.borrow_mut().push(body["type"].as_str().unwrap().to_owned());
+                                busy.set(busy.get() + 1);
+                                if at > 0 {
+                                    peak.set(peak.get().max(busy.get()));
+                                } else {
+                                    assert_eq!(busy.get(), 1);
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                                assert!(at > 0 || seen.borrow().len() == 1, "the chat waits for nothing else");
+                                busy.set(busy.get() - 1);
+                                let status = if at >= refused_at { 401 } else { 202 };
+                                let reply = format!("HTTP/1.1 {status} X\r\nContent-Length: 2\r\n\r\n{{}}");
+                                if stream.write_all(reply.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                });
+                SUBS_URL.with_borrow_mut(|s| *s = url);
+                let refused = AtomicBool::new(false);
+                create_all_subscriptions("s", "t", "1", "1", crate::roles::Role::Broadcaster, &refused).await;
+                SUBS_URL.with_borrow_mut(|s| *s = format!("{HELIX_URL}/eventsub/subscriptions"));
+                let kinds = kinds.borrow();
+                assert_eq!(kinds[0], "channel.chat.message");
+                assert!(asked.contains(&kinds.len()), "{}", kinds.len());
+                assert_eq!(refused.load(Ordering::Relaxed), refused_at < 64);
+                assert!(most.get() <= SUBS_AT_ONCE && (refused_at == 0 || most.get() > 1));
+            });
+        }
     }
 
     #[test]
@@ -6938,7 +7045,7 @@ pub(crate) mod tests {
                 "payload": {"session": {"id": "s1", "keepalive_timeout_seconds": 10}},
             });
             let url = mock_eventsub(Some(welcome)).await;
-            let subs = mock_subs(401).await;
+            let subs = mock_subs(|_| 401).await;
             SUBS_URL.with_borrow_mut(|s| *s = subs);
             let session = bot_eventsub(engine.clone(), cfg.clone(), url, account("10", "me", "t"));
             let ended = tokio::time::timeout(Duration::from_secs(5), session).await;

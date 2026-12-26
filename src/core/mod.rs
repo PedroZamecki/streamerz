@@ -68,6 +68,7 @@ pub(crate) mod stream_studio;
 pub mod table;
 pub mod templates;
 pub mod timers;
+mod twitch_settings;
 pub mod undo;
 pub mod view;
 pub mod voices;

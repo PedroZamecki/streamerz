@@ -11,7 +11,7 @@ pub(crate) mod session;
 use crate::commands::Chat;
 use crate::engine::Engine;
 use crate::model::Obj;
-use crate::runner::{ask, ConnectionCommand, Handle, ReplyErrors};
+use crate::runner::{ask, signed_out, ConnectionCommand, Handle, ReplyErrors};
 use crate::Config;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -88,9 +88,8 @@ pub fn reward_removed(id: &str) {
     known_rewards(&json!({"data": []}));
 }
 
-/// Public Pusher app key used by kick.com (rotated 2026-10; a dead key answers `pusher:error` 4001).
+/// With the public app key kick.com uses (rotated 2026-10; a dead key answers `pusher:error` 4001).
 // ponytail: hardcoded; ask web.kick.com/api/v1/realtime/connection if it keeps rotating.
-pub const KICK_PUSHER_KEY: &str = "34bf7a0ff419a2a775b9";
 pub const KICK_PUSHER_URL: &str =
     "wss://ws-us2.pusher.com/app/34bf7a0ff419a2a775b9?protocol=7&client=js&version=7.6.0&flash=false";
 pub const KICK_API_BASE: &str = "https://api.kick.com/public/v1";
@@ -181,11 +180,6 @@ impl KickConfig {
     /// Whether the Custom VPS relay includes the `follows` group.
     pub fn relay_wants_follows(&self) -> bool {
         self.effective_relay_events().iter().any(|g| g == "follows")
-    }
-
-    /// Kick v1 webhook event names requested by the active Custom VPS relay groups.
-    pub fn relay_kick_event_names(&self) -> Vec<&'static str> {
-        follows::expand_relay_event_groups(&self.effective_relay_events())
     }
 
     /// The fallback for follows, when it is a source other than the main one (none for Automatic,
@@ -324,15 +318,6 @@ pub enum KickCmd {
         message_id: String,
         resp: oneshot::Sender<Result<(), String>>,
     },
-    GetStatus(oneshot::Sender<KickStatus>),
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct KickStatus {
-    pub connected: bool,
-    pub channel: String,
-    pub channel_id: Option<u64>,
-    pub chatroom_id: Option<u64>,
 }
 
 pub type KickHandle = Handle<KickCmd>;
@@ -549,14 +534,6 @@ impl KickHandle {
         })
         .await
     }
-
-    pub async fn get_status(&self) -> KickStatus {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        if self.tx.send(KickCmd::GetStatus(resp_tx)).is_err() {
-            return KickStatus::default();
-        }
-        resp_rx.await.unwrap_or_default()
-    }
 }
 
 pub fn start(engine: Rc<Engine>, cfg: &Arc<watch::Sender<Config>>) -> KickHandle {
@@ -703,16 +680,6 @@ impl Runner {
                 KickCmd::DeleteMessage { message_id, resp } => {
                     let res = delete_message(&self.engine, &self.cfg, &message_id).await;
                     let _ = resp.send(res);
-                }
-                KickCmd::GetStatus(resp) => {
-                    let c = self.cfg.borrow();
-                    let status = KickStatus {
-                        connected: self.connected.load(Ordering::Relaxed),
-                        channel: c.kick.channel.clone(),
-                        channel_id: c.kick.channel_id,
-                        chatroom_id: c.kick.chatroom_id,
-                    };
-                    let _ = resp.send(status);
                 }
             }
         }
@@ -927,18 +894,8 @@ fn monitor_pusher(
     connected: Arc<AtomicBool>,
     reader: impl Future<Output = ()>,
 ) -> impl Future<Output = ()> {
-    let mut config = cfg.subscribe();
-    let mut signed_in = config.borrow().kick.broadcaster.is_some();
+    let logout = signed_out(cfg, |c| c.kick.broadcaster.is_some());
     async move {
-        let logout = async {
-            let _ = config
-                .wait_for(|c| {
-                    let was_signed_in = signed_in;
-                    signed_in = c.kick.broadcaster.is_some();
-                    was_signed_in && !signed_in
-                })
-                .await;
-        };
         tokio::select! {
             biased;
             () = logout => disconnect_pusher(&engine, &connected),
@@ -1259,7 +1216,7 @@ async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Resu
         None => Vec::new(),
     };
     let url = api_url(path)?;
-    let r = crate::http::request(method, &url, &headers, &body).await?;
+    let r = crate::http::call(method, &url, &headers, &body).await?;
     api_answer(method, path, &r)
 }
 
@@ -1334,7 +1291,7 @@ pub async fn fetch_kick_user(token: &str) -> Result<(u64, String), String> {
         ("Authorization".into(), format!("Bearer {token}")),
         ("Accept".into(), "application/json".into()),
     ];
-    let resp = crate::http::request("GET", &url, &headers, b"").await?;
+    let resp = crate::http::read("GET", &url, &headers, b"").await?;
     if (200..300).contains(&resp.status) {
         let val = serde_json::from_slice::<Value>(&resp.body)
             .map_err(|e| format!("Invalid JSON from Kick users API: {e}"))?;
@@ -1386,7 +1343,7 @@ pub async fn run_pusher_loop_url(
             engine.set_chat_modes("kick", None);
             let url = format!("https://kick.com/api/v2/channels/{channel}");
             let headers = [("Accept".to_string(), "application/json".to_string())];
-            crate::http::request("GET", &url, &headers, b"")
+            crate::http::read("GET", &url, &headers, b"")
                 .await
                 .ok()
                 .filter(|r| r.status == 200)
@@ -1479,7 +1436,7 @@ pub async fn run_pusher_loop_url(
                     crate::emote_events::Abort(tokio::task::spawn_local(async move {
                         let h = [("Accept".to_string(), "application/json".to_string())];
                         let url = format!("https://kick.com/api/v2/channels/{channel}/rewards");
-                        if let Some(r) = crate::http::request("GET", &url, &h, b"")
+                        if let Some(r) = crate::http::read("GET", &url, &h, b"")
                             .await
                             .ok()
                             .filter(|r| r.status == 200)
@@ -1889,7 +1846,7 @@ async fn fetch_kick_recent_messages(
     }
     let url = format!("https://kick.com/api/v2/channels/{channel_id}/messages");
     let headers = [("Accept".to_string(), "application/json".to_string())];
-    let Ok(res) = crate::http::request("GET", &url, &headers, b"").await else {
+    let Ok(res) = crate::http::read("GET", &url, &headers, b"").await else {
         return (Vec::new(), None);
     };
     if res.status != 200 {
@@ -2600,7 +2557,7 @@ pub async fn kick_extras(engine: Rc<Engine>, channel: String, user_id: Option<u6
             continue;
         }
         let h = [("Accept".to_string(), "application/json".to_string())];
-        let Ok(r) = crate::http::request("GET", &format!("https://kick.com/api/v2/channels/{channel}"), &h, b"").await
+        let Ok(r) = crate::http::read("GET", &format!("https://kick.com/api/v2/channels/{channel}"), &h, b"").await
         else {
             engine.set_chat_viewers("kick", None);
             continue;
@@ -2714,7 +2671,7 @@ pub async fn last_live(channel: &str) -> Option<LastLive> {
         "https://kick.com/api/v2/channels/{}/videos",
         crate::commands::url_encode(channel)
     );
-    let r = crate::http::request("GET", &url, &h, b"").await.ok()?;
+    let r = crate::http::read("GET", &url, &h, b"").await.ok()?;
     let live = serde_json::from_slice::<Value>(&r.body)
         .ok()
         .and_then(|v| last_live_from(&v));

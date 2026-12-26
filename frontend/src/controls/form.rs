@@ -1365,11 +1365,6 @@ impl Render for Form {
                 let about = self.model["fields"][index]["tip"].as_str().map(str::to_owned);
                 let has_variables = self.model["variables"].as_array().is_some_and(|v| !v.is_empty());
                 let insertable = has_variables && matches!(self.fields[index], Field::Text(_) | Field::Multi(_));
-                let variables = if insertable {
-                    self.model["variables"].as_array().cloned().unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
                 let height = if insertable { height.max(54.0_f32) } else { height };
                 let owner = cx.entity().downgrade();
                 body = body.child(
@@ -1398,9 +1393,18 @@ impl Render for Form {
                                             .ghost()
                                             .label(tr("forms.insert_variable"))
                                             .disabled(self.pending)
-                                            .dropdown_menu(move |mut menu, _, _| {
-                                                for name in variables.iter().filter_map(Value::as_str) {
-                                                    let value = format!("%{name}%");
+                                            .dropdown_menu(move |mut menu, _, cx| {
+                                                let Some(form) = owner.upgrade() else {
+                                                    return menu;
+                                                };
+                                                let names: Vec<String> = form.read(cx).model["variables"]
+                                                    .as_array()
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .filter_map(Value::as_str)
+                                                    .map(|name| format!("%{name}%"))
+                                                    .collect();
+                                                for value in names {
                                                     let owner = owner.clone();
                                                     menu = menu.item(PopupMenuItem::new(value.clone()).on_click(
                                                         move |_, window, cx| {

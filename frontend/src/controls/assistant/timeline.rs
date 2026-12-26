@@ -503,8 +503,7 @@ impl AiDrawer {
         let reading_back = !self.following && !self.at_end(px(24.));
         div()
             .relative()
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .child(
                 div()
                     .id(SharedString::from(format!("{}-timeline", self.prefix)))

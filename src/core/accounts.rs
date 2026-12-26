@@ -5,6 +5,7 @@
 //! so MCP and any frontend reach exactly the same behaviour. Credentials never enter a model: it names
 //! who is logged in, never their token.
 
+use super::view::{button, buttons, state};
 use crate::{
     automation::schema::{F, W::*},
     engine::{community::Leftover, Engine},
@@ -819,12 +820,6 @@ fn channel_card(engine: &Rc<Engine>, p: P, name: &str, peek: bool) -> (Option<St
     (Some(known).filter(|known| !known.is_empty()), file)
 }
 
-/// The chat room a platform's column shows: the channel's name (the logged-in broadcaster's own when no
-/// other is set) and its picture file.
-pub fn room(engine: &Rc<Engine>, platform: &str) -> Value {
-    room_with(engine, platform, false)
-}
-
 pub fn room_with(engine: &Rc<Engine>, platform: &str, peek: bool) -> Value {
     let Some(p) = P::from_slug(platform) else {
         return json!({"name": "", "picture": ""});
@@ -925,11 +920,6 @@ fn tiktok_account_file(engine: &Rc<Engine>, peek: bool) -> String {
     String::new()
 }
 
-/// An account's picture file for the chat's send box (`bot` picks the slot; TikTok has the browser account).
-pub fn account_picture(engine: &Rc<Engine>, platform: &str, bot: bool) -> String {
-    account_picture_with(engine, platform, bot, false)
-}
-
 pub fn account_picture_with(engine: &Rc<Engine>, platform: &str, bot: bool, peek: bool) -> String {
     if peek {
         return String::new();
@@ -948,12 +938,6 @@ pub fn account_picture_with(engine: &Rc<Engine>, platform: &str, bot: bool, peek
 
 // Model
 
-fn button(id: &str, label: &str, icon: &str) -> Value {
-    json!({"id": id, "label": label, "icon": icon})
-}
-fn buttons(list: Vec<Value>) -> Value {
-    json!({"type": "buttons", "buttons": list})
-}
 fn section(title: &str, brand: &str, rows: Vec<Value>) -> Value {
     let mut section = json!({"title": title, "icon": "", "rows": rows});
     if !brand.is_empty() {
@@ -963,9 +947,6 @@ fn section(title: &str, brand: &str, rows: Vec<Value>) -> Value {
         section["card"] = true.into();
     }
     section
-}
-fn state(health: &str, text: &str) -> Value {
-    json!({"health": health, "text": text})
 }
 
 pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
