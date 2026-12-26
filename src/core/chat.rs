@@ -14,8 +14,9 @@ use crate::{
     i18n::{tr, trf},
 };
 use serde_json::{json, Value};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 /// The most lines one answer carries (the log keeps at most `ChatLimits::MOST` anyway).
 const MOST: usize = 1000;
@@ -24,9 +25,59 @@ const LONGEST_MESSAGE: usize = 2000;
 /// The most emotes one section of the picker carries.
 const MOST_EMOTES: usize = 500;
 
+/// How often `chat::read` re-checks background emote catalog loading when config has not changed.
+const EMOTES_RECHECK: Duration = Duration::from_secs(60);
+
+#[derive(PartialEq)]
+struct LookStamp {
+    emotes_rev: usize,
+    locale: &'static str,
+    memory_saver: bool,
+    roles: [(u8, String); 4],
+    tiktok_rights: (bool, bool),
+    badge_changes: u64,
+}
+
+#[derive(PartialEq)]
+struct PageStamp {
+    peek: bool,
+    connected: [bool; 4],
+    has: [bool; 4],
+    ended: [bool; 4],
+    as_broadcaster: [bool; 4],
+    viewers: [Option<u64>; 4],
+    modes: [Option<crate::engine::ChatModes>; 2],
+    bridge_feeds: [Option<bool>; 2],
+    tiktok_ready: bool,
+    tiktok_user: String,
+    tiktok_avatar: String,
+}
+
+struct ReadCache {
+    engine: std::rc::Weak<Engine>,
+    config_rx: tokio::sync::watch::Receiver<crate::Config>,
+    emotes_checked: Instant,
+    cleared: u64,
+    log_gen: u64,
+    log_head: u64,
+    log_trimmed: u64,
+    has_sources: bool,
+    look_stamp: LookStamp,
+    page_stamp: PageStamp,
+    configured: [bool; 4],
+    rooms: [Value; 4],
+    pictures: [String; 4],
+    kept_count: usize,
+    look: u64,
+    words: u64,
+    page_print: u64,
+}
+
 thread_local! {
     /// Lines up to this `seq` were cleared from the view (Clear): the engine keeps them for the rest.
     static CLEARED: Cell<u64> = const { Cell::new(0) };
+    /// Last unchanged chat read state, so repeat reads skip rebuilding lines, modes and page JSON.
+    static READ_CACHE: RefCell<Option<ReadCache>> = const { RefCell::new(None) };
 }
 
 pub fn supports(domain: &str) -> bool {
@@ -590,18 +641,15 @@ fn source_avatar(engine: &Rc<Engine>, platform: &str, source: &SourceChannel) ->
 
 /// A number for all that lines are drawn with besides themselves: the options, what our role allows, the badge
 /// sets, the emotes and the names and pictures found later. A view drawn with another one starts over.
-fn look(engine: &Rc<Engine>, config: &crate::Config) -> u64 {
+fn look_with(engine: &Rc<Engine>, config: &crate::Config, roles: &[(u8, String); 4]) -> (u64, bool) {
     let window = &config.window;
-    let roles = PLATFORMS.map(|platform| {
-        let (role, me) = crate::roles::get(platform);
-        (role as u8, me)
-    });
-    let sources: Vec<_> = engine
-        .chat_sources()
+    let raw_sources = engine.chat_sources();
+    let has_sources = !raw_sources.is_empty();
+    let sources: Vec<_> = raw_sources
         .iter()
         .map(|(platform, source)| source_avatar(engine, platform, source))
         .collect();
-    super::protocol::fingerprint(&(
+    let hash = super::protocol::fingerprint(&(
         (&window.chat_hidden, window.chat_no_time, window.chat_no_badges),
         (window.chat_youtube_tag, window.chat.save_history, crate::memory_saver()),
         crate::emotes::REV.load(std::sync::atomic::Ordering::Relaxed),
@@ -609,7 +657,8 @@ fn look(engine: &Rc<Engine>, config: &crate::Config) -> u64 {
         (roles, crate::core::moderation_tiktok::chat_rights()),
         crate::twitch::badge_changes(),
         (engine.moderator_bridge.raid_channels(), sources),
-    ))
+    ));
+    (hash, has_sources)
 }
 
 /// One line for a frontend.
@@ -923,28 +972,31 @@ fn view(config: &crate::Config, present: &[&str]) -> String {
     id.into()
 }
 
-fn hidden(engine: &Rc<Engine>) -> Vec<String> {
-    engine.config().window.chat_hidden.clone()
-}
-
 /// The platforms' bar: who is connected, who we can send to, their viewers. A peek (an assistant's read)
 /// looks up no picture.
-fn platforms(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
-    let config = engine.config();
-    let viewers = engine.chat_viewers();
+fn platforms(
+    engine: &Rc<Engine>,
+    config: &crate::Config,
+    viewers: [Option<u64>; 4],
+    peek: bool,
+) -> (Vec<Value>, [Value; 4], [String; 4]) {
     let hidden = &config.window.chat_hidden;
-    PLATFORMS
+    let mut rooms: [Value; 4] = std::array::from_fn(|_| Value::Null);
+    let mut pictures: [String; 4] = std::array::from_fn(|_| String::new());
+    let list = PLATFORMS
         .iter()
         .enumerate()
         .map(|(at, &platform)| {
             let connected = engine.chat_connected(platform);
-            let sends = crate::engine::can_send(&config, platform);
-            let (sender, senders) = sender(engine, &config, platform);
-            let mut sender = sender;
+            let sends = crate::engine::can_send(config, platform);
+            let (mut sender, senders) = sender(engine, config, platform);
             if platform == "tiktok" || sender["name"].is_string() {
-                sender["picture"] =
-                    super::accounts::account_picture_with(engine, platform, sender["role"] == "bot", peek).into();
+                let pic = super::accounts::account_picture_with(engine, platform, sender["role"] == "bot", peek);
+                pictures[at] = pic.clone();
+                sender["picture"] = pic.into();
             }
+            let room = super::accounts::room_with(engine, platform, peek);
+            rooms[at] = room.clone();
             let visible = connected && !hidden.iter().any(|shown| shown == platform);
             let mode_items = if visible {
                 platform_mode_items(engine, platform)
@@ -985,7 +1037,7 @@ fn platforms(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
                 })
                 .collect();
             let mut plat = json!({
-                "sender": sender, "senders": senders, "room": super::accounts::room_with(engine, platform, peek),
+                "sender": sender, "senders": senders, "room": room,
                 "id": platform, "name": platform_name(platform), "connected": connected, "send": sends && connected,
                 "present": (connected || engine.chat_has(platform)) && !hidden.iter().any(|shown| shown == platform),
                 "shown": !hidden.iter().any(|shown| shown == platform),
@@ -1003,7 +1055,8 @@ fn platforms(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
             }
             plat
         })
-        .collect()
+        .collect();
+    (list, rooms, pictures)
 }
 
 fn uses_bot(engine: &Rc<Engine>, platform: &str, broadcaster: bool, bot: bool) -> bool {
@@ -1185,20 +1238,13 @@ fn mode_summary(items: &[ModeItem]) -> Option<(String, &'static str)> {
     Some((label, icon))
 }
 
-/// Active chat restrictions for a single platform (`(label, lucide icon)`), or `None` when none are on.
-fn platform_mode_status(engine: &Rc<Engine>, platform: &str) -> Option<(String, &'static str)> {
-    mode_summary(&platform_mode_items(engine, platform))
-}
-
-/// The chat modes worth telling the reader about, one line per platform (`Twitch: Slow mode (5s)`).
-fn modes(engine: &Rc<Engine>) -> Vec<String> {
-    let hidden = hidden(engine);
-    ["twitch", "kick"]
-        .into_iter()
-        .filter(|platform| engine.chat_connected(platform) && !hidden.iter().any(|shown| shown == platform))
+/// The chat modes worth telling the reader about, derived from the already-built platform list.
+fn modes_from(list: &[Value]) -> Vec<String> {
+    list.iter()
+        .filter(|platform| matches!(platform["id"].as_str(), Some("twitch" | "kick")))
         .filter_map(|platform| {
-            let (label, _) = platform_mode_status(engine, platform)?;
-            Some(format!("{}: {label}", platform_name(platform)))
+            let label = platform["modes"].as_str().filter(|s| !s.is_empty())?;
+            Some(format!("{}: {label}", platform["name"].as_str().unwrap_or_default()))
         })
         .collect()
 }
@@ -1269,6 +1315,50 @@ fn texts() -> Value {
     texts
 }
 
+fn platform_configured(config: &crate::Config, idx: usize, tiktok_user: &str, peek: bool) -> bool {
+    match idx {
+        0 => {
+            !config.twitch.channel.trim().is_empty()
+                || config.twitch.broadcaster.is_some()
+                || config.twitch.bot.is_some()
+        }
+        1 => {
+            !config.youtube.channel_id.trim().is_empty()
+                || config.youtube.broadcaster.is_some()
+                || config.youtube.bot.is_some()
+        }
+        2 => !config.kick.channel.trim().is_empty() || config.kick.broadcaster.is_some() || config.kick.bot.is_some(),
+        _ => !peek || !config.tiktok.channel.trim().is_empty() || !tiktok_user.is_empty(),
+    }
+}
+
+fn avatars_unchanged(engine: &Rc<Engine>, config: &crate::Config, cache: &ReadCache, peek: bool) -> bool {
+    for (idx, &platform) in PLATFORMS.iter().enumerate() {
+        if !cache.configured[idx] {
+            continue;
+        }
+        if super::accounts::room_with(engine, platform, peek) != cache.rooms[idx] {
+            return false;
+        }
+        if !peek {
+            let role = if platform == "tiktok" {
+                Some(false)
+            } else {
+                let [broadcaster, bot] = super::accounts::account_names(config, platform);
+                let use_bot = uses_bot(engine, platform, broadcaster.is_some(), bot.is_some());
+                (if use_bot { bot.is_some() } else { broadcaster.is_some() }).then_some(use_bot)
+            };
+            let pic = role
+                .map(|bot| super::accounts::account_picture_with(engine, platform, bot, false))
+                .unwrap_or_default();
+            if pic != cache.pictures[idx] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// The page: the platforms and the lines newer than the frontend's `seq` (or all of them).
 ///
 /// A request carries `gen` and `seq` (where the frontend is), `have` (how many lines it holds, to
@@ -1276,19 +1366,133 @@ fn texts() -> Value {
 /// `words` (the rest of the page and its texts, as it last got them: the same ones aren't sent again).
 pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let config = engine.config();
-    crate::emotes::load_local(&config);
-    let hidden = hidden(engine);
-    let hidden_ids: Vec<&str> = hidden.iter().map(String::as_str).collect();
+    let window = &config.window;
+    let peek = request["peek"] == true;
     let cleared = CLEARED.get();
     let head = engine.chat_last_seq();
     let asked = request.get("seq").and_then(Value::as_u64).filter(|seq| *seq <= head);
     let client_gen = request.get("gen").and_then(Value::as_u64).unwrap_or(0);
-    let look = look(engine, &config);
+    let req_trimmed = request.get("trimmed").and_then(Value::as_u64);
+    let req_have = request.get("have").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let req_look = request.get("look").and_then(Value::as_u64);
+    let req_words = request.get("words").and_then(Value::as_u64);
+    let req_page = request.get("page").and_then(Value::as_u64);
+
+    let locale = crate::i18n::active();
+    let memory_saver = crate::memory_saver();
+    let roles = PLATFORMS.map(|platform| {
+        let (role, me) = crate::roles::get(platform);
+        (role as u8, me)
+    });
+    let viewers_raw = engine.chat_viewers();
+    let bridge_feeds = [
+        engine.moderator_bridge.feed("twitch"),
+        engine.moderator_bridge.feed("youtube"),
+    ];
+    let pins_raw = engine.chat_pins();
+    let polls_raw = engine.chat_polls();
+    let no_dynamic = pins_raw.is_empty()
+        && polls_raw.is_empty()
+        && engine.held().is_empty()
+        && engine.moderator_bridge.held().is_empty()
+        && engine.moderator_bridge.raid_channels().is_empty();
+    let look_stamp = LookStamp {
+        emotes_rev: crate::emotes::REV.load(std::sync::atomic::Ordering::Relaxed),
+        locale,
+        memory_saver,
+        roles,
+        tiktok_rights: crate::core::moderation_tiktok::chat_rights(),
+        badge_changes: crate::twitch::badge_changes(),
+    };
+    let page_stamp = PageStamp {
+        peek,
+        connected: PLATFORMS.map(|platform| engine.chat_connected(platform)),
+        has: PLATFORMS.map(|platform| engine.chat_has(platform)),
+        ended: PLATFORMS.map(|platform| engine.chat_stream_ended(platform)),
+        as_broadcaster: PLATFORMS.map(|platform| engine.sends_as_broadcaster(platform)),
+        viewers: viewers_raw,
+        modes: engine.chat_modes(),
+        bridge_feeds,
+        tiktok_ready: engine.tiktok_bridge.ready(),
+        tiktok_user: engine.tiktok_bridge.user(),
+        tiktok_avatar: engine.tiktok_bridge.avatar(),
+    };
+
+    let (mut cached_look, mut cached_page, mut skip_emotes_load, mut fast_answer) = (None, None, false, None);
+    READ_CACHE.with_borrow_mut(|slot| {
+        let Some(cache) = slot.as_mut() else {
+            return;
+        };
+        if cache.engine.strong_count() == 0
+            || !std::ptr::eq(cache.engine.as_ptr(), Rc::as_ptr(engine))
+            || cache.config_rx.has_changed().unwrap_or(true)
+        {
+            return;
+        }
+        skip_emotes_load = cache.emotes_checked.elapsed() < EMOTES_RECHECK;
+        if !no_dynamic {
+            return;
+        }
+        if !cache.has_sources && cache.look_stamp == look_stamp {
+            cached_look = Some(cache.look);
+        }
+        if cache.look_stamp.locale == locale
+            && cache.look_stamp.memory_saver == memory_saver
+            && cache.look_stamp.roles[0].0 == look_stamp.roles[0].0
+            && cache.page_stamp == page_stamp
+            && avatars_unchanged(engine, &config, cache, peek)
+        {
+            cached_page = Some((cache.words, cache.page_print));
+        }
+        if cached_look.is_some()
+            && cached_page.is_some()
+            && asked == Some(head)
+            && head == cache.log_head
+            && client_gen == cache.log_gen
+            && cleared == cache.cleared
+            && req_trimmed == Some(cache.log_trimmed)
+            && req_have == cache.kept_count
+            && req_look == Some(cache.look)
+            && req_words == Some(cache.words)
+            && req_page == Some(cache.page_print)
+        {
+            let (generation, reset_sync, lines) = engine.chat_sync(client_gen, head.max(cleared));
+            let (trimmed, gone) = engine.chat_trimmed(req_trimmed);
+            if !reset_sync
+                && generation == cache.log_gen
+                && lines.is_empty()
+                && trimmed == cache.log_trimmed
+                && gone.as_ref().is_some_and(Vec::is_empty)
+            {
+                if !skip_emotes_load {
+                    crate::emotes::load_local(&config);
+                    cache.emotes_checked = Instant::now();
+                }
+                fast_answer = Some(json!({
+                    "domain": "chat",
+                    "chat": {
+                        "gen": generation, "reset": false, "look": cache.look, "seq": head, "lines": [],
+                        "trimmed": trimmed, "gone": [], "words": cache.words, "page": cache.page_print,
+                    }
+                }));
+            }
+        }
+    });
+    if let Some(answer) = fast_answer {
+        return Ok(answer);
+    }
+
+    if !skip_emotes_load {
+        crate::emotes::load_local(&config);
+    }
+    let hidden_ids: Vec<&str> = window.chat_hidden.iter().map(String::as_str).collect();
     let (generation, mut reset, mut lines) = engine.chat_sync(client_gen, asked.unwrap_or(0).max(cleared));
-    // The lines the view holds that were trimmed off for the limits since its last read: it drops just
-    // those (a busy chat trims at every read; filling the view again each time cost the whole log).
+    let (look, has_sources) = match cached_look {
+        Some(cached) if !reset && lines.iter().all(|line| line.source_channel.is_none()) => (cached, false),
+        _ => look_with(engine, &config, &look_stamp.roles),
+    };
     let upto = asked.unwrap_or(0);
-    let (trimmed, gone) = engine.chat_trimmed(request.get("trimmed").and_then(Value::as_u64));
+    let (trimmed, gone) = engine.chat_trimmed(req_trimmed);
     let gone: Option<Vec<u64>> = gone.map(|gone| {
         gone.into_iter()
             .filter(|(seq, platform)| {
@@ -1297,12 +1501,13 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             .map(|(seq, _)| seq)
             .collect()
     });
+    let mut kept_count_for_cache = None;
     if !reset && asked.is_some() {
-        let have = request.get("have").and_then(Value::as_u64).unwrap_or(0) as usize;
         let held = engine.chat_count(cleared, upto, &hidden_ids);
-        // A line left the log other than by a trim, or a platform came back: fill the view again.
-        reset = have.saturating_sub(gone.as_ref().map_or(0, Vec::len)) != held
-            || request.get("look").and_then(Value::as_u64) != Some(look);
+        reset = req_have.saturating_sub(gone.as_ref().map_or(0, Vec::len)) != held || req_look != Some(look);
+        if !reset && upto == head {
+            kept_count_for_cache = Some(held);
+        }
     }
     if asked.is_none() {
         reset = true;
@@ -1310,17 +1515,17 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     if reset && head > 0 {
         lines = engine.chat_sync(u64::MAX, 0).2;
     }
-    let first_kept = lines
+    let visible_count = lines
         .iter()
         .filter(|line| line.seq > cleared && !hidden_ids.contains(&line.platform.as_str()))
-        .count()
-        .saturating_sub(MOST);
+        .count();
+    let first_kept = visible_count.saturating_sub(MOST);
     let show = Show {
-        time: !config.window.chat_no_time,
-        badges: !config.window.chat_no_badges,
+        time: !window.chat_no_time,
+        badges: !window.chat_no_badges,
     };
-    let can_reply = config.window.chat.save_history && !crate::memory_saver();
-    let youtube_tag = config.window.chat_youtube_tag;
+    let can_reply = window.chat.save_history && !memory_saver;
+    let youtube_tag = window.chat_youtube_tag;
     let models: Vec<Value> = lines
         .iter()
         .filter(|line| line.seq > cleared && !hidden_ids.contains(&line.platform.as_str()))
@@ -1331,24 +1536,52 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .last()
         .and_then(|line| line["seq"].as_u64())
         .unwrap_or(asked.unwrap_or(0));
-    let list = platforms(engine, request["peek"] == true);
+    let kept_count = kept_count_for_cache.unwrap_or_else(|| {
+        if reset {
+            visible_count.min(MOST)
+        } else {
+            engine.chat_count(cleared, head, &hidden_ids)
+        }
+    });
+
+    if let Some((words, print)) = cached_page {
+        if req_words == Some(words) && req_page == Some(print) {
+            READ_CACHE.with_borrow_mut(|slot| {
+                if let Some(cache) = slot.as_mut() {
+                    cache.cleared = cleared;
+                    cache.log_gen = generation;
+                    cache.log_head = head;
+                    cache.log_trimmed = trimmed;
+                    cache.has_sources = has_sources;
+                    cache.look = look;
+                    cache.kept_count = kept_count;
+                    if !skip_emotes_load {
+                        cache.emotes_checked = Instant::now();
+                    }
+                }
+            });
+            return Ok(json!({
+                "domain": "chat",
+                "chat": {
+                    "gen": generation, "reset": reset, "look": look, "seq": last.max(asked.unwrap_or(0)), "lines": models,
+                    "trimmed": trimmed, "gone": if reset { Vec::new() } else { gone.unwrap_or_default() },
+                    "words": words, "page": print,
+                }
+            }));
+        }
+    }
+
+    let (list, rooms, pictures) = platforms(engine, &config, viewers_raw, peek);
     let connected = list
         .iter()
         .any(|platform| platform["present"] == true && platform["connected"] == true);
-    let history_off = !config.window.chat.save_history || crate::memory_saver();
-    // All the texts depend on.
-    let words = super::protocol::fingerprint(&(
-        crate::i18n::active(),
-        config.workspace.is_automation(),
-        connected && history_off,
-    ));
-    let texts = (request["words"] != words).then(|| {
+    let history_off = !window.chat.save_history || memory_saver;
+    let words = super::protocol::fingerprint(&(locale, config.workspace.is_automation(), connected && history_off));
+    let texts = (req_words != Some(words)).then(|| {
         let mut texts = texts();
-        // An empty chat offers the setup too, where the window has it.
         if config.workspace.is_automation() {
             texts["quickConfigure"] = tr("nav.page.quick_configure").into();
         }
-        // A connected chat with nothing to show isn't missing a login: its lines just aren't kept.
         if connected && history_off {
             texts["empty"] = tr("chat.history_disabled_title").into();
         }
@@ -1356,8 +1589,7 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     });
     let now_ms = crate::fmt::now_ms();
     let twitch_mods = crate::roles::get("twitch").0.moderates();
-    let pins: Vec<Value> = engine
-        .chat_pins()
+    let pins: Vec<Value> = pins_raw
         .iter()
         .filter(|pin| pin.live(now_ms) && !hidden_ids.contains(&pin.platform.as_str()))
         .map(|pin| {
@@ -1379,8 +1611,7 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             })
         })
         .collect();
-    let polls: Vec<Value> = engine
-        .chat_polls()
+    let polls: Vec<Value> = polls_raw
         .iter()
         .filter(|poll| !hidden_ids.contains(&poll.platform.as_str()))
         .map(|poll| {
@@ -1423,15 +1654,15 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         held_of(engine)
     };
     if !hidden_ids.contains(&"youtube") {
+        let no_yt = config.youtube.broadcaster.is_none();
         held.extend(engine.moderator_bridge.held().into_iter().map(|mut message| {
             message["title"] = tr("chat.browser_youtube_held").into();
             message["allow"] = tr("chat.held_approve").into();
             message["deny"] = tr("chat.held_ban").into();
-            message["cannotBan"] = (engine.config().youtube.broadcaster.is_none() || message["userId"] == "").into();
+            message["cannotBan"] = (no_yt || message["userId"] == "").into();
             message
         }));
     }
-    let viewers_raw = engine.chat_viewers();
     let any_viewers = viewers_raw.iter().any(|v| v.is_some());
     let sum_viewers: u64 = viewers_raw.iter().flatten().copied().sum();
     let total_viewers = any_viewers.then(|| compact_viewers(sum_viewers));
@@ -1440,6 +1671,7 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .enumerate()
         .filter_map(|(idx, &count)| count.map(|c| (platform_name(PLATFORMS[idx]).to_string(), compact_viewers(c))))
         .collect();
+    let modes = modes_from(&list);
     let mut chat = json!({
         "gen": generation, "reset": reset, "look": look, "seq": last.max(asked.unwrap_or(0)), "lines": models,
         "trimmed": trimmed, "gone": if reset { Vec::new() } else { gone.unwrap_or_default() },
@@ -1449,19 +1681,43 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         chat["texts"] = texts;
     }
     let mut page = json!({
-        "platforms": list, "connected": connected, "history": config.window.chat.save_history && !crate::memory_saver(),
+        "platforms": list, "connected": connected, "history": window.chat.save_history && !memory_saver,
         "historyDisabled": history_off,
-        "canEnableHistory": !crate::memory_saver(),
+        "canEnableHistory": !memory_saver,
         "browserModerationEnabled": !config.moderator_bridge_token.is_empty(),
-        "browserFeeds": {"twitch": engine.moderator_bridge.feed("twitch"), "youtube": engine.moderator_bridge.feed("youtube")},
+        "browserFeeds": {"twitch": bridge_feeds[0], "youtube": bridge_feeds[1]},
         "quickActions": {"global": quick_actions(&config, QUICK_SCOPES[0]), "message": quick_actions(&config, QUICK_SCOPES[2]), "event": quick_actions(&config, QUICK_SCOPES[3])},
         "pins": pins, "polls": polls, "held": held, "totalViewers": total_viewers, "viewersBreakdown": viewers_breakdown,
-        "modes": modes(engine), "fadeIn": config.window.chat.fade_in, "stillEmotes": config.window.chat_still_emotes, "hoverPause": !config.window.chat_no_hover_pause, "me": my_names(&config),
+        "modes": modes, "fadeIn": window.chat.fade_in, "stillEmotes": window.chat_still_emotes, "hoverPause": !window.chat_no_hover_pause, "me": my_names(&config),
         "view": view(&config, &list.iter().filter(|platform| platform["present"] == true).filter_map(|platform| platform["id"].as_str()).collect::<Vec<_>>()),
     });
     let print = super::protocol::fingerprint(&page);
+    if no_dynamic {
+        let configured = std::array::from_fn(|idx| platform_configured(&config, idx, &page_stamp.tiktok_user, peek));
+        READ_CACHE.with_borrow_mut(|slot| {
+            *slot = Some(ReadCache {
+                engine: Rc::downgrade(engine),
+                config_rx: engine.subscribe(),
+                emotes_checked: Instant::now(),
+                cleared,
+                log_gen: generation,
+                log_head: head,
+                log_trimmed: trimmed,
+                has_sources,
+                look_stamp,
+                page_stamp,
+                configured,
+                rooms,
+                pictures,
+                kept_count,
+                look,
+                words,
+                page_print: print,
+            });
+        });
+    }
     chat["page"] = print.into();
-    if request["page"] != print {
+    if req_page != Some(print) {
         if let (Some(chat), Some(page)) = (chat.as_object_mut(), page.as_object_mut()) {
             chat.append(page);
         }
@@ -3224,6 +3480,49 @@ mod tests {
             assert!(ours["lines"][0]["acts"].as_array().unwrap().contains(&json!("ban")));
             engine.change(|config| config.window.chat_no_badges = true);
             assert_eq!(next(&faded)["reset"], true);
+            engine.change(|config| config.window.chat_no_badges = false);
+            engine.simulate_chat_connection("twitch", Some(true));
+            let steady = read(&engine, &json!({})).unwrap()["chat"].clone();
+            assert!(next(&steady)["platforms"].is_null());
+            // Mode change invalidates the cached page while connected.
+            engine.set_chat_modes(
+                "twitch",
+                Some(crate::engine::ChatModes {
+                    emote_only: true,
+                    ..Default::default()
+                }),
+            );
+            let with_mode = next(&steady);
+            assert!(with_mode["platforms"].is_array());
+            assert!(next(&with_mode)["platforms"].is_null());
+            // New line streams incrementally while keeping the cached page out of the reply.
+            engine
+                .inject_chat("twitch", "bob", "bob", "viewer", "yo", &json!({}))
+                .unwrap();
+            let with_line = next(&with_mode);
+            assert_eq!(with_line["reset"], false);
+            assert_eq!(with_line["lines"].as_array().unwrap().len(), 1);
+            assert!(with_line["platforms"].is_null());
+            // Locale change invalidates texts and page.
+            crate::i18n::set("pt_BR");
+            let pt = next(&with_line);
+            crate::i18n::set("en_US");
+            assert!(pt["texts"].is_object());
+            // Clear invalidates the cached fast path.
+            request_sync(&engine, json!({"op": "clear"})).unwrap();
+            let cleared = read(
+                &engine,
+                &json!({"gen": with_line["gen"], "seq": with_line["seq"], "have": 2, "look": with_line["look"],
+                    "trimmed": with_line["trimmed"], "page": with_line["page"], "words": with_line["words"]}),
+            )
+            .unwrap()["chat"]
+                .clone();
+            assert_eq!(cleared["reset"], true);
+            assert!(cleared["lines"].as_array().unwrap().is_empty());
+            CLEARED.set(0);
+            // Another engine never reuses the cached reply.
+            let other = crate::engine::tests::engine(json!({"actions": []}));
+            assert!(read(&other, &ask(&with_mode)).unwrap()["chat"]["platforms"].is_array());
         });
     }
 
