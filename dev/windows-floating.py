@@ -67,6 +67,9 @@ MOVING = base64.b64decode(
 
 @callback
 def scene_proc(hwnd, message, key, data):
+    if message == 0x84:
+        # A plain STATIC lets clicks through to what is behind it.
+        return 1
     if message == 0x201:
         clicks.append(hwnd)
     return call(original, hwnd, message, key, data)
@@ -269,9 +272,21 @@ if __name__ == "__main__":
         original = subclass(game, -4, c.cast(scene_proc, c.c_void_p).value)
         assert original
         show(game, 5)
+        # Up without the keyboard, which Windows may not give to a program started from behind: a click on it does.
+        for order in (-1, -2):
+            place(game, handle(order), 0, 0, 0, 0, 0x13)
         focus(game)
         pump(.35)
-        assert foreground() == game
+        if foreground() != game:
+            middle = w.POINT(user.GetSystemMetrics(0) // 2, user.GetSystemMetrics(1) // 2)
+            assert at(middle) == game and user.SetCursorPos(middle.x, middle.y), "another window is there"
+            pump(.05)
+            assert at(middle) == game, "another window is there"
+            press(True)
+            press(False)
+            pump(.35)
+            clicks.clear()
+        assert foreground() == game, "Windows kept another window in front"
         with tempfile.TemporaryDirectory() as folder:
             env = dict(os.environ, HOME=folder, USERPROFILE=folder, APPDATA=folder, LOCALAPPDATA=folder,
                        XDG_CONFIG_HOME=folder, XDG_CACHE_HOME=folder, XDG_RUNTIME_DIR=folder,
