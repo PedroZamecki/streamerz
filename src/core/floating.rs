@@ -74,7 +74,8 @@ impl Default for Settings {
             hide_bots: false,
             hidden: String::new(),
             exclude_capture: false,
-            key_code: 0,
+            // Ctrl+Shift+F9. Taken only while the chat is on.
+            key_code: 120,
             modifier_mask: crate::hotkeys::CTRL | crate::hotkeys::SHIFT,
         }
     }

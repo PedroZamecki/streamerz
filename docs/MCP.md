@@ -341,5 +341,5 @@ It never reads the desktop. For example, to place chat on the first screen, send
 | width, height | 160 to 1600 and 80 to 1600 |
 | opacity, textSize, seconds | 0 to 100, 10 to 40 and 1 to 300 |
 | look | default, compact or bubble |
-| keyCode, modifierMask | same codes as Hotkeys. Zero key turns off the lock shortcut |
+| keyCode, modifierMask | same codes as Hotkeys. The key is 120 (F9) unless set. Zero turns off the lock shortcut |
 | excludeCapture | boolean, available when `canExcludeCapture` is true on Windows |

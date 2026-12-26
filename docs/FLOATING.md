@@ -11,7 +11,7 @@ window to the tray. Quitting Streamerz ends both windows.
 3. Choose the platforms and whether to show events, badges and avatars. Hide commands skips
    messages starting with `!` or `/`. Hide bots recognizes your configured bots and common
    bot names. Add any other names separated by commas. The lines on the screen follow at once.
-4. Set a lock shortcut if you want one. Press **Lock** on the floating window. Clicks now reach
+4. Press **Lock** on the floating window, or Ctrl+Shift+F9. Pick another shortcut, or none, in the settings. Clicks now reach
    the game. Once the last line fades there is no window at all. Unlock with the same shortcut,
    from the tray or in Chat. The tray can also show or hide chat.
 
@@ -21,8 +21,8 @@ never loads code into the game. Test with a recording before going live.
 - Windows can ask supported capture tools to leave the chat out. Check your preview.
 - Linux cannot guarantee this. Capture the game window instead of the screen. Wayland uses
   the overlay layer where available (KDE, Hyprland, Sway and others). GNOME has none: chat goes
-  through XWayland there, a fullscreen window can cover it, and nobody has tried it yet. On X11 without a compositor there are holes around the rows but no
-  partial transparency inside them.
+  through XWayland there, a fullscreen window can cover it, and nobody has tried it yet. On X11 without a
+  compositor there are holes around the rows but no partial transparency inside them.
 - Lines look like the ones on the Chat page: the same badges, emotes (moving ones move), mentions,
   replies and events. Pictures use the same cache. If you turned moving emotes off for Chat, they
   stay still here too. With Memory Saver on, text takes the place of downloaded pictures.
