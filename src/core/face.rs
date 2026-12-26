@@ -16,6 +16,9 @@ use serde_json::{json, Value};
 use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc, time::Duration};
 pub use streamerz_common::faces::{COLOURED, GROUPS, IDS, LOOKS};
 
+#[path = "face_try.rs"]
+pub mod try_on;
+
 pub const VENDOR: &str = "streamerz-face";
 /// Places on the face a picture can be put on.
 pub const PLACES: &[&str] = &[
@@ -72,6 +75,7 @@ pub(super) enum Addon {
 #[derive(Default)]
 pub(super) struct State {
     pub on: BTreeMap<Camera, On>,
+    pick: Option<try_on::Pick>,
     /// The connection last looked at, and what was found there.
     pub connection: String,
     pub looking: bool,
@@ -738,6 +742,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
     let op = req["op"].as_str().unwrap_or_default();
     match op {
         // These need no OBS.
+        "try" => return try_on::pick(req).await,
         "gallery" => {
             if let Some(look) = req["look"].as_str().filter(|look| !look.is_empty()) {
                 return picture_of(look);

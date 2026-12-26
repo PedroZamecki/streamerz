@@ -2334,6 +2334,9 @@ pub(crate) async fn obs_request(e: &Rc<Engine>, req: &Value) -> Result<Value, St
         .as_str()
         .filter(|k| !k.is_empty())
         .ok_or("requestType is required")?;
+    if crate::core::face::try_on::private(kind, &req["requestData"]) {
+        return Err("The camera preview is only available in the local window".into());
+    }
     if crate::core::obs_layout::is_screenshot(kind) {
         return Err(format!(
             "{kind} is refused: a picture from OBS can hold a camera, a desktop or a private window. Use obs_stage_shot for a picture of the scene made from its layout."
@@ -2586,6 +2589,16 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
+        "StreamerzFaceView" => {
+            if !private_pipe || req["from"] == "mcp" || req["mcp"] == true {
+                error(&id, "StreamerzFaceView is only available on the local window pipe")
+            } else {
+                match crate::core::face::try_on::window(e, req).await {
+                    Ok(fields) => ok(&id, fields),
+                    Err(message) => error(&id, &message),
+                }
+            }
+        }
         "StreamerzObsFace" => match crate::core::face::request(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
@@ -3623,6 +3636,7 @@ mod tests {
             let engine = crate::engine::tests::engine(json!({"actions":[]}));
             let sentinel = "data:image/jpeg;base64,PRIVATE_OBS_SENTINEL";
             for req in [
+                json!({"request":"StreamerzFaceView","private_pipe":true,"from":"window"}),
                 json!({"request":"StreamerzStudioFrame","private_pipe":true,"image":sentinel,"from":"window"}),
                 json!({"request":"StreamerzCoreAction","domain":"stream","action":"studio.frame","value":{"request":"StreamerzStudioFrame","image":sentinel}}),
                 json!({"request":"StreamerzCoreView","domain":"stream","view":{"request":"StreamerzStudioFrame","image":sentinel}}),

@@ -5,7 +5,7 @@ use super::sections::Sections;
 use crate::theme::{FONT_CAPTION, LINE_CAPTION, SPACE_SM, SPACE_XS};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-    ActiveTheme as _, Icon, Selectable as _,
+    ActiveTheme as _, Icon, Selectable as _, WindowExt as _,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -68,7 +68,15 @@ impl Sections {
                 )
                 .on_click(cx.listener(move |sections, _, window, cx| sections.press(spec.clone(), window, cx)));
             let name = format!("tile-{}", tile["id"].as_str().unwrap_or_default());
-            let frame = div().id(SharedString::from(name.clone())).flex_shrink_0().child(button);
+            let mut frame = div().id(SharedString::from(name.clone())).flex_shrink_0().child(button);
+            if let Some(look) = tile["id"].as_str().and_then(|id| id.strip_prefix("try:")) {
+                let look = look.to_owned();
+                frame = frame.on_hover(cx.listener(move |s, over: &bool, window, cx| {
+                    if !window.has_active_dialog(cx) {
+                        s.hover_look(&look, *over, cx);
+                    }
+                }));
+            }
             grid = grid.child(self.section_menu(frame, &name, tile, cx));
         }
         grid.into_any_element()

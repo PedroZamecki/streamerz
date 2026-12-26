@@ -57,6 +57,7 @@ impl Studio {
         let answer = |out: Value| Ok(json!({"responseData": out}));
         match data["op"].as_str().unwrap() {
             "looks" => return answer(json!({"state": "ready", "looks": [{"id": "cat", "art": "{\"parts\":[]}"}]})),
+            "try_on" => return answer(json!({"state":"ready","name":"/streamerz-face-0123456789abcdef","revision":1})),
             "preview" => {
                 use base64::Engine as _;
                 let bad = data["layers"].to_string().contains("broken");
@@ -632,4 +633,29 @@ fn every_name_is_written_in_every_language() {
             path.display()
         );
     }
+}
+
+#[test]
+fn a_trial_never_replaces_the_look_viewers_see() {
+    let _guard = guard();
+    let (engine, obs) = studio(&[]);
+    run(async move {
+        look_around(&engine, "").await.unwrap();
+        request(&engine, &json!({"op":"set","camera":"Lens","look":"dog"}))
+            .await
+            .unwrap();
+        obs.asked();
+        let mut view = json!({"camera":"Lens","connectionId":"local","look":"cat"});
+        let private = try_on::window(&engine, &view).await.unwrap();
+        assert_eq!(private["revision"], 1);
+        let calls = obs.asked();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["op"], "try_on");
+        assert_eq!(calls[0]["layers"][0]["look"], "cat");
+        assert_eq!(obs.keys("Lens"), ["dog"]);
+        assert!(!super::super::face_page::read().to_string().contains("streamerz-face-"));
+        view["camera"] = "Phone".into();
+        assert!(try_on::window(&engine, &view).await.is_err());
+        assert!(obs.asked().is_empty());
+    });
 }

@@ -113,11 +113,18 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             ));
         }
     }
-    let mut out = vec![json!({"rows": [{"about": format!("{} {}", tr("face.about"), tr("face.privacy"))}]})];
+    let ready = connected.is_some() && !chosen.is_empty() && addon_state == Addon::Ready;
+    let mut out = vec![];
+    if ready {
+        out.push(json!({"mirror":{"camera":chosen,"connectionId":state(|s|s.connection.clone()),
+            "pick":face::try_on::pending(), "faces":on.faces, "layers":on.layers.iter().map(face::view).collect::<Vec<_>>()}}));
+    } else {
+        out.push(json!({"rows":[{"about":tr("face.privacy")}]}));
+    }
     if !trouble.is_empty() {
         rows.insert(0, json!({"about": trouble}));
     }
-    out.push(json!({"title": tr("face.camera"), "icon": "camera", "rows": rows}));
+    out.push(json!({"title": tr(if ready {"face.camera"} else {"face.try"}), "icon": "camera", "rows": rows}));
 
     if connected.is_some() && !cameras.is_empty() {
         let mut rows: Vec<Value> = on
@@ -152,12 +159,18 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
     let worn = |id: &str| on.layers.iter().any(|layer| face::key_of(layer) == id);
     let tile = |id: String, label: String, picture: String| {
         let on = worn(&id);
+        let action = if ready {
+            format!("try:{id}")
+        } else {
+            "face:install".to_owned()
+        };
         let mut menu = vec![button(
-            &format!("wear:{id}"),
-            if on { "face.take" } else { "face.wear" },
-            if on { "x" } else { "plus" },
+            &action,
+            if ready { "face.try" } else { "addons.install" },
+            "camera",
         )];
         if on {
+            menu.push(button(&format!("take:{id}"), "face.take", "x"));
             let mut adjust = button("adjust", "face.adjust", "sliders-horizontal");
             adjust["form"] = "obs_face".into();
             adjust["itemId"] = id.clone().into();
@@ -166,7 +179,7 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
         if id.starts_with("own:") {
             menu.push(button(&format!("delete:{id}"), "btn.delete", "trash-2"));
         }
-        json!({"id": format!("wear:{id}"), "label": label, "picture": picture, "on": on, "menu": menu})
+        json!({"id": action, "label": label, "picture": picture, "on": on, "menu": menu})
     };
     let mine: Vec<Value> = own()
         .into_iter()
@@ -426,6 +439,7 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
         "find" => spawn(engine, "press"),
         "status" | "off" => run(engine, json!({"op": op})),
         "take" => run(engine, json!({"op": "remove", "key": id})),
+        "publish" => run(engine, json!({"op":"add","look":id})),
         "wear" => {
             if state(|state| state.addon == Addon::Missing) {
                 install(engine);

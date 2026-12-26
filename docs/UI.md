@@ -677,8 +677,9 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
 
 Automation has **Face filters**, a page of sections from `src/core/face_page.rs`. From the top: one line on what it does
 and that nothing about a face is saved or sent; the add-on while it isn't ready, the camera and what it costs; what is on
-now, each with Adjust and Take off; then the gallery, one section of tiles for each group. A press puts a look on or takes
-it off, and one that is on has the accent border. The pictures are of a drawn head, never of the camera. Options are a
+now, each with Adjust and Take off; then the gallery, one section of tiles for each group. The tiles show a drawn head. The accent border marks what is on stream.
+A press previews the look privately above the gallery. Only Use on stream puts it on the camera for viewers.
+The preview is off by default. Stop preview, leaving the page or hiding the window releases the picture. Options are a
 form of sliders with the usual value in the middle. Without the add-on, a press on a look offers to install it.
 
 ## Check before finishing

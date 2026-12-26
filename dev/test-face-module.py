@@ -51,7 +51,7 @@ def obs_settings(config, build, port):
     write(config / "global.ini", "[General]\nBrowserHWAccel=false\n")
     write(config / "user.ini", "[General]\nFirstRun=true\n[Basic]\nProfile=Untitled\nProfileDir=Untitled\nSceneCollection=Untitled\n"
           "SceneCollectionFile=Untitled\n")
-    write(config / "basic/profiles/Untitled/basic.ini", "[General]\nName=Untitled\n[Video]\nBaseCX=640\nBaseCY=360\nOutputCX=640\nOutputCY=360\n"
+    write(config / "basic/profiles/Untitled/basic.ini", "[General]\nName=Untitled\n[Video]\nBaseCX=1280\nBaseCY=720\nOutputCX=640\nOutputCY=360\n"
           "FPSType=0\nFPSCommon=30\n")
     write(config / "basic/scenes/Untitled.json", {
         "name": "Untitled", "current_scene": "Scene", "current_program_scene": "Scene", "scene_order": [{"name": "Scene"}], "sources": [
@@ -110,6 +110,7 @@ def main():
     parser.add_argument("build", type=Path)
     parser.add_argument("binary", nargs="?", type=Path, default=ROOT / "target/fast/Streamerz")
     parser.add_argument("--out", type=Path, default=ROOT / "target/face-module")
+    parser.add_argument("--try-on", action="store_true", help="Use the window with the drawn camera and check that the stream stays unchanged")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -119,7 +120,7 @@ def main():
         folder = Path(scratch)
         obs_settings(folder / "obs-studio", args.build.resolve(), obs_port)
         write(folder / "app/fixture.json", {
-            "setup_completed": True, "start_hidden": True, "updates": "ignore", "instance_name": name, "websockets": {"port": port},
+            "setup_completed": True, "start_hidden": not args.try_on, "updates": "ignore", "instance_name": name, "websockets": {"port": port},
             "obs": {"connections": [{"id": CONNECTION, "name": "Test", "host": "127.0.0.1", "port": obs_port, "password": "", "version": 5,
                                      "autoConnect": True, "reconnect": True, "retryInterval": 1}]}})
         binary = Path(shutil.copy2(args.binary, folder / "Streamerz"))
@@ -128,7 +129,7 @@ def main():
         env.pop("WAYLAND_DISPLAY", None)
         obs = Obs(folder, obs_port)
         with (out / "streamerz.log").open("w") as log:
-            app = subprocess.Popen([str(binary), "--hidden", "--config", str(folder / "app/fixture.json")], env=env, stdout=log, stderr=log)
+            app = subprocess.Popen([str(binary), *([] if args.try_on else ["--hidden"]), "--config", str(folder / "app/fixture.json")], env=env, stdout=log, stderr=log)
 
         def until(what, check, seconds=15):
             began = time.monotonic()
@@ -174,6 +175,68 @@ def main():
             idle, plain = obs.threads(), obs.picture()
             (out / "off.png").write_bytes(plain)
             assert sum(runs(f"a{n}") for n in (1, 2, 3)) == 0, "with nothing on, nothing is heard"
+
+            if args.try_on:
+                def ui(command):
+                    return ask("StreamerzUi", do=command).get("result", "")
+
+                def mouse(*args):
+                    return subprocess.run(["xdotool", *args], env=env, capture_output=True, text=True, timeout=5).stdout.strip()
+
+                def window():
+                    for candidate in mouse("search", "--onlyvisible", "--name", "Streamerz").split():
+                        owner = mouse("getwindowpid", candidate)
+                        if owner and Path(f"/proc/{owner}/exe").resolve() == binary:
+                            return candidate
+                    return None
+
+                def button(label):
+                    return next((e for e in json.loads(ui("bounds " + label) or "[]")
+                                 if e["label"] == label and "Button" in e["role"] and e.get("enabled", True)), None)
+
+                def click(label):
+                    until(label, lambda: button(label))
+                    time.sleep(.3)
+                    e = button(label)
+                    x, y = round(e["x"] + e["w"] / 2), round(e["y"] + e["h"] / 2)
+                    assert 0 < x < 1100 and 0 < y < 900, (label, x, y)
+                    mouse("mousemove", "--window", wid, str(x), str(y), "click", "1")
+
+                def capture(stem):
+                    # Only this test's window with the drawn camera. Dev screenshots omit camera pixels.
+                    subprocess.run(["magick", "import", "-window", wid, str(out / (stem + ".png"))],
+                                   env=env, check=True, timeout=5)
+
+                wid = until("our own window", window)
+                mouse("windowraise", wid, "windowfocus", wid, "windowsize", wid, "1100", "900")
+                until("window ready", lambda: ui("pageready") == "true")
+                assert ui("page Faces") == "ok"
+                until("camera ready", lambda: button("Turn on preview"))
+                time.sleep(.5)
+                capture("ready")
+                filters = obs.request("GetSourceFilterList", sourceName="Lens")
+                click("Cat")
+                until("private preview", lambda: button("Stop preview"))
+                mouse("mousemove", "--window", wid, "50", "60")
+                try:
+                    until("separate stream button", lambda: button("Use on stream"), 6)
+                    time.sleep(1)
+                    capture("try-on")
+                    (out / "scene.png").write_bytes(obs.picture())
+                    assert not keys() and obs.request("GetSourceFilterList", sourceName="Lens") == filters
+                    assert ask("StreamerzFaceView", camera="Lens", private_pipe=True)["status"] == "error"
+                    assert face("try", look="dog").get("tried") == "dog"
+                    assert not keys()
+                    click("Stop preview")
+                    until("stopped", lambda: button("Turn on preview"))
+                    time.sleep(.5)
+                    capture("stopped")
+                    assert not keys()
+                    print("ok   no change to the camera in OBS")
+                    return
+                except BaseException:
+                    capture("failed")
+                    raise
 
             on = face("set", look="crown,shades", camera="Lens")
             assert on["status"] == "ok" and [layer["key"] for layer in on["layers"]] == ["crown", "shades"], on

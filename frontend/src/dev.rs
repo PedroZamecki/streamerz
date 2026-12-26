@@ -264,6 +264,7 @@ fn run(command: &str, view: &Entity<Frontend>, window: &mut Window, cx: &mut App
             let cache = cache.read(cx);
             json!({"count": cache.len(), "bytes": cache.bytes()}).to_string()
         }
+        "shot" if view.read(cx).camera_on(cx) => "Stop the camera preview first".into(),
         "shot" => {
             let path = argument.trim();
             match window.render_to_image() {
