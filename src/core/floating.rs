@@ -575,7 +575,11 @@ fn config(s: &Settings, style: &Value) -> Value {
     // Shown while it is unlocked and nobody wrote yet: how it will look, and what to do.
     if !s.locked && !s.web() {
         let shown = crate::engine::PLATFORMS.into_iter().zip([
-            tr("floating.hint_chat"),
+            tr(if s.content == "events" {
+                "windows.hint_alerts"
+            } else {
+                "floating.hint_chat"
+            }),
             tr("floating.hint_move"),
             tr("floating.hint_lock"),
         ]);

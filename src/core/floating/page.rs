@@ -170,7 +170,8 @@ impl Form {
         field["values"] = values.into();
         field
     }
-    /// Boxes to tick for a list kept as words with commas. What it holds besides them stays.
+    /// Boxes to tick for a list kept as words with commas. An empty list stands for all of
+    /// them, so all start ticked. What it holds besides them stays.
     fn checks(&mut self, key: &str, item: &Value, options: &[&str], shows: &[u8]) {
         let had: Vec<&str> = entries(item[key].as_str().unwrap_or_default()).collect();
         let all: Vec<Value> = options
@@ -178,10 +179,11 @@ impl Form {
             .chain(had.iter().filter(|h| !options.contains(h)))
             .map(|id| json!({"id":id,"label":crate::i18n::lookup(&format!("windows.kind.{id}")).unwrap_or(id)}))
             .collect();
+        let ticked = if had.is_empty() { options } else { &had };
         self.add(
             key,
             called(key),
-            json!(had),
+            json!(ticked),
             json!({"kind":"checks","options":all}),
             shows,
         )["tip"] = tr("windows.any").into();
@@ -399,9 +401,13 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
                     .ok_or_else(bad)?
                     .clone()
             } else if let Some(ticked) = v.as_array() {
+                let all = f["widget"]["options"]
+                    .as_array()
+                    .is_some_and(|o| o.len() == ticked.len());
                 ticked
                     .iter()
                     .filter_map(Value::as_str)
+                    .filter(|_| !all)
                     .collect::<Vec<_>>()
                     .join(",")
                     .into()
@@ -453,6 +459,12 @@ mod tests {
             assert_eq!(rows["rows"][0]["id"], id);
             assert_eq!(selected(&e, &id).unwrap().kinds, "gift,raid");
             let kind = format!("floating:configure:{id}");
+            // All ticked is kept as no filter, and opens with all ticked again.
+            let all = json!({"request":"StreamerzEditEntity","kind":kind,"changes":[{"field":kinds,"value":ALERTS}]});
+            entity(&e, &all).unwrap();
+            assert_eq!(selected(&e, &id).unwrap().kinds, "");
+            let form = entity(&e, &json!({"request":"StreamerzEntityForm","kind":kind})).unwrap();
+            assert_eq!(form["fields"][kinds]["value"], json!(ALERTS));
             let form = entity(&e, &json!({"request":"StreamerzEntityForm","kind":kind})).unwrap();
             for field in form["fields"].as_array().unwrap() {
                 assert_ne!(field["label"], "", "{field}");

@@ -302,8 +302,20 @@ fn dispatch(e: &Rc<Engine>, req: &Value, notify: bool) -> Result<Value, String> 
                 new.y = new.y.saturating_add(24).min(65535);
             }
             let mut next = new.patch(req.get("settings").filter(|v| !v.is_null()).unwrap_or(&json!({})))?;
-            if op == "new" && next.web() && req["settings"]["opacity"].is_null() {
-                next.opacity = 100;
+            if op == "new" {
+                let unset = |key: &str| req["settings"][key].is_null();
+                if next.web() && unset("opacity") {
+                    next.opacity = 100;
+                }
+                // A line of text needs no more room than this.
+                if next.content == "text" && unset("height") {
+                    next.height = 120;
+                }
+                // Each one a step from the last, so none opens right on top of another.
+                if unset("x") && unset("y") {
+                    let step = 40 * (e.config().window.floating_windows.len() as u32 % 10);
+                    (next.x, next.y) = (next.x + step, next.y + step);
+                }
             }
             store(e, &next)?;
             return Ok(report(e, &next));
