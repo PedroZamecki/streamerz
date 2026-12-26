@@ -33,16 +33,17 @@ pub fn addon_row(engine: &Rc<Engine>) -> Value {
 }
 
 fn addon(engine: &Rc<Engine>) -> Value {
-    let known = state(|state| state.addon);
+    let (known, installing) = state(|state| (state.addon, state.installing));
     let there = face::installed();
     let (health, text, about) = match known {
+        _ if installing => ("busy", "addons.installing", "face.addon.about"),
         Addon::Ready => ("up", "addons.ready", "face.addon.about"),
         Addon::Restart => ("attention", "addons.restart", "face.addon.restart"),
         _ if there => ("off", "addons.installed", "face.addon.about"),
         _ => ("unset", "addons.missing", "face.addon.about"),
     };
     let label = if there { "face.addon.again" } else { "addons.install" };
-    let buttons = if engine.uses("obs") {
+    let buttons = if engine.uses("obs") && !installing {
         vec![button("face:install", label, "download")]
     } else {
         vec![]
@@ -514,6 +515,7 @@ async fn place() -> Result<bool, String> {
             break;
         }
     }
+    crate::host::changed();
     let package = crate::addons::face().await.map_err(|error| error.message())?;
     let plan = module::plan(Some(package)).map_err(tr)?;
     if plan.target != target {

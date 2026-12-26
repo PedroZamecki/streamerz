@@ -266,6 +266,9 @@ pub fn version_of(addon: &Addon, digest: &[u8; 32]) -> Option<String> {
 pub async fn face() -> Result<Package, Failure> {
     let ext = if cfg!(windows) { "dll" } else { "so" };
     if local::folder(&OBS).is_some() {
+        if local::package(&FACE).is_none() {
+            local::build(&FACE).await?;
+        }
         return local::package(&FACE).ok_or(Failure::Build);
     }
     let mut package = released(&OBS).await?;

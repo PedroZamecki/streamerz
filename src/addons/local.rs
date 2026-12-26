@@ -159,7 +159,10 @@ fn read(addon: &Addon, repo: &Path) -> Option<Package> {
 /// Builds `addon` from the sources as they are now.
 pub async fn build(addon: &Addon) -> Result<(), Failure> {
     let repo = folder(addon).ok_or(Failure::None)?;
-    let commands: Vec<Vec<String>> = if addon.id == OBS.id {
+    let commands: Vec<Vec<String>> = if addon.id == FACE.id {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        vec![[python, "-P", "scripts/build-face.py"].map(str::to_owned).into()]
+    } else if addon.id == OBS.id {
         let made = package(addon).map(|package| package.dir);
         let dir = made
             .unwrap_or_else(|| repo.join("build"))
