@@ -69,6 +69,10 @@ pub const ALL: &[Example] = &[
     set("theme-naturalist", &[]),
     set("theme-arcana", &[]),
     set("theme-tiny-town", &["townsfolk"]),
+    set("theme-front-page", &[]),
+    set("theme-departures", &[]),
+    set("theme-porthole", &[]),
+    set("theme-curtain-call", &[]),
     example("theme-matrix"),
     example("theme-afterglow"),
     example("theme-meadow"),
@@ -93,7 +97,11 @@ impl Example {
         let Some(more) = self.kit else { return files };
         for (name, bytes) in TEXTS.group("kit") {
             if name != "page.html" {
-                files.push((format!("files/{name}"), bytes));
+                // A set may have its own instead: its camera stands where its scenes.json says.
+                let name = format!("files/{name}");
+                if !files.iter().any(|(own, _)| *own == name) {
+                    files.push((name, bytes));
+                }
                 continue;
             }
             for page in PAGES.iter().chain(more) {

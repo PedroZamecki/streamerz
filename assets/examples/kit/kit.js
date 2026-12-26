@@ -200,6 +200,49 @@ function ring(kind) {
   audio.volume = volume;
   audio.play().catch(() => {});
 }
+// A set can make its own sounds instead, out of tones and noise: theme.sound(alert, {tone, noise}). No files, and
+// nothing stays awake once the last one has faded.
+let player, hush, dust;
+function instrument() {
+  const volume = (streamerz.settings.volume ?? 35) / 100;
+  if (!volume) return;
+  player ??= new AudioContext();
+  player.resume().catch(() => {});
+  const out = new GainNode(player, { gain: volume }), start = player.currentTime + .04;
+  out.connect(player.destination);
+  let end = 0;
+  const shape = (source, { at = 0, long = .3, level = .5, attack = .005 }) => {
+    const gain = new GainNode(player, { gain: 0 }), from = start + at;
+    gain.gain.setValueAtTime(0, from);
+    gain.gain.linearRampToValueAtTime(level, from + attack);
+    gain.gain.exponentialRampToValueAtTime(.0001, from + long);
+    source.connect(gain).connect(out);
+    end = Math.max(end, at + long);
+    clearTimeout(hush);
+    hush = setTimeout(() => player.suspend(), end * 1000 + 400);
+    return from;
+  };
+  return {
+    tone({ from = 440, to = from, type = "sine", ...how }) {
+      const voice = new OscillatorNode(player, { type, frequency: from }), at = shape(voice, how), long = how.long ?? .3;
+      voice.frequency.exponentialRampToValueAtTime(to, at + long);
+      voice.start(at);
+      voice.stop(at + long + .05);
+    },
+    noise({ from = 1200, to = from, width = 1, ...how }) {
+      if (!dust) {
+        dust = player.createBuffer(1, player.sampleRate * 2, player.sampleRate);
+        const data = dust.getChannelData(0);
+        for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      }
+      const source = new AudioBufferSourceNode(player, { buffer: dust, loop: true }), band = new BiquadFilterNode(player, { type: "bandpass", frequency: from, Q: width });
+      const at = shape(source.connect(band), how), long = how.long ?? .3;
+      band.frequency.exponentialRampToValueAtTime(to, at + long);
+      source.start(at, Math.random());
+      source.stop(at + long + .05);
+    },
+  };
+}
 
 function alerts(theme) {
   // This page is in every scene, so it also saves the latest names. One write at a time for each.
@@ -221,7 +264,9 @@ function alerts(theme) {
     if (showing || !queue.length) return;
     showing = true;
     const alert = queue.shift();
-    ring(alert.kind);
+    const play = theme.sound && instrument();
+    if (play) theme.sound(alert, play);
+    else if (!theme.sound) ring(alert.kind);
     let limit;
     try {
       // An animation that never ends (a page the browser stopped drawing) must not hold the others back.
@@ -267,7 +312,7 @@ function chat(theme) {
     const row = streamerz.line(line, { badges: false });
     theme.line?.(row, line);
     list.append(row);
-    while (list.childElementCount > 1 && (list.childElementCount > 14 || list.scrollHeight > list.clientHeight)) list.firstChild.remove();
+    while (list.childElementCount > 1 && (list.childElementCount > (theme.most || 14) || list.scrollHeight > list.clientHeight)) list.firstChild.remove();
   }, { history: 8, removed({ platform, msgId, userId }) {
     for (const row of [...list.children]) {
       const { user, msg } = row.dataset;

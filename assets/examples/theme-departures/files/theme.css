@@ -1,0 +1,77 @@
+/* Steel, enamel and paper. */
+main { --main:#1d3a36; --second:#ffc21a; --display:"Barlow Condensed"; --text:"Barlow Condensed"; --blue:#12407c; --ink:#f4f0e6; font-weight:600; font-size:32px }
+strong { font-weight:600 }
+address { font-style:normal; display:flex; align-items:center; gap:10px; min-width:0 }
+address img { width:28px; height:28px; background:#fff; border-radius:6px; padding:3px }
+.flaps { position:relative; display:block; inset:auto }
+
+.cabinet { position:absolute; padding:16px 20px 18px; background:linear-gradient(#4a4f55,#2c2f34 12%,#212428 88%,#0f1012); border-radius:14px; box-shadow:inset 0 0 0 3px #0008,inset 0 0 0 5px #ffffff14,0 26px 50px #000b }
+.cabinet::before { content:""; position:absolute; inset:-60px auto 100% 18%; right:18%; border:solid #191b1e; border-width:0 16px }
+.lamp { display:none }
+.main { left:60px; top:34px; width:1800px }
+.head { display:grid; grid-template-columns:572px 1100px 88px; height:30px; margin:-4px 0 8px; font-size:24px; line-height:30px; letter-spacing:.06em; color:#c7c3b8 }
+.head span:last-child { text-align:right; direction:rtl }
+
+.gasket { position:absolute; inset:-22px; overflow:hidden; border-radius:54px; box-shadow:0 24px 50px #000a }
+.gasket i { position:absolute; inset:26px; border-radius:40px; box-shadow:0 0 0 6px #0b0c0d,0 0 0 9px #ffffff30,0 0 0 60px #8d949b,inset 0 0 60px #0007 }
+.gasket::after { content:""; position:absolute; inset:0; border-radius:54px; box-shadow:inset 0 3px 2px #fff9,inset 0 -5px 5px #0008 }
+.clockface { width:196px; height:196px; border-radius:50%; background:#fbfaf5; border:11px solid #1b1d20; box-shadow:0 0 0 3px #6b7178,0 14px 26px #000a }
+section > .clockface { position:absolute; left:-68px; top:-58px }
+.clockface svg { display:block; width:100%; height:100%; fill:none; stroke:#17181a }
+.clockface svg > circle { stroke:none }
+.clockface .h, .clockface .m, .clockface .s { transform-origin:100px 100px }
+.clockface .s { stroke:#d8231b } .clockface .s circle { fill:#d8231b }
+@keyframes turn { to { transform:rotate(360deg) } }
+.enamel { position:absolute; right:26px; bottom:-34px; max-width:80%; height:84px; padding:0 32px; display:flex; align-items:center; gap:24px; background:linear-gradient(#ffffff2e,#0000 45%),var(--blue); color:#fff; border-radius:10px; box-shadow:inset 0 0 0 5px var(--blue),inset 0 0 0 8px #fff,0 10px 22px #0009; font-size:31px; white-space:nowrap }
+.enamel strong { font-size:56px; line-height:1 }
+.corner .gasket { inset:-12px; border-radius:28px } .corner .gasket i { inset:14px; border-radius:18px; box-shadow:0 0 0 4px #0b0c0d,0 0 0 40px #8d949b }
+.corner .gasket::after { border-radius:28px }
+.corner .enamel { left:-12px; right:-12px; max-width:none; bottom:-66px; height:62px; padding:0 20px; gap:14px; justify-content:center; font-size:22px }
+.corner .enamel strong { font-size:36px } .corner address img { width:22px; height:22px }
+
+.tickets { position:absolute; left:60px; top:396px; width:500px; height:650px; display:flex; flex-direction:column }
+.tickets h2 { flex:none; align-self:flex-start; height:50px; padding:0 22px; margin-bottom:12px; background:var(--second); color:#17181a; font-size:34px; line-height:48px; border-radius:6px }
+.lines { flex:1; min-height:0; overflow:hidden; display:flex; flex-direction:column; gap:12px }
+.ticket { flex:none; display:block; padding:9px 30px 12px 40px; color:#1c1b18; background:var(--paper); font-size:32px; line-height:1.1; animation:print .55s steps(9) both;
+  mask:radial-gradient(circle at 0 50%,#0000 15px,#000 16px),radial-gradient(circle 5px at 100% 9px,#0000 96%,#000) 0 0/100% 18px; mask-composite:intersect }
+.ticket .sz-name { color:#8e2015 !important; font-size:30px }
+.ticket .sz-name::after { content:"" }
+.ticket .sz-head { display:block; margin:0; border-bottom:2px dashed #1c1b1855; margin-bottom:5px }
+@keyframes print { from { clip-path:inset(0 0 100% 0) } to { clip-path:inset(0) } }
+
+/* An announcement takes the whole board. */
+.call .flaps + .flaps { margin-top:8px }
+.call { padding-top:18px; animation:call .2s both,quiet .25s 7.7s both }
+.call .lamp { display:block; position:absolute; top:50%; width:58px; height:58px; margin-top:-29px; left:-44px; border-radius:50%; background:var(--second); border:7px solid #17181a; box-shadow:0 0 60px 18px var(--second); animation:lamp .7s steps(1) 9 }
+.call .lamp + .lamp { left:auto; right:-44px; animation-delay:.35s }
+@keyframes lamp { 0% { filter:none } 50%,100% { filter:brightness(.3); box-shadow:none } }
+@keyframes call { from { opacity:0 } }
+@keyframes quiet { to { opacity:0 } }
+
+.grand { left:80px; top:64px; width:1760px }
+.grand .list { margin-top:18px }
+.unseen { display:none }
+.count { right:80px; top:668px; display:grid; gap:8px }
+.count span { font-size:34px; letter-spacing:.04em; color:#c7c3b8; line-height:1 }
+.foot { position:absolute; left:380px; top:708px }
+.foot .enamel { position:static; max-width:900px; height:112px; padding:0 44px; font-size:40px }
+.foot .enamel strong { font-size:78px }
+.hang { position:absolute; left:100px; top:642px } .hang .clockface { width:232px; height:232px }
+/* A train goes through without stopping. */
+.track { position:absolute; left:0; right:0; bottom:-44px; height:236px; overflow:hidden; background:linear-gradient(#0000 176px,var(--second) 176px 192px,#2a2c2f 192px) }
+.train { position:absolute; left:0; bottom:60px; display:flex; gap:10px; animation:train 12s linear infinite }
+.car { flex:none; width:1180px; height:168px; display:flex; align-items:center; justify-content:space-evenly; border-radius:24px 24px 6px 6px; background:linear-gradient(#e9e6dc 0 62%,#c23a2b 62% 78%,#e9e6dc 78%); box-shadow:inset 0 -10px #0004 }
+.car i { width:150px; height:74px; margin-top:-34px; border-radius:12px; background:linear-gradient(100deg,#fff2c4,#ffd877); box-shadow:inset 0 0 0 6px #26282b }
+.car .door { width:104px; height:136px; margin-top:8px }
+@keyframes train { 0%,18% { transform:translateX(1960px) } 62%,100% { transform:translateX(-4900px) } }
+
+.vertical .main { left:36px; top:112px; width:1008px }
+.vertical .head { grid-template-columns:396px 1fr }
+.vertical .head span:last-child { text-align:left; direction:ltr }
+.vertical .tickets { left:52px; top:1100px; width:976px; height:600px }
+.vertical .tickets h2 { font-size:44px; height:62px; line-height:60px }
+.vertical .ticket { font-size:44px } .vertical .ticket .sz-name { font-size:40px }
+.vertical .call .lamp { left:-22px } .vertical .call .lamp + .lamp { left:auto; right:-22px }
+.vertical .grand { left:50px; top:150px; width:980px }
+.vertical .count { right:52px; top:1204px } .vertical .hang { left:80px; top:1190px }
+.vertical .foot { left:52px; top:1450px } .vertical .track { bottom:0 }

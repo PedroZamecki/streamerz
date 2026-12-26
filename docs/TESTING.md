@@ -132,7 +132,7 @@ recovery can be tried with no provider and no cost. The rules are in [RECOVERY.m
   browser.
 - `node dev/test-overlays.mjs` and `node dev/test-examples.mjs`: an instance of their own (WebSocket 8095, HTTP 7495) and a
   headless Chromium. Every example is installed, its settings tried, and its pages photographed normal and narrow.
-  `PART=sets` or `PART=widgets` does half, so two instances can share the work (`STREAMERZ_TEST_WS`, `STREAMERZ_TEST_HTTP`).
+  `LOOK="Curtain Call"` opens one look alone. `PART=sets` or `PART=widgets` does half, so two instances can share the work (`STREAMERZ_TEST_WS`, `STREAMERZ_TEST_HTTP`).
 - `node dev/test-subathon-overlay.cjs`: the subathon's clock.
 
 ### 9. With the other repositories
@@ -360,6 +360,15 @@ Disconnect the selected display, reconnect, change resolution and sleep past a m
 lifetime. Verify that chat remains reachable and old messages go away. Close the main
 window to the tray and use the shortcut and tray controls. Check that hiding floating chat
 removes its child process.
+
+### 1.17.0, four more overlay looks (Front Page, Departures, Porthole, Curtain Call)
+
+| What | Result |
+|---|---|
+| `cargo test --bin Streamerz examples::` | 5 of 5 passed: each one installs and passes the share checks |
+| `node --test dev/overlays-client.test.mjs dev/overlays-examples.test.mjs` | 102 passed |
+| `node dev/test-examples.mjs`, both parts, each with an instance of its own | Passed. It found names off the frame and a board with no words for the test: both corrected |
+| Every page wide and tall, long names, Portuguese, alerts of each kind | Pictures judged |
 
 ### 1.17.0 with everything merged (b3945bf6)
 
