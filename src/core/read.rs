@@ -33,6 +33,7 @@ pub const DOMAINS: &[&str] = &[
     "moderation",
     "rewards",
     "overlays",
+    "faces",
     "sounds",
 ];
 
@@ -106,6 +107,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
             "http": {"address": config.http.address, "port": config.http.port, "enabled": config.http.auto_start},
             "udp": {"port": config.udp.port, "enabled": config.udp.auto_start},
         }),
+        "faces" => super::face_page::read(),
         "stream_apps" => json!({
             "obs": public_connections("obs_connection", &config.obs.connections),
             "streamlabs": public_connections("slobs_connection", &config.slobs.connections),

@@ -97,6 +97,15 @@ pub fn detect() -> Result<Plan, &'static str> {
     plan(addons::stored(&addons::OBS))
 }
 
+/// Where the face filters go: beside the ordinary module, in a folder of their own.
+pub fn face_target() -> Result<PathBuf, String> {
+    let plan = plan(None).map_err(tr)?;
+    let plugins = plan.target.ancestors().nth(4).ok_or(tr("module.unsafe"))?;
+    Ok(plugins
+        .join("streamerz-face/bin/64bit")
+        .join(format!("streamerz-face.{EXT}")))
+}
+
 /// What putting `package` in place would do. The setting root and, on Windows, the shared plugin root
 /// are distinct.
 pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {

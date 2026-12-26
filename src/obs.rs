@@ -665,6 +665,7 @@ async fn run_conn_loop(
                                             });
                                             engine.emit("Obs", "Connected", || &args);
                                             crate::core::preflight::on_obs_connected(&engine, &info.id);
+                                            crate::core::face::returned(&engine, &info.id);
                                             schedule_catalog(&engine, &info.id, CATALOG_ALL);
                                             break;
                                         }
@@ -1078,6 +1079,9 @@ pub(crate) fn handle_obs_message(
                     &event["eventData"],
                 );
                 return;
+            }
+            if matches!(event_type, "CurrentSceneCollectionChanged" | "InputCreated") {
+                crate::core::face::returned(engine, &info.id);
             }
             crate::core::outputs::observe(&info.id, event_type, &d["eventData"]);
             crate::core::obs_studio::observe(&info.id, event_type, &d["eventData"]);

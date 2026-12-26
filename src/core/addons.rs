@@ -351,15 +351,14 @@ fn source() -> Option<Value> {
 pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
     let mut programs: Vec<Value> = addons::ALL.iter().map(|addon| program(engine, addon)).collect();
     programs.extend(source());
-    let mut sections = vec![
+    if engine.uses("obs") {
+        programs.push(super::face_page::addon_row(engine));
+    }
+    vec![
         json!({"title": "Streamerz", "icon": "app-window", "rows": [super::sections::updates(&engine.config())]}),
         json!({"title": tr("addons.programs"), "icon": "puzzle", "rows": programs}),
         json!({"title": tr("addons.voices"), "icon": "mic", "rows": voices()}),
-    ];
-    if engine.uses("obs") {
-        sections.insert(2, super::face::section());
-    }
-    sections
+    ]
 }
 
 /// The page's row in Settings, so searching Settings finds it too.
@@ -411,7 +410,7 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
     let (kind, rest) = action.split_once(':').unwrap_or_default();
     let (first, second) = rest.split_once(':').unwrap_or((rest, ""));
     match (kind, first) {
-        ("face", op @ ("find" | "off" | "install" | "status")) => return super::face::act(engine, op, json!({})),
+        ("face", "install") => return super::face_page::act(engine, action),
         ("voice", "cancel") => return super::voices::act(engine, "voice_dl_cancel", "").unwrap_or(Ok(Value::Null)),
         ("voice", "install") if second != "engine" => {
             return super::voices::act(engine, "voice_download", second).unwrap_or(Ok(Value::Null))

@@ -372,7 +372,7 @@ pub fn classify(name: &str, args: &Value) -> Class {
                 "obs_preflight" => matches!(op(args), "" | "check"),
                 "kick_follows" => matches!(op(args), "" | "status"),
                 "overlay_preview" => op(args) == "status",
-                "obs_face" => matches!(op(args), "gallery" | "list" | "status"),
+                "obs_face" => matches!(op(args), "gallery" | "list" | "status" | "picture" | "art"),
                 "obs_transitions" => matches!(op(args), "list" | "preview"),
                 "obs_lighter" => matches!(op(args), "list" | "check" | "stop"),
                 _ => false,

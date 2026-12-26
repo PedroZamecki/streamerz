@@ -1646,8 +1646,8 @@ fn plugin_manifest(engine: &Rc<Engine>, id: &str) -> Result<crate::engine::plugi
 
 /// The fields of a kind whose item the core keeps outside the config: a global or a plugin's settings.
 pub fn external_fields(engine: &Rc<Engine>, kind: &str) -> Option<&'static [crate::automation::schema::F]> {
-    if kind == "obs_face" {
-        return Some(super::face::FIELDS);
+    if matches!(kind, "obs_face" | "obs_face_picture") {
+        return Some(super::face_page::FIELDS);
     }
     if let Some(fields) = super::moderation_suspicious::external_fields(kind) {
         return Some(fields);
@@ -1698,8 +1698,8 @@ pub fn external_fields(engine: &Rc<Engine>, kind: &str) -> Option<&'static [crat
 
 /// The form for such a kind, with its current values; None for any other kind.
 pub fn external_form(engine: &Rc<Engine>, kind: &str, item_id: &str) -> Option<Result<Value, String>> {
-    if kind == "obs_face" {
-        return Some(super::face::form());
+    if matches!(kind, "obs_face" | "obs_face_picture") {
+        return Some(super::face_page::form(kind, item_id));
     }
     if let Some(form) = super::moderation_suspicious::external_form(engine, kind) {
         return Some(form);
@@ -1804,8 +1804,8 @@ pub fn save_external(
     item_id: &str,
     item: crate::model::Obj,
 ) -> Option<Result<Value, String>> {
-    if kind == "obs_face" {
-        return Some(super::face::act(engine, "set", Value::Object(item)));
+    if matches!(kind, "obs_face" | "obs_face_picture") {
+        return Some(super::face_page::save(engine, kind, item_id, &Value::Object(item)));
     }
     if let Some(saved) = super::moderation_suspicious::save_external(engine, kind, item.clone()) {
         return Some(saved);

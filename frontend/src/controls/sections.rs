@@ -311,7 +311,7 @@ impl Sections {
         );
     }
 
-    fn press(&mut self, button: Value, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn press(&mut self, button: Value, window: &mut Window, cx: &mut Context<Self>) {
         if button["disabled"] == true || button["enabled"] == false {
             return;
         }
@@ -340,7 +340,9 @@ impl Sections {
                 json!({"request": "StreamerzCoreView", "domain": domain, "id": format!("{}:dialog-view", self.route)}),
             );
         } else if let Some(kind) = button["form"].as_str() {
-            send(json!({"request": "StreamerzEntityForm", "kind": kind, "id": format!("{}:form", self.route)}));
+            send(
+                json!({"request": "StreamerzEntityForm", "kind": kind, "itemId": button["itemId"], "id": format!("{}:form", self.route)}),
+            );
         } else {
             if let Some(text) = button["copy"].as_str() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
@@ -833,7 +835,13 @@ impl Sections {
         self.section_menu(frame, id, section, cx)
     }
 
-    fn section_menu(&self, frame: Stateful<Div>, id: &str, section: &Value, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn section_menu(
+        &self,
+        frame: Stateful<Div>,
+        id: &str,
+        section: &Value,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut items = section["buttons"].as_array().cloned().unwrap_or_default();
         items.extend(section["menu"].as_array().into_iter().flatten().cloned());
         if items.is_empty() {
@@ -1550,6 +1558,14 @@ impl Render for Sections {
                 }
                 block = block.child(heading);
                 (placed, after_heading) = (true, true);
+            }
+            if let Some(tiles) = section["tiles"].as_array() {
+                block = stack(
+                    block,
+                    if placed { SPACE_SM } else { 0. },
+                    self.tiles(tiles, section_index, cx),
+                );
+                (placed, after_heading) = (true, false);
             }
             // A flow section lays its inputs side by side on one line, each with its label.
             let flow = section["flow"] == true;

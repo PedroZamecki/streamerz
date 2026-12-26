@@ -257,6 +257,8 @@ pub async fn run(e: Rc<Engine>) {
         // Opt-in: the process list is watched only while Process Started or Stopped is used.
         e.processes_sync();
         e.midi_sync();
+        // Opt-in: a camera is followed only for looks that are on and the triggers that name it.
+        crate::core::face::follow(&e);
         // Opt-in: chat is kept for Get Recent Chat only while an action has it.
         e.recent_chat_sync();
         tokio::select! {

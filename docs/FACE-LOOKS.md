@@ -1,0 +1,93 @@
+# Looks of your own
+
+A look is a small JSON text: what a face wears. It is only numbers and names: it can't open a file or run anything. One
+that isn't right is refused with the reason, and what was on stays on.
+
+Start from a look of the gallery and change it: `obs_face` in the MCP server gives its text (`art`), shows a changed one
+on a drawn head (`picture` with `art`) and keeps it (`save_look`). It is then a file in the `faces` folder beside
+`streamerz.json`, and shows under **Your own** on the Face filters page.
+
+```json
+{
+  "id": "nose", "group": "animals", "on": "nose",
+  "parts": [{"shape": "ball", "size": [1.2, 1.2, 1.2], "at": [0, -0.8, 7.6], "color": "#d8121f", "shine": 1}],
+  "paint": [{"on": "lips", "color": "#c4203f", "strength": 0.8}],
+  "magic": [{"what": "heart", "from": "cheek", "mirror": true, "when": "smile"}]
+}
+```
+
+## Where things are
+
+Everything is in centimetres on a head that looks at you: right, up, and towards you. Some places on it:
+
+| | right | up | towards |
+| --- | --- | --- | --- |
+| middle of an eye | 3.2 | 2.6 | 4 |
+| tip of the nose | 0 | -1.1 | 7.5 |
+| mouth | 0 | -4.4 | 5.9 |
+| chin | 0 | -9.4 | 4.3 |
+| top of the forehead | 0 | 8.3 | 4.5 |
+| ear | 7.7 | 1 | -2.4 |
+
+The head on the screen is measured to match, so a look fits every face. `mirror` adds the same on the other side.
+
+A place can also be named: `forehead`, `brows`, `brow`, `eyes` (between them), `eye`, `nose`, `lip` (over the mouth),
+`mouth`, `corner`, `chin`, `jaw`, `cheek`, `temple`, `ear`, or a point of the MediaPipe face mesh, 0 to 467.
+
+`when` waits for an expression: `mouth` (open), `brows` (up), `smile`, `blink`, `wink_left`, `wink_right` (of the
+person), `kiss`. Colours are `#rrggbb`. `dye: true` marks what takes the colour a person picks.
+
+## The whole look
+
+| | |
+| --- | --- |
+| id, group | its name, and one of animals, glasses, hats, makeup, paint, shape, magic, season, colour |
+| when | the whole look only during an expression |
+| on | the place the parts hang on (`eyes`) |
+| fit | true: grows with the width of the head |
+
+## parts: solid shapes
+
+The head hides what goes behind it, and light, shadow and reflections come by themselves.
+
+| shape | from |
+| --- | --- |
+| ball | `size`: its radius each way |
+| lathe | `line`: points (distance from the middle, height), turned around as on a potter's wheel |
+| tube | `line` in space, `radius` (one, or some along the line), `closed`, `flat` (pressed in depth) |
+| plate | `line`: an outline, `thick`, `puff` (swells in the middle), `centre` |
+
+`round` is how soft the line is between its points (6; 1 keeps corners). `size`, `turn` (degrees around right, up and
+towards) and `at` place it. `around` repeats it in a circle, `out` away from the middle. `curve` bends it back at the
+sides and `lift` up, by a radius.
+
+`color`, and `to` at its top. From 0 to 1: `shine`, `metal`, `glow`, `fuzz` (fur, felt), `clear` (1 is solid, less is
+glass). `sway`: centimetres the top is left behind when the head moves; negative for what hangs down.
+
+## paint: on the skin
+
+`on` names a place (`lips`, `brow`, `eye`, `lid`, `upper lash`, `lower lash`, `face`), or `line` has points (right, up)
+of an outline. `closed: false` with `width` makes a line, and `taper` thins its ends. `soft` is the width of its edge,
+`strength` 0 to 1. Paint never covers the eyes themselves or the inside of the mouth.
+
+`mode`: `tint` (as makeup, the skin shows through), `cover` (as face paint), `soften` (smooths the skin, no colour).
+
+## bends: another shape
+
+`at` a place, `reach` [right, up] in centimetres, `size` (0.45 to 3: 1.5 is half as large again), `move` [right, up],
+`mirror`, `when`. Nothing outside the reach moves. A `move` of more than 0.6 of the reach would fold the picture and is refused.
+
+## magic: effects
+
+`what`: `heart`, `star`, `sparkle`, `bubble`, `snow`, `tear`, `confetti`, `note`, `flower`, `kiss`, and `rainbow` and
+`fire`, which pour out of the mouth. `from` a place, `area` around it, `when`, `mirror`. `rate` in a second, `size`,
+`speed`, `fall` (negative rises), `life` in seconds, `spread` and `angle` in degrees, `color` or `colors`.
+
+## tone: the whole picture
+
+`gray` and `edge` (darker corners) from 0 to 1. `warm`, `contrast` and `bright` from -1 to 1. A look with only a tone
+doesn't look for a face at all.
+
+## Limits
+
+64 KiB of text, 96 pieces, 60,000 corners, 16 bends and 8 effects in a look, 12 looks at once.

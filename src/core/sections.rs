@@ -20,6 +20,7 @@ static STARTUP_LOCALE: OnceLock<String> = OnceLock::new();
 pub const DOMAINS: &[&str] = &[
     "settings",
     "addons",
+    "faces",
     "notifications",
     "donations",
     "integrations",
@@ -70,6 +71,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     let sections = match domain {
         "settings" => settings(engine),
         "addons" => super::addons::sections(engine),
+        "faces" => super::face_page::sections(engine),
         "notifications" => notifications(engine),
         "chat_options" => super::chat::options(engine),
         "donations" => donations(engine),
@@ -705,6 +707,9 @@ pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Resul
     if super::setup::supports(domain) {
         return super::setup::set(engine, key, value);
     }
+    if domain == "faces" {
+        return super::face_page::set(engine, key, value);
+    }
     if domain == "settings" {
         if let Some(key) = key.strip_prefix("notification.") {
             return set(engine, "notifications", key, value);
@@ -1013,6 +1018,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
             accepted
         }
         ("addons", _) => super::addons::act(engine, action),
+        ("faces", _) => super::face_page::act(engine, action),
         _ => Err(format!("{domain} has no action {action}")),
     }
 }

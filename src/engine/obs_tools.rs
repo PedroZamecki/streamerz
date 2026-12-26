@@ -96,19 +96,50 @@ impl Engine {
         match kind {
             99770..=99773 => {
                 let op = match kind {
-                    99771 => "off",
-                    99772 => "next",
-                    _ => "set",
+                    99770 if o.get("alone") == Some(&json!(true)) => "set",
+                    99770 | 99773 => "add",
+                    99771 if text(ctx, "look").is_empty() => "off",
+                    99771 => "remove",
+                    _ => "next",
                 };
-                let mut req = json!({"op":op,"source":text(ctx,"sourceName"),"connectionId":s(o,"connectionId"),"preset":text(ctx,"preset")});
-                if kind == 99773 {
-                    let seconds = n(o, "seconds");
-                    if !(1.0..=3600.0).contains(&seconds) || seconds.fract() != 0.0 {
-                        return Err(crate::i18n::tr("face.invalid").into());
+                let mut req = json!({"op": op, "connectionId": s(o, "connectionId"), "camera": text(ctx, "sourceName"),
+                    "look": text(ctx, "look"), "group": text(ctx, "group")});
+                if matches!(kind, 99770 | 99773) {
+                    for (key, field) in [
+                        ("file", "file"),
+                        ("on", "place"),
+                        ("size", "size"),
+                        ("x", "x"),
+                        ("y", "y"),
+                        ("angle", "angle"),
+                        ("opacity", "opacity"),
+                        ("color", "color"),
+                    ] {
+                        req[key] = text(ctx, field).into();
                     }
-                    req["seconds"] = (seconds as u32).into();
                 }
-                crate::core::face::request(self, &req).await?;
+                if kind == 99773 {
+                    let seconds = text(ctx, "seconds");
+                    // Without a good time it would stay on.
+                    if !seconds
+                        .parse::<u32>()
+                        .is_ok_and(|seconds| (1..=3600).contains(&seconds))
+                    {
+                        return Err(crate::i18n::trf(
+                            "face.bounds",
+                            &[("name", "seconds"), ("low", "1"), ("high", "3600")],
+                        ));
+                    }
+                    req["seconds"] = seconds.into();
+                }
+                let done = crate::core::face::request(self, &req).await?;
+                let names: Vec<&str> = done["layers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|l| l["name"].as_str())
+                    .collect();
+                ctx.args.insert("faceFilters".into(), names.join(", ").into());
             }
             // Move, size, rotate or crop a source: what is filled in changes, the rest stays.
             99750 => {

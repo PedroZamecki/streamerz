@@ -13,6 +13,7 @@ pub mod command_palette;
 pub mod connections;
 pub mod doctor;
 pub mod face;
+pub mod face_page;
 pub mod fonts;
 pub mod frontend;
 pub mod images;
