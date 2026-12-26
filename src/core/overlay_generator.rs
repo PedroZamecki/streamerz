@@ -268,10 +268,11 @@ pub fn extract_from_rgba(width: u32, height: u32, rgba: &[u8], fallback: &Colors
     if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
         return Err("image has no pixels".into());
     }
-    let (sw, sh, scaled) = if width.max(height) > SCALE_SIDE {
-        picture::downscale_rgba(width, height, rgba, SCALE_SIDE)
+    let (sw, sh, scaled): (u32, u32, std::borrow::Cow<'_, [u8]>) = if width.max(height) > SCALE_SIDE {
+        let (sw, sh, owned) = picture::downscale_rgba(width, height, rgba, SCALE_SIDE);
+        (sw, sh, std::borrow::Cow::Owned(owned))
     } else {
-        (width, height, rgba.to_vec())
+        (width, height, std::borrow::Cow::Borrowed(rgba))
     };
     let mut bins = vec![Bin::default(); 4096];
     for r in 0..16u8 {
@@ -550,9 +551,7 @@ fn assign_roles(clusters: &[Cluster], fallback: &Colors) -> ExtractedPalette {
     }
 }
 
-/// Validates size (<=16 MiB) and header dimensions (<=24 MP) before decoding PNG or BMP bytes into a
-/// palette plus an optional scaled PNG thumbnail.
-pub fn extract_from_image_bytes(bytes: &[u8], fallback: &Colors) -> Result<(ExtractedPalette, Vec<u8>), String> {
+fn validate_image_header(bytes: &[u8]) -> Result<picture::Format, String> {
     if bytes.is_empty() {
         return Err("image file is empty".into());
     }
@@ -565,6 +564,13 @@ pub fn extract_from_image_bytes(bytes: &[u8], fallback: &Colors) -> Result<(Extr
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
         return Err("image exceeds 24 megapixel limit".into());
     }
+    Ok(format)
+}
+
+/// Validates size (<=16 MiB) and header dimensions (<=24 MP) before decoding PNG or BMP bytes into a
+/// palette plus an optional scaled PNG thumbnail.
+pub fn extract_from_image_bytes(bytes: &[u8], fallback: &Colors) -> Result<(ExtractedPalette, Vec<u8>), String> {
+    let format = validate_image_header(bytes)?;
     let (_, sw, sh, rgba) = match format {
         picture::Format::Png | picture::Format::Bmp => picture::decode_scaled(bytes, MAX_IMAGE_PIXELS, SCALE_SIDE)
             .map_err(|e| format!("could not decode image: {e}"))?,
@@ -586,18 +592,7 @@ pub async fn extract_from_image_bytes_async(
     bytes: &[u8],
     fallback: &Colors,
 ) -> Result<(ExtractedPalette, Vec<u8>), String> {
-    if bytes.is_empty() {
-        return Err("image file is empty".into());
-    }
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err(format!("image exceeds {} MiB limit", MAX_IMAGE_BYTES / (1024 * 1024)));
-    }
-    let Some((format, width, height)) = picture::size(bytes) else {
-        return Err("unsupported or broken image format (use PNG, JPEG, WebP or BMP)".into());
-    };
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-        return Err("image exceeds 24 megapixel limit".into());
-    }
+    let format = validate_image_header(bytes)?;
     if matches!(format, picture::Format::Png | picture::Format::Bmp) {
         return extract_from_image_bytes(bytes, fallback);
     }
@@ -787,16 +782,19 @@ pub fn fix_palette_contrast(
     out
 }
 
-/// Checks installed overlays for an explicit template ID or known example slug (never classifying
-/// arbitrary custom pages as a known type).
-fn installed_types(config: &crate::Config) -> (HashSet<OverlayType>, bool) {
+/// Checks installed overlays in one pass for known template types, custom pages and portrait layouts.
+fn installed_summary(config: &crate::Config) -> (HashSet<OverlayType>, bool, bool) {
     let mut found = HashSet::new();
     let mut has_unknown = false;
-    for group in groups::all(config) {
-        if !groups::has_overlay(config, &group) {
+    let mut has_portrait = false;
+    for group in config.action_groups.keys() {
+        let meta = groups::meta(config, group);
+        if !has_portrait && meta.template.pages.iter().any(|p| p.height > p.width && p.width > 0) {
+            has_portrait = true;
+        }
+        if !meta.files.iter().any(|f| groups::is_page(&f.name)) {
             continue;
         }
-        let meta = groups::meta(config, &group);
         let id = meta.template.id.to_ascii_lowercase();
         let matched = if id.contains("gen-page") {
             Some(OverlayType::Page)
@@ -823,7 +821,7 @@ fn installed_types(config: &crate::Config) -> (HashSet<OverlayType>, bool) {
             has_unknown = true;
         }
     }
-    (found, has_unknown)
+    (found, has_unknown, has_portrait)
 }
 
 fn health(state: &str, text: impl Into<String>, reason: impl Into<String>) -> Value {
@@ -834,7 +832,7 @@ fn health(state: &str, text: impl Into<String>, reason: impl Into<String>) -> Va
 /// installed overlays (zero network activity), followed by all remaining types without duplicates.
 pub fn suggestions(engine: &Rc<Engine>) -> Vec<Value> {
     let config = engine.config();
-    let (installed, has_unknown) = installed_types(&config);
+    let (installed, has_unknown, has_portrait_overlay) = installed_summary(&config);
     let connected_chats: usize = crate::engine::chatlog::PLATFORMS
         .iter()
         .filter(|p| engine.chat_connected(p))
@@ -846,13 +844,6 @@ pub fn suggestions(engine: &Rc<Engine>) -> Vec<Value> {
     let music_ready =
         config.spotify.enabled || config.spotify.local_monitor || crate::pear::status(engine)["connected"] == true;
     let obs_ready = engine.obs_connected(None);
-    let has_portrait_overlay = groups::all(&config).into_iter().any(|g| {
-        groups::meta(&config, &g)
-            .template
-            .pages
-            .iter()
-            .any(|p| p.height > p.width && p.width > 0)
-    });
 
     struct Scored {
         kind: OverlayType,
@@ -1441,6 +1432,52 @@ fn spawn_async_image_extract(draft_id: String, expected_rev: u64, bytes: Vec<u8>
     });
 }
 
+fn apply_image_bytes(
+    draft_id: &str,
+    req_id: Option<String>,
+    bytes: Vec<u8>,
+    fallback: Colors,
+) -> Result<Value, String> {
+    let format = validate_image_header(&bytes)?;
+    if matches!(format, picture::Format::Jpeg | picture::Format::Webp) {
+        let mut expected_rev = 0;
+        DRAFTS.with_borrow_mut(|m| {
+            if let Some(d) = m.get_mut(draft_id) {
+                d.extract_state = "loading".into();
+                d.last_error = None;
+                d.rev += 1;
+                expected_rev = d.rev;
+            }
+        });
+        spawn_async_image_extract(
+            draft_id.to_owned(),
+            expected_rev,
+            bytes,
+            format.mime().to_owned(),
+            fallback,
+        );
+        return Ok(action_ok("accepted", expected_rev, req_id, Some(draft_id.to_owned())));
+    }
+    let (extracted, thumb) = extract_from_image_bytes(&bytes, &fallback)?;
+    let thumb_ref = store_thumbnail(thumb);
+    let opaque_source = next_id("img");
+    let mut rev = 0;
+    DRAFTS.with_borrow_mut(|m| {
+        if let Some(d) = m.get_mut(draft_id) {
+            d.push_undo();
+            d.source = PaletteSource::Image;
+            d.source_ref = Some(opaque_source);
+            d.thumbnail_ref = Some(thumb_ref);
+            d.colors = extracted.colors;
+            d.filled = extracted.filled;
+            d.extract_state = "ready".into();
+            d.bump();
+            rev = d.rev;
+        }
+    });
+    Ok(action_ok("done", rev, req_id, Some(draft_id.to_owned())))
+}
+
 thread_local! {
     static DRAFTS: std::cell::RefCell<BTreeMap<String, Draft>> = const { std::cell::RefCell::new(BTreeMap::new()) };
     static ACTIVE_DRAFT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -1907,49 +1944,7 @@ pub fn act(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
                         return Err(format!("image exceeds {} MiB limit", MAX_IMAGE_BYTES / (1024 * 1024)));
                     }
                     let bytes = std::fs::read(&path_owned).map_err(|e| format!("cannot read image: {e}"))?;
-                    let Some((format, width, height)) = picture::size(&bytes) else {
-                        return Err("unsupported or broken image format (use PNG, JPEG, WebP or BMP)".into());
-                    };
-                    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-                        return Err("image exceeds 24 megapixel limit".into());
-                    }
-                    if matches!(format, picture::Format::Jpeg | picture::Format::Webp) {
-                        let mut expected_rev = 0;
-                        DRAFTS.with_borrow_mut(|m| {
-                            if let Some(d) = m.get_mut(&draft_id) {
-                                d.extract_state = "loading".into();
-                                d.last_error = None;
-                                d.rev += 1;
-                                expected_rev = d.rev;
-                            }
-                        });
-                        spawn_async_image_extract(
-                            draft_id.clone(),
-                            expected_rev,
-                            bytes,
-                            format.mime().to_owned(),
-                            fallback.colors,
-                        );
-                        return Ok(action_ok("accepted", expected_rev, req_id, Some(draft_id)));
-                    }
-                    let (extracted, thumb) = extract_from_image_bytes(&bytes, &fallback.colors)?;
-                    let thumb_ref = store_thumbnail(thumb);
-                    let opaque_source = next_id("img");
-                    let mut rev = 0;
-                    DRAFTS.with_borrow_mut(|m| {
-                        if let Some(d) = m.get_mut(&draft_id) {
-                            d.push_undo();
-                            d.source = PaletteSource::Image;
-                            d.source_ref = Some(opaque_source);
-                            d.thumbnail_ref = Some(thumb_ref);
-                            d.colors = extracted.colors;
-                            d.filled = extracted.filled;
-                            d.extract_state = "ready".into();
-                            d.bump();
-                            rev = d.rev;
-                        }
-                    });
-                    Ok(action_ok("done", rev, req_id, Some(draft_id)))
+                    apply_image_bytes(&draft_id, req_id, bytes, fallback.colors)
                 }
             }
         }
@@ -2052,56 +2047,8 @@ pub fn act(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(b64.trim())
                 .map_err(|_| "image base64 is invalid".to_owned())?;
-            if bytes.is_empty() {
-                return Err("image file is empty".into());
-            }
-            if bytes.len() > MAX_IMAGE_BYTES {
-                return Err(format!("image exceeds {} MiB limit", MAX_IMAGE_BYTES / (1024 * 1024)));
-            }
-            let Some((format, width, height)) = picture::size(&bytes) else {
-                return Err("unsupported or broken image format (use PNG, JPEG, WebP or BMP)".into());
-            };
-            if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-                return Err("image exceeds 24 megapixel limit".into());
-            }
             let fallback = theme_palette(&engine.config());
-            if matches!(format, picture::Format::Jpeg | picture::Format::Webp) {
-                let mut expected_rev = 0;
-                DRAFTS.with_borrow_mut(|m| {
-                    if let Some(d) = m.get_mut(&draft_id) {
-                        d.extract_state = "loading".into();
-                        d.last_error = None;
-                        d.rev += 1;
-                        expected_rev = d.rev;
-                    }
-                });
-                spawn_async_image_extract(
-                    draft_id.clone(),
-                    expected_rev,
-                    bytes,
-                    format.mime().to_owned(),
-                    fallback.colors,
-                );
-                return Ok(action_ok("accepted", expected_rev, req_id, Some(draft_id)));
-            }
-            let (extracted, thumb) = extract_from_image_bytes(&bytes, &fallback.colors)?;
-            let thumb_ref = store_thumbnail(thumb);
-            let opaque_source = next_id("img");
-            let mut rev = 0;
-            DRAFTS.with_borrow_mut(|m| {
-                if let Some(d) = m.get_mut(&draft_id) {
-                    d.push_undo();
-                    d.source = PaletteSource::Image;
-                    d.source_ref = Some(opaque_source);
-                    d.thumbnail_ref = Some(thumb_ref);
-                    d.colors = extracted.colors;
-                    d.filled = extracted.filled;
-                    d.extract_state = "ready".into();
-                    d.bump();
-                    rev = d.rev;
-                }
-            });
-            Ok(action_ok("done", rev, req_id, Some(draft_id)))
+            apply_image_bytes(&draft_id, req_id, bytes, fallback.colors)
         }
         "patch" => {
             let changes = value.get("changes").unwrap_or(value);
