@@ -1063,8 +1063,7 @@ pub fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
 /// A path's folder exists: for tests that make fake installs.
 #[cfg(test)]
 fn make(path: &Path, text: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
+    crate::fileio::write_atomic(path, text.as_bytes()).unwrap();
 }
 
 #[cfg(test)]

@@ -866,18 +866,13 @@ pub mod folder {
         found
     }
 
-    /// Writes the snapshot next to the others (through a temporary file), then trims the oldest.
+    /// Writes the snapshot next to the others, then trims the oldest.
     pub fn write(dir: &Path, snapshot: &Preferences, made: i64) -> std::io::Result<PathBuf> {
         if !dir.is_dir() {
             return Err(std::io::ErrorKind::NotFound.into());
         }
         let path = dir.join(folder_name(made));
-        let part = dir.join(format!("{}.part", folder_name(made)));
-        std::fs::write(&part, encode(snapshot, made))?;
-        if let Err(error) = std::fs::rename(&part, &path) {
-            let _ = std::fs::remove_file(&part);
-            return Err(error);
-        }
+        crate::fileio::write_atomic(&path, &encode(snapshot, made))?;
         for old in list(dir).into_iter().skip(KEEP) {
             let _ = std::fs::remove_file(old.path);
         }

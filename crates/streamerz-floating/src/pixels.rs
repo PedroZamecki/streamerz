@@ -181,7 +181,7 @@ impl Canvas {
         }
     }
     /// The lines of `area`, one after another.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub fn cut(&self, area: Area) -> Vec<u8> {
         let mut out = vec![0; (area.w * area.h * 4) as usize];
         for (line, y) in out.chunks_exact_mut(area.w as usize * 4).zip(area.y..) {

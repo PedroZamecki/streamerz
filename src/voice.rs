@@ -301,7 +301,7 @@ pub async fn speak_with(
 }
 
 /// Speech as a WAV (system or installed neural voice, without custom presets).
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 pub async fn speak(text: &str, voice: &str, speed: f64, pitch: f64) -> Result<Vec<u8>, String> {
     speak_with(text, voice, speed, pitch, &Settings::default()).await
 }

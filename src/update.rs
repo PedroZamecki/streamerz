@@ -349,9 +349,6 @@ fn own_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -359,7 +356,7 @@ fn own_file(path: &Path) -> bool {
             return false;
         }
     }
-    true
+    metadata.is_file()
 }
 
 /// Where an update for `path` is staged: (.new, .version, .part).

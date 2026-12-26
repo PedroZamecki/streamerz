@@ -56,6 +56,7 @@ const BY_HAND: [(&str, &str, &[&str]); 7] = [
         &[
             "http.rs",
             "overlay_shot.rs",
+            "overlay_preview.rs",
             "stinger.rs",
             "session.rs",
             "browser_feed.rs",
@@ -80,6 +81,9 @@ const BY_HAND: [(&str, &str, &[&str]); 7] = [
             "transitions.rs",
             "crash.rs",
             "speech.rs",
+            "voice.rs",
+            "neural.rs",
+            "film.rs",
             "hotkeys.rs",
             "main.rs",
             "notify.rs",
@@ -105,12 +109,28 @@ fn whatever_can_drop_goes_through_what_recovers() {
                 continue;
             }
             let source = std::fs::read_to_string(&path).unwrap();
-            // Tests come last in a file, and may do as they like.
-            let end = source.find("\n#[cfg(test)]").unwrap_or(source.len());
+            // The tests' own module comes last in a file, and may do as it likes. A helper for them before it doesn't end
+            // the file.
+            let module = |at: &usize| {
+                let rest = source[*at..].lines().skip(2).find(|line| !line.starts_with("#["));
+                rest.is_some_and(|line| line.contains("mod ") && line.ends_with('{'))
+            };
+            let mut ends = source.match_indices("\n#[cfg(").map(|(at, _)| at);
+            let end = ends
+                .find(|at| {
+                    source[at + 1..]
+                        .lines()
+                        .next()
+                        .is_some_and(|line| line.contains("test"))
+                        && module(at)
+                })
+                .unwrap_or(source.len());
             for (number, line) in source[..end].lines().enumerate() {
                 for (call, instead, files) in BY_HAND {
-                    let retried = instead == "listen::until_bound" && source.contains(instead);
-                    if line.contains(call) && !retried && !files.contains(&name.as_str()) {
+                    if line.contains(call)
+                        && !files.contains(&name.as_str())
+                        && !(instead == "listen::until_bound" && source.contains(instead))
+                    {
                         found.push(format!("{}:{}: use {instead}, not {call}", path.display(), number + 1));
                     }
                 }

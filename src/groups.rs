@@ -1483,7 +1483,7 @@ fn store_files(meta: &mut Meta, was: &[File]) -> Result<(), String> {
         } else if let Ok(m) = std::fs::metadata(&path) {
             f.size = m.len();
         } else {
-            std::fs::write(&path, b"").map_err(failed)?;
+            crate::fileio::write_atomic(&path, b"").map_err(failed)?;
             f.size = 0;
         }
     }
