@@ -5,6 +5,7 @@
 """
 import argparse
 from contextlib import contextmanager
+from io import BytesIO
 import json
 import os
 import random
@@ -40,14 +41,14 @@ def stop(p):
             p.wait(4)
 
 
-def own_x(env):
+def own_x(env, size):
     """An X display of its own. The low numbers belong to desktops, and another test may pick one at the same moment."""
     for _ in range(40):
         number = random.randrange(320, 900)
         lock = Path(f"/tmp/.X{number}-lock")
         if lock.exists() or Path(f"/tmp/.X11-unix/X{number}").exists():
             continue
-        server = sp.Popen(["Xvfb", f":{number}", "-screen", "0", "960x640x24", "-nolisten", "tcp"], env=env,
+        server = sp.Popen(["Xvfb", f":{number}", "-screen", "0", f"{size}x24", "-noreset", "-nolisten", "tcp"], env=env,
                           stdout=sp.DEVNULL, stderr=sp.DEVNULL)
         wait(lambda: server.poll() is not None or Path(f"/tmp/.X11-unix/X{number}").exists())
         if server.poll() is None and lock.exists() and lock.read_text().strip() == str(server.pid):
@@ -57,7 +58,7 @@ def own_x(env):
 
 
 @contextmanager
-def display(kind, renderer="pixman"):
+def display(kind, renderer="pixman", size="960x640"):
     with tempfile.TemporaryDirectory(prefix="streamerz-float-") as tmp:
         root = Path(tmp)
         env = {k: v for k, v in os.environ.items() if k not in (
@@ -68,11 +69,11 @@ def display(kind, renderer="pixman"):
                    XDG_DATA_HOME=tmp, XDG_STATE_HOME=tmp, DBUS_SESSION_BUS_ADDRESS="unix:path=" + tmp + "/none")
         if kind == "wayland":
             config = root / "sway.conf"
-            config.write_text("output HEADLESS-1 resolution 960x640\nxwayland disable\ndefault_border none\n")
+            config.write_text(f"output HEADLESS-1 resolution {size}\nxwayland disable\ndefault_border none\n")
             compositor = sp.Popen(["sway", *(["-d"] if env.get("STREAMERZ_SWAY_DEBUG") else []), "-c", config], stdout=sp.DEVNULL,
                                   env=dict(env, WLR_BACKENDS="headless", WLR_RENDERER=renderer, WLR_LIBINPUT_NO_DEVICES="1"))
         else:
-            number, compositor = own_x(env)
+            number, compositor = own_x(env, size)
         try:
             if kind == "wayland":
                 env["WAYLAND_DISPLAY"] = wait(lambda: next(root.glob("wayland-*[0-9]"), None)).name
@@ -83,6 +84,68 @@ def display(kind, renderer="pixman"):
             yield env
         finally:
             stop(compositor)
+
+
+class Pointer:
+    """Real input and screenshots, only inside a display created by display()."""
+
+    def __init__(self, kind, env, stack, size, scale=1):
+        self.kind, self.env, self.stack = kind, env, stack
+        self.wayland = "WAYLAND_DISPLAY" in env
+        self.tmp = Path(env["HOME"])
+        self.size, self.scale = size, scale
+        if self.wayland:
+            cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+            xml = next(cargo.glob("registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml"))
+            self.run("wayland-scanner", "client-header", xml, self.tmp / "pointer.h")
+            self.run("wayland-scanner", "private-code", xml, self.tmp / "pointer.c")
+            self.run("cc", Path(__file__).parent / "floating-pointer.c", self.tmp / "pointer.c", "-I", self.tmp, "-o", self.tmp / "pointer", "-lwayland-client", "-lm")
+            self.env["STREAMERZ_PRIVATE_SWAY"] = "1"
+            self.mouse, self.mouse_say, _ = self.start(self.tmp / "pointer", *map(str, size))
+            wait(lambda: self.mouse)
+
+    def run(self, *command):
+        return sp.check_output([str(c) for c in command], env=self.env, timeout=8)
+
+    def sway(self, *args):
+        return self.run("swaymsg", "-q", *args)
+
+    def start(self, *command):
+        p = sp.Popen([str(c) for c in command], stdin=sp.PIPE, stdout=sp.PIPE, text=True, env=self.env)
+        self.stack.callback(stop, p)
+        said = []
+
+        def read():
+            for line in p.stdout:
+                said.append(line.strip())
+        threading.Thread(target=read, daemon=True).start()
+
+        def say(line=""):
+            p.stdin.write(line + "\n")
+            p.stdin.flush()
+        return said, say, lambda: stop(p)
+
+    def look(self):
+        """What the screen shows, in points."""
+        from PIL import Image, ImageGrab
+        if self.kind == "composite":
+            n = len(self.paints)
+            self.paint()
+            wait(lambda: len(self.paints) > n)
+        if self.wayland:
+            image = Image.open(BytesIO(self.run("grim", "-t", "ppm", "-"))).convert("RGB")
+        else:
+            image = ImageGrab.grab(xdisplay=self.env["DISPLAY"]).convert("RGB")
+        return image if self.scale == 1 or image.size == self.size else image.resize(self.size, Image.Resampling.BOX)
+
+    def hand(self, *what):
+        if self.wayland:
+            n = len(self.mouse)
+            self.mouse_say(" ".join(map(str, what)))
+            return wait(lambda: len(self.mouse) > n)
+        name, *at = what
+        self.run("xdotool", *{"to": ["mousemove"], "by": ["mousemove_relative", "--"],
+                              "down": ["mousedown", "1"], "up": ["mouseup", "1"]}[name], *map(str, at))
 
 
 class Surface:

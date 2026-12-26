@@ -33,7 +33,7 @@ pub fn addon_row(engine: &Rc<Engine>) -> Value {
 }
 
 fn addon(engine: &Rc<Engine>) -> Value {
-    let (known, installing) = state(|state| (state.addon, state.installing));
+    let (known, installing) = state(|state| (state.addon, state.install == face::Install::Installing));
     let there = face::installed();
     let (health, text, about) = match known {
         _ if installing => ("busy", "addons.installing", "face.addon.about"),
@@ -501,13 +501,14 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
 
 /// Asks in the window, then puts the add-on in place. Nothing is downloaded before the yes.
 pub fn install(engine: &Rc<Engine>) {
-    if state(|state| std::mem::replace(&mut state.installing, true)) {
+    if state(|state| state.install != face::Install::Idle) {
         return;
     }
+    state(|state| state.install = face::Install::Asking);
     let engine = engine.clone();
     tokio::task::spawn_local(async move {
         let done = place().await;
-        state(|state| state.installing = false);
+        state(|state| state.install = face::Install::Idle);
         match done {
             Ok(true) => {
                 state(|state| {
@@ -554,6 +555,7 @@ async fn place() -> Result<bool, String> {
             break;
         }
     }
+    state(|state| state.install = face::Install::Installing);
     crate::host::changed();
     let package = crate::addons::face().await.map_err(|error| error.message())?;
     let plan = module::plan(Some(package)).map_err(tr)?;

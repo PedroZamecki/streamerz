@@ -102,3 +102,9 @@ def verify_instance(hello, expected_name):
     if not isinstance(info, dict) or hello.get("request") != "Hello" or info.get("name") != expected_name:
         raise RuntimeError("refusing to drive a WebSocket instance that does not belong to this test")
 
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
