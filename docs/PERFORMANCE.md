@@ -31,28 +31,33 @@ refused, so nobody has to try it twice.
   everything it had back.
 - No accounts, real settings or real Community files in a measurement: the scripts make their own.
 
-## The program, 1.16.0
+## The program, 1.17.0
 
-December 2026, Linux x86_64, release builds.
+December 2026, Linux x86_64, release builds. Measured at 833085ca, before the floating chat and the face filters.
 
-A start and a busy chat (`dev/busy.py`, 5 rounds, medians; a message includes the test's own request):
+A start and a busy chat (`dev/busy.py`, medians; a message includes the test's own request):
 
-| Chat | Version | Start | CPU to start | CPU a message | Slowest message | Written | Own memory |
-|---|---|---:|---:|---:|---:|---:|---:|
-| New, 4,000 messages | 1.15.0 | 21 ms | 15 ms | 44 us | 7.8 ms | 5.1 MB | 3.4 MB |
-| | 1.16.0 | 20 ms | 14 ms | 22 us | 1.2 ms | 0.4 MB | 3.4 MB |
-| 20,000 people saved, 1,500 messages | 1.15.0 | 113 ms | 101 ms | 80 us | 12.5 ms | 128.6 MB | 11.3 MB |
-| | 1.16.0 | 50 ms | 44 ms | 28 us | 0.9 ms | 0.4 MB | 9.3 MB |
+| Chat | Version | Start | CPU to start | CPU a message | Slowest message | Written | Memory after | Of it its own |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| New | 1.16.0 | 23 ms | 16 ms | 25 us | 4.0 ms | 0.4 MB | 24.1 MB | 3.5 MB |
+| | 1.17.0 | 17 ms | 15 ms | 24 us | 1.0 ms | 0.4 MB | 23.3 MB | 3.2 MB |
+| 20,000 people saved | 1.16.0 | 55 ms | 47 ms | 31 us | 4.3 ms | 0.4 MB | 30.3 MB | 9.7 MB |
+| | 1.17.0 | 46 ms | 44 ms | 32 us | 1.0 ms | 0.4 MB | 28.8 MB | 8.9 MB |
+| Every message runs an action, a client hears it all | 1.16.0 | 22 ms | 18 ms | 491 us | 1.8 ms | 0.3 MB | 31.9 MB | 10.5 MB |
+| | 1.17.0 | 18 ms | 19 ms | 218 us | 2.6 ms | 0.3 MB | 25.2 MB | 4.8 MB |
 
 Hidden (`dev/hidden.py`):
 
-| With | 1.15.0 | 1.16.0 | Of it its own | Idle CPU |
+| With | 1.16.0 | 1.17.0 | Of it its own | Idle CPU |
 |---|---:|---:|---:|---:|
-| Nothing | 6.7 MB | 6.7 MB | 0.7 MB | 0.00% |
-| OBS | 13.5 MB | 13.8 MB | 2.6 MB | 0.00% |
-| Only Kick on | 6.6 MB | 6.6 MB | 0.6 MB | 0.00% |
+| Nothing | 6.7 MB | 6.5 MB | 0.7 MB | 0.00% |
+| OBS | 13.5 MB | 13.2 MB | 2.6 MB | 0.00% |
+| Only Kick on | 6.6 MB | 6.7 MB | 0.7 MB | 0.00% |
 
-Windows 11, a laptop with a Ryzen 5 5500U, a pretend OBS connected: 4.3 MB of its own. It is in 28 MB when just started
+The program file went from 46.8 to 42.8 MB. 1.16.0 had already taken a new chat's message from 44 to 22 us and a start with
+20,000 people from 113 to 50 ms (from 1.15.0).
+
+1.16.0 on Windows 11, a laptop with a Ryzen 5 5500U, a pretend OBS connected: 4.3 MB of its own. It is in 28 MB when just started
 and settles at about 3 MB once hidden, with no processor time in a minute and a half. After a crash it is back in 0.4 s
 and has OBS again after 1.4 s.
 
@@ -78,6 +83,9 @@ one core, before and after 1.16's work:
   Windows in the texture the window already has. The desktop pays a little for it: Hyprland went from 5.0 to 6.3%.
 - New pictures and sound levels go straight to the layer that shows them. Levels are read from memory the OBS module
   shares.
+- 1.17.0 sends the window only what changed and keeps the parts that didn't: at 20 messages a second the open chat page went from
+  21.1 to 7.5% of a core and the Log from 10.9 to 5.2% (instructions: 818 to 394 and 360 to 141 million a second). With
+  actions running, what goes to the window fell from 1,137 to 12 KB a second. A full chat page takes 58.2 MB instead of 74.7.
 - What is left in a busy chat is the new messages themselves. An answer being written draws 12 times a second.
 
 ## Beside a live OBS
