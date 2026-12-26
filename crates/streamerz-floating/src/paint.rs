@@ -436,7 +436,19 @@ impl Paint {
                 };
                 differ(&shown, &self.shown).join(differ(&self.shown, &shown))
             };
-            Self::ground(&mut self.canvas, changed, &self.style, self.locked || self.web);
+            if self.locked {
+                // The lines lie one on another and replace what was there: only what is around them is emptied.
+                let first = shown.iter().map(|line| line.y).min().unwrap_or(area.h);
+                let last = shown.iter().map(|line| line.y + line.h).max().unwrap_or(area.h);
+                for around in [
+                    Area::new(0, 0, area.w, first),
+                    Area::new(0, last, area.w, area.h - last),
+                ] {
+                    self.canvas.clear(around.meet(changed));
+                }
+            } else {
+                Self::ground(&mut self.canvas, changed, &self.style, self.web);
+            }
             if let Some(bar) = self.bar.as_ref().filter(|_| changed.y < top) {
                 self.canvas.put(bar, bar.area(), 0, 0, 255);
             }

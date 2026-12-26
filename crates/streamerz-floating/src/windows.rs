@@ -447,6 +447,9 @@ pub(crate) fn run(mut chat: Chat) -> Result {
                 }
                 _ => {
                     DispatchMessageW(&msg);
+                    if IsWindow(hwnd) == 0 {
+                        return Ok(());
+                    }
                 }
             }
         }

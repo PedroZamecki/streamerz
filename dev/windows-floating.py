@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Checks the floating chat on Windows, in about 20 seconds. Needs Python 3, nothing else.
+"""Checks the floating windows on Windows, in under a minute. Needs Python 3.10, nothing else.
 
     python dev/windows-floating.py floating.exe --out pictures
 
 The program is the small one (`cargo xwin build --profile fast -p streamerz-floating --example floating --features
 streamerz-floating/test-support --target x86_64-pc-windows-msvc`, with the `assets` folder beside it) or a whole
 Streamerz.exe built with dev-ui. It opens a white window of its own over the main screen, and only that window and the
-chat get clicks: it stops if any other is under the mouse. Leave the mouse and the keyboard alone until it says it passed.
+window under test get clicks: it stops if any other is under the mouse. Then it does the same with a web page (which
+needs WebView2). It says how far each window trails the mouse and what each costs. `--only chat` or `--only web` does
+one of them. Leave the mouse and the keyboard alone until it says Done.
 """
 import argparse
 import struct
@@ -16,6 +18,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import os
 from pathlib import Path
+from statistics import median
 import tempfile
 import time
 
@@ -55,6 +58,14 @@ visible = api(user, "IsWindowVisible", w.BOOL, handle)
 place = api(user, "SetWindowPos", w.BOOL, handle, handle, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT)
 rect = api(user, "GetWindowRect", w.BOOL, handle, c.POINTER(w.RECT))
 find = api(user, "FindWindowW", handle, w.LPCWSTR, w.LPCWSTR)
+ancestor = api(user, "GetAncestor", handle, handle, w.UINT)
+kernel = c.WinDLL("kernel32", use_last_error=True)
+flush = api(c.WinDLL("dwmapi"), "DwmFlush", c.c_long)
+opened = api(kernel, "OpenProcess", handle, w.DWORD, w.BOOL, w.DWORD)
+closed = api(kernel, "CloseHandle", w.BOOL, handle)
+times = api(kernel, "GetProcessTimes", w.BOOL, handle, *[c.POINTER(c.c_uint64)] * 4)
+memory = api(kernel, "K32GetProcessMemoryInfo", w.BOOL, handle, handle, w.DWORD)
+snapshot = api(kernel, "CreateToolhelp32Snapshot", handle, w.DWORD, w.DWORD)
 clicks = []
 # Four frames, ten a second.
 MOVING = base64.b64decode(
@@ -99,14 +110,19 @@ def press(down):
     user.mouse_event(2 if down else 4, 0, 0, 0, 0)
 
 
+def top(point):
+    """The window there, not the part of it. A page is made of windows of the browser."""
+    return ancestor(at(point), 2)  # GA_ROOT
+
+
 def to(point, expected):
     assert user.SetCursorPos(point.x, point.y)
     pump(.05)
-    assert foreground() == game and at(point) == expected, "another window is there"
+    assert foreground() == game and top(point) == expected, "another window is there"
 
 
 def click(point, expected):
-    assert foreground() == game and at(point) == expected and not capture(), "another window is there"
+    assert foreground() == game and top(point) == expected and not capture(), "another window is there"
     to(point, expected)
     press(True)
     press(False)
@@ -122,12 +138,12 @@ delete_dc = api(gdi, "DeleteDC", w.BOOL, handle)
 above = api(user, "GetWindow", handle, handle, w.UINT)
 
 
-def picture(folder, name, chat, scale, opts):
+def picture(folder, name, chat, scale, opts, also=None):
     """Only the test scene, while unobscured except by the window under test."""
     if folder is None:
         return
     area = w.RECT()
-    if opts.get("excludeCapture") or foreground() != game or not rect(game, c.byref(area)):
+    if opts.get("excludeCapture") or foreground() not in (game, also) or not rect(game, c.byref(area)):
         raise RuntimeError("The test scene is unavailable")
     width = min(round(720 * scale), area.right - area.left)
     height = min(round(660 * scale), area.bottom - area.top)
@@ -138,7 +154,7 @@ def picture(folder, name, chat, scale, opts):
         top = above(game, 3)  # GW_HWNDPREV
         while top:
             bounds = w.RECT()
-            if top != chat and visible(top) and (not rect(top, c.byref(bounds)) or (
+            if top not in (chat, also) and visible(top) and (not rect(top, c.byref(bounds)) or (
                     bounds.right > 0 and bounds.bottom > 0 and bounds.left < width and bounds.top < height)):
                 raise RuntimeError("Another window covers the test scene")
             top = above(top, 3)
@@ -308,7 +324,22 @@ def test(binary, env, folder, out):
         assert foreground() == game
         step("drags, resizes, Lock and Close")
 
-        tell(locked=True)
+        tell(x=32, y=32, width=400, height=480, opacity=100)
+        pump(.3)
+        trail("the chat, moved", point(130, 47), scale, 0, [point(0, 58).y], ours=(chat,))
+        tell(x=32, y=32)
+        pump(.2)
+        trail("the chat, resized", point(431, 300), scale, 1, [point(0, 58).y], ours=(chat,))
+        tell(x=32, y=32, width=400, height=480, opacity=75, locked=True)
+
+        pump(.5)
+        assert cost("a still chat", app, 5) < .5, "a still chat costs something"
+        count = iter(range(1000))
+        cost("20 messages a second", app, 5, lambda: line(f"Message number {next(count)}"))
+        app.send(clear=True, line={"user": "Sam", "platform": "kick", "parts": [{"e": "Move", "u": "https://t/move"}],
+                                   "files": {"https://t/move": str(moving)}})
+        pump(.3)
+        cost("a moving emote", app, 5)
         app.send(clear=True)
         until("the window stayed", lambda: not visible(chat))
         picture(out, "closed", chat, scale, opts)
@@ -341,9 +372,275 @@ def test(binary, env, folder, out):
             assert affinity(chat, c.byref(policy)) and policy.value == 0x11, policy.value
             print("kept out of captures:", "yes" if sample(inside) == white else
                   "Windows agreed. This way of reading the screen still sees it: check in OBS")
-        print("All passed. By hand: a second screen with another scale, unplugging it, sleep, and a real game.")
+        print("The chat passed. By hand: a second screen with another scale, unplugging it, sleep, and a real game.")
     finally:
         app.close()
+
+
+class Entry(c.Structure):
+    _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD), ("heap", c.c_size_t), ("module", w.DWORD),
+                ("threads", w.DWORD), ("parent", w.DWORD), ("priority", c.c_long), ("flags", w.DWORD),
+                ("name", c.c_wchar * 260)]
+
+
+def family(pid):
+    """The process and all it started, with their names."""
+    listing = snapshot(2, 0)
+    entry, found, parents = Entry(size=c.sizeof(Entry)), {}, {}
+    more = kernel.Process32FirstW(handle(listing), c.byref(entry))
+    while more:
+        found[entry.pid] = entry.name
+        parents.setdefault(entry.parent, []).append(entry.pid)
+        more = kernel.Process32NextW(handle(listing), c.byref(entry))
+    closed(listing)
+    ours, new = {}, [pid]
+    while new:
+        one = new.pop()
+        if one in found and one not in ours:
+            ours[one] = found[one]
+            new += parents.get(one, [])
+    return ours
+
+
+def used(pid):
+    """Processor seconds and own memory in MB."""
+    process = opened(0x1000 | 0x10, False, pid) or opened(0x1000, False, pid)
+    if not process:
+        return 0, 0
+    t = [c.c_uint64() for _ in range(4)]
+    times(process, *map(c.byref, t))
+    # PROCESS_MEMORY_COUNTERS_EX, whose last field is what only this process has.
+    info = (c.c_size_t * 10)()
+    size = c.sizeof(info)
+    c.cast(info, c.POINTER(w.DWORD))[0] = size
+    memory(process, c.byref(info), size)
+    closed(process)
+    return (t[2].value + t[3].value) / 1e7, info[9] / 2**20
+
+
+def cost(what, app, seconds, each=lambda: None):
+    before = {pid: used(pid)[0] for pid in family(app.app.pid)}
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        each()
+        pump(.05)
+    names = family(app.app.pid)
+    now = {pid: used(pid) for pid in names}
+    shares = {pid: 100 * (now[pid][0] - before.get(pid, 0)) / seconds for pid in now}
+    parts = ", ".join(f"{names[pid]} {share:.2f}" for pid, share in shares.items() if share)
+    print(f"cost: {what}: {sum(shares.values()):.2f}% of a core, {sum(m for _, m in now.values()):.0f} MB"
+          f" in {len(now)} processes ({parts or 'nothing'})", flush=True)
+    return sum(shares.values())
+
+
+class Strip:
+    """One row of the screen, read quickly."""
+
+    def __init__(self, width):
+        self.width, self.screen = width, getdc(None)
+        self.dc = compatible(self.screen)
+        self.data = handle()
+        header = c.create_string_buffer(struct.pack("<IiiHH6I", 40, width, -1, 1, 32, 0, 0, 0, 0, 0, 0))
+        self.bitmap = dib(self.screen, header, 0, c.byref(self.data), None, 0)
+        self.old = select(self.dc, self.bitmap)
+
+    def edges(self, y):
+        """Where the row stops being white, from the left and from the right."""
+        blit(self.dc, 0, 0, self.width, 1, self.screen, 0, y, 0xCC0020)
+        gdi.GdiFlush()
+        row = c.string_at(self.data, self.width * 4)
+        dark = [x for x in range(self.width) if row[x * 4 + 1] < 128]
+        return (dark[0], dark[-1]) if dark else None
+
+    def close(self):
+        select(self.dc, self.old)
+        delete(self.bitmap)
+        delete_dc(self.dc)
+        release(None, self.screen)
+
+
+def trail(what, start, scale, side, rows, step=None, ours=()):
+    """Drags for a second at the pace of the screen. How far the edge on the screen is from where the mouse holds it.
+
+    `step` moves a window itself, which is the best any window can do. `rows` has the row of the bar and, for a page, one
+    of the page, which have to stay together."""
+    strip = Strip(round(720 * scale))
+    behind, apart = [], []
+    try:
+        assert user.SetCursorPos(start.x, start.y)
+        pump(.1)
+        first = strip.edges(rows[0])
+        assert first, "the window has no dark edge there"
+        if step is None:
+            press(True)
+        for i in range(1, 61):
+            x = start.x + round((i if i <= 30 else 60 - i) * 5 * scale)
+            assert user.SetCursorPos(x, start.y)
+            if step:
+                step(x - start.x)
+            else:
+                pump(0)
+            flush()
+            found = strip.edges(rows[0])
+            assert found and (ours == () or top(w.POINT(x, start.y)) in (game, *ours)), "another window is there"
+            behind.append(abs(found[side] - first[side] - (x - start.x)) / scale)
+            for row in rows[1:]:
+                other = strip.edges(row)
+                apart.append(abs(other[side] - found[side]) / scale if other else 999)
+    finally:
+        if step is None:
+            press(False)
+        strip.close()
+    print(f"drag: {what}: {median(behind):.1f} points behind the mouse in the middle, {max(behind):.1f} at worst"
+          + (f", bar and page {median(apart):.1f} apart, {max(apart):.1f} at worst" if apart else ""), flush=True)
+    pump(.2)
+    return median(behind)
+
+
+def ideal(scale):
+    """A black window of this script, moved in the same step as the mouse."""
+    x, y, wide, high = [round(n * scale) for n in (32, 32, 400, 300)]
+    plain = window(0x08000088, "STATIC", "Streamerz test ideal", 0x80000004, x, y, wide, high, None, None, None, None)
+    show(plain, 4)
+    pump(.2)
+    try:
+        return trail("ideal", w.POINT(x + wide // 2, y + 10), scale, 0, [y + 5],
+                     lambda by: place(plain, None, x + by, y, 0, 0, 0x15))
+    finally:
+        destroy(plain)
+        pump(.1)
+
+
+# What happens in the page is said in its colours, which is all this test can see of it.
+PAGE = """<!doctype html><style>body{margin:0;height:2000px;font:20px sans-serif}div,input{position:fixed}
+#a,#c{top:20px;width:80px;height:60px}#a{left:20px;background:#f00}#c{left:200px;background:#00f}
+#b{left:20px;top:100px;width:120px;font-size:20px}#d{left:0;right:0;top:150px;height:20px;background:#222}</style>
+<div id=a></div><input id=b><div id=c></div><div id=d></div>
+<script>a.onclick=()=>a.style.background=a.style.background?'#ff0':'#0f0';
+b.oninput=()=>{if(b.value=='rose')c.style.background='#ff0'};
+onscroll=()=>c.style.background='#f0f'</script>"""
+MOVING_PAGE = """<!doctype html><style>div{position:fixed;left:20px;top:80px;background:#6d28d9;color:#fff;padding:20px;
+font:700 40px sans-serif;animation:a 2s linear infinite alternate}@keyframes a{to{transform:translateX(180px)}}</style>
+<div>Rose</div>"""
+
+
+def web(binary, env, folder, out):
+    scale = user.GetDpiForSystem() / 96
+    # In the page, from its corner under the bar.
+    on = lambda x, y: w.POINT(round((32 + x) * scale), round((32 + 34 + y) * scale))
+    red, green, blue, yellow, pink = 0x0000FF, 0x00FF00, 0xFF0000, 0x00FFFF, 0xFF00FF
+    left, middle, field, empty = on(30, 30), on(240, 50), on(60, 112), on(340, 60)
+    page = Path(folder) / "page.html"
+    page.write_text(PAGE)
+    app = Surface(binary, env)
+    opts = dict(content="web", locked=False, x=32, y=32, width=400, height=300, excludeCapture=False)
+    shows = dict(url=page.as_uri(), zoom=100, transparent=True, muted=True, opacity=100, reloadSeconds=0,
+                 css="", script="")
+
+    def send(**changes):
+        opts.update(changes)
+        app.send(settings=opts, page=shows, title="Page", lockLabel="Lock", hint="Locked, clicks go to the game")
+
+    def until(what, check, seconds=5):
+        end = time.monotonic() + seconds
+        while not check():
+            assert app.app.poll() is None, f"it ended: {what}, {app.events}"
+            if time.monotonic() > end:
+                picture(out, "web-failed", chat, scale, opts, also)
+                save_pictures()
+                seen = " ".join(f"{sample(point):06x}" for point in (left, middle, empty))
+                raise AssertionError(f"{what}: {seen} {app.events}")
+            pump(.03)
+
+    chat = also = None
+    try:
+        send()
+        end = time.monotonic() + 20
+        while not any("page" in e or "unavailable" in e for e in app.events) and time.monotonic() < end:
+            pump(.05)
+        if {"unavailable": "engine"} in app.events:
+            print("NOT AVAILABLE: this Windows has no WebView2. The app says to install it.")
+            return
+        assert {"page": "ready"} in app.events, app.events
+        chat, also = find("Streamerz Chat", None), find("Streamerz Page", None)
+        assert chat and also, "a window is missing"
+        for one in (chat, also):
+            pid = w.DWORD()
+            owner(one, c.byref(pid))
+            assert pid.value == app.app.pid, "another floating window is open: close it first"
+        until("the page isn't on the screen", lambda: sample(left) == red)
+        assert sample(empty) == 0xFFFFFF, f"the page isn't see-through: {sample(empty):06x}"
+        picture(out, "web-open", chat, scale, opts, also)
+        print("passed: shows a page, see-through", flush=True)
+
+        click_page(left, also)
+        until("the click did not reach the page", lambda: sample(left) == green)
+        click_page(field, also)
+        pump(.3)
+        assert ancestor(foreground(), 2) == also, "the page did not get the keyboard"
+        for key in b"ROSE":
+            user.keybd_event(key, 0, 0, 0)
+            user.keybd_event(key, 0, 2, 0)
+            pump(.03)
+        until("the keys did not reach the page", lambda: sample(middle) == yellow)
+        picture(out, "web-typed", chat, scale, opts, also)
+        user.mouse_event(0x800, 0, 0, w.DWORD(-360 & 0xFFFFFFFF), 0)
+        until("the wheel did not reach the page", lambda: sample(middle) == pink)
+        print("passed: clicks, keys and the wheel reach the page", flush=True)
+        save_pictures()
+
+        trail("a page, moved", on(120, -17), scale, 0, [on(0, -8).y, on(0, 160).y], ours=(chat, also))
+        send(**{k: moves(app)[-1][k] for k in ("x", "y", "width", "height")} if moves(app) else {})
+        pump(.2)
+        assert tuple(opts[k] for k in ("x", "y")) == (32, 32), f"it did not come back with the mouse: {opts}"
+
+        send(locked=True)
+        until("the page is gone once locked", lambda: sample(left) == green)
+        pump(.3)
+        picture(out, "web-locked", chat, scale, opts, also)
+        assert top(left) == game, "the locked page takes the mouse"
+        clicks.clear()
+        press_at(left)
+        assert clicks == [game] and sample(left) == green, "a click reached the locked page"
+        assert foreground() == game
+        print("passed: locked, clicks and keys go to the game", flush=True)
+        pump(5)  # The scroll bar fades away first.
+        still = cost("a still page", app, 5)
+        page.write_text(MOVING_PAGE)
+        app.send(settings=opts, page=dict(shows, url=page.as_uri() + "#moving", css="#none{}"), title="Page")
+        pump(3)
+        cost("a moving page", app, 5)
+        picture(out, "web-moving", chat, scale, opts, also)
+        save_pictures()
+        assert still < 1, "a still page costs something"
+    finally:
+        started = [pid for pid in family(app.app.pid)]
+        app.close()
+        end = time.monotonic() + 5
+        while time.monotonic() < end and any(family(pid) for pid in started):
+            pump(.1)
+        left_over = [name for pid in started for name in family(pid).values()]
+        assert not left_over, f"still running: {left_over}"
+        print("passed: its processes end with it", flush=True)
+
+
+def click_page(point, page):
+    """The page takes the keyboard with a click, as any window does."""
+    assert user.SetCursorPos(point.x, point.y)
+    pump(.08)
+    assert top(point) == page and ancestor(foreground(), 2) in (game, page), "another window is there"
+    press(True)
+    press(False)
+    pump(.1)
+
+
+def press_at(point):
+    assert user.SetCursorPos(point.x, point.y)
+    pump(.08)
+    assert top(point) == game, "another window is there"
+    press(True)
+    press(False)
+    pump(.2)
 
 
 def moves(app):
@@ -354,6 +651,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--only", choices=["chat", "web"])
     args = parser.parse_args()
     captures = []
     if args.out:
@@ -384,12 +682,21 @@ if __name__ == "__main__":
             pump(.35)
             clicks.clear()
         assert foreground() == game, "Windows kept another window in front"
-        with tempfile.TemporaryDirectory() as folder:
+        # The browser lets go of its files a little after it ends.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
             env = dict(os.environ, HOME=folder, USERPROFILE=folder, APPDATA=folder, LOCALAPPDATA=folder,
+                       TEMP=folder, TMP=folder,
                        XDG_CONFIG_HOME=folder, XDG_CACHE_HOME=folder, XDG_RUNTIME_DIR=folder,
                        XDG_DATA_HOME=folder, XDG_STATE_HOME=folder)
             env.pop("STREAMERZ_CONFIG", None)
-            test(args.binary.resolve(), env, folder, args.out)
+            ideal(user.GetDpiForSystem() / 96)
+            if args.only != "web":
+                test(args.binary.resolve(), env, folder, args.out)
+            if args.only != "chat":
+                focus(game)
+                clicks.clear()
+                web(args.binary.resolve(), env, folder, args.out)
+            print("Done")
     finally:
         destroy(game)
         user.SetCursorPos(saved.x, saved.y)

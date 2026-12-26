@@ -9,9 +9,10 @@ pub fn ink(rgb: Rgb) -> Ink {
     [b, g, r]
 }
 
-/// `n / 255`, rounded.
-fn part(n: u32) -> u32 {
-    (n + 127) / 255
+/// `n / 255`, rounded, of two bytes multiplied. In 16 bits the processor does many at once.
+fn part(n: u16) -> u16 {
+    let n = n + 127;
+    (n + 1 + (n >> 8)) >> 8
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,9 +87,17 @@ impl Canvas {
         if alpha == 0 || !self.area().has(x, y) {
             return;
         }
-        let at = ((y * self.w + x) * 4) as usize;
-        for (to, c) in self.px[at..at + 4].iter_mut().zip([b, g, r, 255]) {
-            *to = part(u32::from(c) * alpha + u32::from(*to) * (255 - alpha)) as u8;
+        self.span(Area::new(x, y, 1, 1), y, [b, g, r], alpha);
+    }
+    /// The same for the line `y` of `area`, which must be inside.
+    fn span(&mut self, area: Area, y: i32, [b, g, r]: Ink, alpha: u32) {
+        let alpha = alpha.min(255) as u16;
+        let fresh = [b, g, r, 255].map(|c| u16::from(c) * alpha);
+        let line = self.at(area, y);
+        for under in self.px[line].as_chunks_mut::<4>().0 {
+            for n in 0..4 {
+                under[n] = part(fresh[n] + u16::from(under[n]) * (255 - alpha)) as u8;
+            }
         }
     }
     /// `area` filled with `ink`, its corners `round`. With `line` only that wide an edge of it.
@@ -112,15 +121,19 @@ impl Canvas {
             while x < seen.x + seen.w {
                 let lx = x - area.x;
                 let straight = lx >= edge && lx < area.w - edge;
-                if straight && line.is_some() && middle {
-                    x = area.x + area.w - edge;
-                    continue;
+                if straight || (middle && line.is_none()) {
+                    // All the same up to the other edge.
+                    let end = (area.x + area.w - if straight { edge } else { 0 }).min(seen.x + seen.w);
+                    if line.is_none() {
+                        self.span(Area::new(x, y, end - x, 1), y, ink, alpha);
+                        x = end;
+                        continue;
+                    } else if middle {
+                        x = end;
+                        continue;
+                    }
                 }
-                let much = if (straight || middle) && line.is_none() {
-                    1.
-                } else {
-                    inside(lx, ly, 0.) - line.map_or(0., |line| inside(lx, ly, line))
-                };
+                let much = inside(lx, ly, 0.) - line.map_or(0., |line| inside(lx, ly, line));
                 self.dot(x, y, ink, (alpha as f32 * much) as u32);
                 x += 1;
             }
@@ -130,18 +143,16 @@ impl Canvas {
     pub fn over(&mut self, other: &Canvas, from: Area, x: i32, y: i32, level: u32) {
         let from = from.meet(other.area());
         let to = Area::new(x, y, from.w, from.h).meet(self.area());
+        let level = level.min(255) as u16;
         for line in 0..to.h {
             let source = Area::new(from.x + to.x - x, 0, to.w, 1);
             let source = &other.px[other.at(source, from.y + to.y - y + line)];
             let target = self.at(to, to.y + line);
             for (over, under) in (source.as_chunks::<4>().0.iter()).zip(self.px[target].as_chunks_mut::<4>().0) {
-                let alpha = part(u32::from(over[3]) * level);
-                if alpha == 0 {
-                    continue;
-                }
+                let alpha = part(u16::from(over[3]) * level);
                 for n in 0..4 {
-                    let fresh = part(u32::from(over[n]) * level);
-                    under[n] = (fresh + part(u32::from(under[n]) * (255 - alpha))).min(255) as u8;
+                    let fresh = part(u16::from(over[n]) * level);
+                    under[n] = (fresh + part(u16::from(under[n]) * (255 - alpha))).min(255) as u8;
                 }
             }
         }
@@ -231,6 +242,13 @@ mod tests {
         under.put(&over, over.area(), -3, 3, 255);
         assert_eq!(under.px[12 * 4..][..4], [0, 0, 128, 128]);
         assert_eq!(under.cut(Area::new(0, 3, 1, 1)), [0, 0, 128, 128]);
+    }
+
+    #[test]
+    fn two_bytes_multiplied_are_divided_exactly() {
+        for n in 0..=255 * 255u16 {
+            assert_eq!(u32::from(part(n)), (u32::from(n) + 127) / 255, "{n}");
+        }
     }
 
     #[test]
