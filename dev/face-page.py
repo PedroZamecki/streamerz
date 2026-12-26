@@ -52,16 +52,19 @@ def main():
             "updates": "ignore", "instance_name": name, "websockets": {"port": port},
             "obs": {"connections": [{"id": CONNECTION, "name": "Test", "host": "127.0.0.1", "port": obs_port,
                                      "password": "", "version": 5, "autoConnect": True, "reconnect": True, "retryInterval": 1}]}}))
+        # An OBS folder of its own, so the add-on can be put somewhere.
+        (Path(folder) / "obs-studio/basic").mkdir(parents=True)
+        (Path(folder) / "obs-studio/global.ini").write_text(f"[General]\nLastVersion={32 << 24}\n")
         binary = Path(shutil.copy2(args.binary, Path(folder) / "Streamerz"))
         env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":99"), HOME=folder, XDG_CONFIG_HOME=folder, XDG_CACHE_HOME=f"{folder}/cache",
                    XDG_DATA_HOME=f"{folder}/data", STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(port))
         env.pop("WAYLAND_DISPLAY", None)
 
-        def obs():
-            return subprocess.Popen([sys.executable, "-P", str(ROOT / "dev/fake_obs.py"), "--port", str(obs_port), "--plugins", "all"],
+        def obs(plugins="all"):
+            return subprocess.Popen([sys.executable, "-P", str(ROOT / "dev/fake_obs.py"), "--port", str(obs_port), "--plugins", plugins],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        fake = obs()
+        fake = obs("source-clone")
         with (out / "runtime.log").open("w") as log:
             app = subprocess.Popen([str(binary), "--config", str(config / "fixture.json")], env=env, stdout=log, stderr=log)
         try:
@@ -118,7 +121,22 @@ def main():
             # A dev run connects to nothing by itself.
             ws.ask({"request": "StreamerzConnection", "id": "s", "kind": "obs_connection", "itemId": CONNECTION, "action": "connect"})
             assert ui("page Faces") == "ok"
-            until("the camera is found", lambda: shown(text["face.own_picture"]))
+            # Put the add-on in place the way a person does, and see that it is really there.
+            click(text["addons.install"], "Button")
+            until("it asks first", lambda: shown(text["dialogs.cancel"]))
+            shot("install-asks")
+            click(text["addons.install"], "Button", last=True)
+            module = Path(folder) / "obs-studio/plugins/streamerz-face/bin/64bit/streamerz-face.so"
+            until("the add-on is in the OBS folder", module.is_file, 120)
+            until("it says so", lambda: shown(text["dialogs.ok"]))
+            shot("installed")
+            click(text["dialogs.ok"], "Button", last=True)
+            shot("restart-obs")
+            fake.terminate()
+            fake.wait(10)
+            fake = obs()
+            until("OBS came back with the add-on", lambda: shown(text["face.own_picture"]), 40)
+            shot("ready")
             for width, height in ((1100, 800), (540, 700)):
                 assert ui(f"resize {width} {height}") == "ok"
                 time.sleep(.4)
