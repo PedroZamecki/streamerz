@@ -67,6 +67,41 @@ def files(w, path):
     return pick
 
 
+def share(w, pick, mine, on):
+    file = w.home / f"{mine}.streamerz"
+    w.click(mine, "Its menu has everything that can be done with it.", "Share as a file", role="Button", button=3,
+            action=f"Right-click {mine}")
+    w.click("Share as a file", "It says what the file has and where it goes.", "Save as")
+    w.click("Save", "The file is there.", file.is_file, role="Button")
+    pick(file)
+    w.click("Make your own", "The same page a friend would open it from.", "Open a 3D model or a picture")
+    w.click("Open a 3D model or a picture", "It says what the file holds, and that nothing is kept before Save.", "Open", seconds=8)
+    w.click("Open", "The look is on the drawn head, with a name of its own.", "Another file", role="Button", index=-1, seconds=8)
+    time.sleep(1)
+    w.picture()
+    w.click("Save", "Both are in the gallery.", f"{mine} 2", role="Button", seconds=10)
+    w.click(mine, "Its menu again.", "Use on stream", role="Button", button=3, action=f"Right-click {mine}")
+    w.click("Use on stream", "It is on stream.", lambda: on() == [f"own:{mine}"])
+    w.begin("Scroll down to the camera's settings", "How it follows you says what Automatic does.")
+    w.desk.hand("to", *w.at("Blurred room", role="Button"))
+    w.respond(lambda: w.desk.run("xdotool", "click", "--repeat", "120", "--delay", "4", "5"))
+    w.check("How it follows you")
+    w.click("How it follows you", "Four ways to choose from.", None, role="ComboBox")
+    w.begin("Pick Glued, the last one, with the keyboard", "It says what that costs, and how much later the camera shows now.")
+    w.respond(lambda: w.desk.run("xdotool", "key", "Down", "Down", "Down", "Return"))
+    w.check(lambda: w.ask("StreamerzObsFace", op="status", camera="Lens").get("quality") == "glued")
+    time.sleep(1)
+    w.picture()
+    w.click("Make your own", "Every look can be a start, and an assistant can be asked.", "Ask an assistant")
+    w.click("Dog", "A copy of the dog, with every part of it to change.", "Add", role="Button", seconds=8)
+    time.sleep(1)
+    w.picture()
+    w.click("Face filters", "Back in the gallery: nothing was changed, so nothing is asked.", "Make your own", role="Button", index=0)
+    w.click("Make your own", "The ways to start again.", "Ask an assistant")
+    w.click("Ask an assistant", "The assistant is off, so it asks to turn it on first.", "Turn on and ask")
+    w.click("Cancel", "Nothing was turned on.", lambda: not w.has("Turn on and ask"), role="Button")
+
+
 def make(w):
     if not BUILD:
         raise RuntimeError("Set STREAMERZ_FACE_BUILD to a build of the add-on (docs/JOURNEYS.md)")
@@ -82,10 +117,10 @@ def make(w):
         pen.line((270, 150, 330, 150), fill="#222222ff", width=22)
         glb = w.home / "party glasses.png"
         picture.save(glb)
-        mine = "party glasses"
+        mine = "Party glasses"
     pick = files(w, glb)
     module, obs = private_obs(w)
-    w.expected += [r"\[WARN\] no tray icon.*", r"\[WARN\] Toast .*", r"\[WARN\] OBS 'OBS': (connection closed|failed to connect)"]
+    w.expected += [r"\[WARN\] no tray icon.*", r"\[WARN\] Toast .*", r"\[WARN\] OBS 'OBS': (connection closed|failed to connect).*"]
     w.start(obs={"connections": [{"id": module.CONNECTION, "name": "OBS", "host": "127.0.0.1", "port": w.obs_port, "password": "",
                                   "version": 5, "autoConnect": True, "reconnect": True, "retryInterval": 1}]})
     # A dev run connects to nothing by itself.
@@ -153,6 +188,8 @@ def make(w):
     w.click("Save", "Back in the gallery, with it first, under Your own.", mine, role="Button", seconds=10)
     if on():
         w.fail("Saving put it on stream")
+    if case == "make-share":
+        return share(w, pick, mine, on)
     w.click(mine, "The person's camera wears it. Viewers still see nothing.", "Use on stream", role="Button", seconds=10)
     wearing()
     if on():

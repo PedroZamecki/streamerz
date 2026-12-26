@@ -15,7 +15,8 @@ const PICTURE: f32 = 88.;
 
 impl Sections {
     pub(super) fn tiles(&self, tiles: &[Value], section: usize, cx: &mut Context<Self>) -> AnyElement {
-        let mut grid = div().flex().flex_wrap().gap(px(SPACE_SM)).w_full();
+        // Room for the ring around the one with the keyboard.
+        let mut grid = div().flex().flex_wrap().gap(px(SPACE_SM)).w_full().px(px(3.));
         for (index, tile) in tiles.iter().enumerate() {
             let label = tile["label"].as_str().unwrap_or_default().to_owned();
             let path = tile["picture"].as_str().unwrap_or_default().to_owned();

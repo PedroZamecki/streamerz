@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "dev"))
 import harness  # noqa: E402
+from journeys.face import BUILD  # noqa: E402
 
 CONNECTION = "c0000000-0000-4000-8000-000000000001"
 
@@ -52,6 +53,12 @@ def main():
         env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":99"), HOME=folder, XDG_CONFIG_HOME=folder, XDG_CACHE_HOME=f"{folder}/cache",
                    XDG_DATA_HOME=f"{folder}/data", STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(port))
         env.pop("WAYLAND_DISPLAY", None)
+        # Putting it in place is what is looked at here, not building it: that needs the add-on's repository beside this one.
+        addon = Path(folder) / "streamerz-obs"
+        (addon / "scripts").mkdir(parents=True)
+        (addon / "CMakeLists.txt").touch()
+        (addon / "scripts/build-face.py").write_text(BUILD)
+        env["STREAMERZ_ADDONS"] = folder
 
         def obs(plugins="all"):
             return subprocess.Popen([sys.executable, "-P", str(ROOT / "dev/fake_obs.py"), "--port", str(obs_port), "--plugins", plugins],
@@ -118,9 +125,12 @@ def main():
             click(text["addons.install"], "Button")
             until("it asks first", lambda: shown(text["dialogs.cancel"]))
             shot("install-asks")
-            click(text["addons.install"], "Button", last=True)
+            # The page has an Install of its own under the question: this one is beside Cancel.
+            answer = until("Install is beside Cancel", lambda: next(
+                (e for c in shown(text["dialogs.cancel"]) for e in shown(text["addons.install"]) if abs(e["y"] - c["y"]) < 4), None))
+            assert ui(f"click {round(answer['x'] + answer['w'] / 2)} {round(answer['y'] + answer['h'] / 2)} 1 1") == "ok"
             module = Path(folder) / "obs-studio/plugins/streamerz-face/bin/64bit/streamerz-face.so"
-            until("the add-on is in the OBS folder", module.is_file, 120)
+            until("the add-on is in the OBS folder", module.is_file, 30)
             until("it says so", lambda: shown(text["dialogs.ok"]))
             shot("installed")
             click(text["dialogs.ok"], "Button", last=True)
@@ -164,7 +174,25 @@ def main():
             ui("key escape")
             click(text["face.make"], "Button")
             until("what a look can start from", lambda: shown(text["face.make.obs"]))
-            shot("make")
+            for width, height in ((540, 700), (1100, 800)):
+                assert ui(f"resize {width} {height}") == "ok"
+                time.sleep(.4)
+                cut = ui("overflow")
+                assert cut in ("", "[]", "none"), cut
+                shot("make" if width == 1100 else "make-540")
+            # The editor of a copy, wide and narrow, then back without having changed anything.
+            click(text["face.look.dog"], "Button")
+            until("the editor", lambda: shown(text["face.make.add"]))
+            for width, height in ((540, 700), (1100, 800)):
+                assert ui(f"resize {width} {height}") == "ok"
+                time.sleep(.4)
+                cut = ui("overflow")
+                assert cut in ("", "[]", "none"), cut
+                shot(f"editor-{width}")
+            click(text["face.title"], "Button")
+            until("the gallery", lambda: shown(text["face.make"]))
+            click(text["face.make"], "Button")
+            until("what a look can start from again", lambda: shown(text["face.make.obs"]))
             click(text["face.make.obs"], "Button")
             until("a picture's options", lambda: shown(text["face.apply"]))
             shot("picture")

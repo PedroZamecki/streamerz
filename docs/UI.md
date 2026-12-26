@@ -690,7 +690,8 @@ its title as in the overlay editor. A new look asks one thing: open a file, or s
 look is at the left, on a drawn head or on My camera, and its settings at the right, made from the look itself: place
 and size first, its own settings (`variables`) next, each piece closed below. Dragging on the head moves it and the
 sliders follow. A file is seated by itself, so the first thing a person sees is right and Save is the next press. Save
-goes back to the gallery, Save and use on stream does both. Leaving with something unsaved asks. Add, Another file and
+goes back to the gallery, Save and use on stream does both. Leaving with something unsaved asks. A `.streamerz` look asks first, saying what it
+holds, and opens as one being made. Add, Another file and
 Edit JSON are at the title. At a narrow size the head is above the settings, and a file can be dropped anywhere.
 
 ## Check before finishing

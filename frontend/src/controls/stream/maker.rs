@@ -79,6 +79,38 @@ impl Sections {
         });
     }
 
+    /// A look from someone else: what the file holds, before it is opened.
+    fn ask_shared(&mut self, text: &str, value: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        // One dropped on the gallery goes back there after a no.
+        let fresh = value["op"] == "open";
+        let again = json!({"op": value["op"], "path": value["path"], "agreed": true});
+        let owner = cx.entity().downgrade();
+        let text = text.to_owned();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let (no, yes, again) = (owner.clone(), owner.clone(), again.clone());
+            let cancel = Button::new("maker-shared-no")
+                .label(tr("dialogs.cancel"))
+                .on_click(|_, window, cx| dialog::dismiss(window, cx));
+            let open = Button::new("maker-shared-yes")
+                .primary()
+                .label(tr("face.make.shared.open"))
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    let _ = yes.update(cx, |page, cx| page.ask_maker(again.clone(), cx));
+                });
+            let buttons = div().flex().justify_end().gap(px(SPACE_SM)).child(cancel).child(open);
+            dialog::shell(dialog, tr("face.make").to_owned(), 448., window, cx)
+                .on_cancel(move |_, _, cx| {
+                    if fresh {
+                        let _ = no.update(cx, |page, cx| page.drop_maker(cx));
+                    }
+                    true
+                })
+                .child(dialog::body(text.clone()))
+                .footer(dialog::footer(None, buttons, cx))
+        });
+    }
+
     fn close_maker(&mut self, cx: &mut Context<Self>) {
         self.drop_maker(cx);
         send(json!({"request": "StreamerzFaceEditor", "op": "close", "id": format!("{}:make:0", self.route)}));
@@ -165,6 +197,14 @@ impl Sections {
                 })
                 .detach();
             }
+            "ask" => {
+                // The drawer opens beside the gallery, where what the assistant makes shows up.
+                self.close_maker(cx);
+                send(
+                    json!({"request": "StreamerzCoreAction", "domain": "faces", "action": format!("ask:{of}"), "itemId": "",
+                    "id": format!("{}:act", self.route)}),
+                );
+            }
             "add" => self.ask_maker(json!({"op": "add", "what": of}), cx),
             "raw" => self.ask_maker(json!({"op": "raw", "on": true}), cx),
             "form" => self.ask_maker(json!({"op": "raw", "on": false}), cx),
@@ -237,6 +277,10 @@ impl Sections {
             return false;
         }
         maker.pending = None;
+        if let Some(text) = value["ask"].as_str() {
+            self.ask_shared(text, &value, window, cx);
+            return false;
+        }
         maker.working = false;
         if let Some(look) = value["saved"].as_str() {
             // On the camera it stays there, now as one of the gallery.
@@ -377,7 +421,12 @@ impl Sections {
         others["control"]["buttons"]
             .as_array_mut()
             .unwrap()
+            .push(json!({"id": "make:ask", "label": tr("face.make.ask"), "icon": "sparkles", "keepLabel": true}));
+        others["control"]["buttons"]
+            .as_array_mut()
+            .unwrap()
             .push(json!({"id": "make:obs", "label": tr("face.make.obs"), "icon": "image", "keepLabel": true}));
+        others["control"]["start"] = json!(true);
         let others = self.control(&others, "maker-others", cx);
         let copies: Vec<Value> = list(&self.model["sections"])
             .iter()
@@ -550,7 +599,8 @@ impl Sections {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .child(settings),
+                    // The bar lies over what scrolls.
+                    .child(div().w_full().pr(px(SPACE_MD)).child(settings)),
             )
             .children(footer);
         div()

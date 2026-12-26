@@ -23,7 +23,7 @@ previous judgement. A good visual verdict cannot erase a failed check.
 
 ## Walks with a real OBS
 
-`make`, `make-picture` and `make-failure` (a look of your own) use a private OBS with the real add-on, on a camera that
+`make`, `make-picture`, `make-share` and `make-failure` (a look of your own) use a private OBS with the real add-on, on a camera that
 shows a drawn head. They are left out unless `STREAMERZ_FACE_BUILD` names a build of streamerz-obs with
 `STREAMERZ_FACE` and `STREAMERZ_OBS_TEST` (see `dev/test-face-module.py`). `STREAMERZ_GLB` puts on another model.
 

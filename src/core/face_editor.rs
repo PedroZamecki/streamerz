@@ -705,7 +705,7 @@ impl Session {
             .iter()
             .map(|kind| json!({"id": kind, "label": lookup(&format!("face.make.add.{kind}")).unwrap_or(kind)}))
             .collect();
-        json!({"form": {"fields": fields, "tall": true, "json": false}, "raw": self.raw, "add": add, "file": self.file,
+        json!({"form": {"fields": fields, "tall": "free", "json": false}, "raw": self.raw, "add": add, "file": self.file,
             "blank": bare(&self.art) && self.file.is_none() && !self.raw, "moves": self.shown.contains_key("x"),
             "editing": self.from.is_some()})
     }
@@ -740,6 +740,9 @@ impl Session {
             .collect();
         let words: Vec<&str> = clean.split_whitespace().collect();
         let mut name: String = words.join(" ").chars().take(32).collect();
+        if let Some(first) = name.chars().next().filter(|c| c.is_lowercase()) {
+            name.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
+        }
         if name.is_empty() {
             name = tr("face.make.mine").into();
         }
@@ -832,7 +835,7 @@ async fn start(engine: &Rc<Engine>, req: &Value) -> Result<(), String> {
         let id = find_look(id)?;
         let look = Box::pin(super::super::request(engine, &json!({"op": "read", "look": id}))).await?;
         if !look["art"].is_object() {
-            return Err(tr("face.art").into());
+            return Err(tr("face.make.unread").into());
         }
         session.art = look["art"].clone();
         for (file, data) in look["files"].as_object().into_iter().flatten() {
@@ -857,6 +860,47 @@ async fn start(engine: &Rc<Engine>, req: &Value) -> Result<(), String> {
             Some(name) => session.name = free(name),
             None => session.name = free(&look_name(&id)),
         }
+    }
+    SESSION.with_borrow_mut(|slot| *slot = Some(session));
+    Ok(())
+}
+
+/// What a shared file holds, as the question the window asks before it is opened. A request never waits for a person:
+/// the window's pipe takes one at a time.
+fn holds(path: &Path) -> Result<String, String> {
+    let look = unpack(path)?;
+    let mut holds = vec![tr("face.make.shared.look").to_owned()];
+    if let Some((file, data)) = &look.file {
+        let size = format!("{:.1} MB", (data.len() as f64 / 1048576.).max(0.1));
+        holds.push(format!("{file} ({size})"));
+    }
+    Ok(trf(
+        "face.make.shared.ask",
+        &[("name", &look.name), ("holds", &holds.join(", "))],
+    ))
+}
+
+/// A look somebody shared opens as one being made: only Save keeps it.
+fn shared(path: &Path) -> Result<(), String> {
+    let look = unpack(path)?;
+    let draft = Draft::new()?;
+    let mut session = Session {
+        art: look.art,
+        name: free(&look.name),
+        from: None,
+        file: None,
+        size: None,
+        raw: false,
+        touched: true,
+        shown: BTreeMap::new(),
+        points: BTreeMap::new(),
+        draft,
+    };
+    if let Some((file, data)) = look.file {
+        std::io::Write::write_all(&mut fs::File::create(session.draft.0.join(&file)).map_err(io)?, &data)
+            .map_err(io)?;
+        session.size = sides_of(&file, data);
+        session.file = Some(file);
     }
     SESSION.with_borrow_mut(|slot| *slot = Some(session));
     Ok(())
@@ -964,16 +1008,36 @@ async fn save(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
 /// Only reached from the inherited window pipe.
 pub async fn window(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let op = req["op"].as_str().unwrap_or_default();
+    let path = PathBuf::from(req["path"].as_str().unwrap_or_default());
+    let given = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(crate::package::EXTENSION));
+    let mut wrong = Value::Null;
+    if given && req["agreed"] != true && matches!(op, "open" | "file") {
+        match holds(&path) {
+            Ok(ask) => return Ok(json!({"ask": ask, "op": op, "path": req["path"]})),
+            Err(why) if op == "file" => return Err(why),
+            Err(why) => wrong = why.into(),
+        }
+    }
     match op {
         "close" => {
             SESSION.with_borrow_mut(|session| *session = None);
             return Ok(json!({}));
         }
-        "open" => start(engine, req).await?,
+        // A look that can't be read leaves the start of a new one, with the reason beside it.
+        "open" => {
+            if let Err(why) = start(engine, req).await {
+                if req["look"].as_str().unwrap_or_default().is_empty() {
+                    return Err(why);
+                }
+                wrong = why.into();
+                start(engine, &json!({})).await?;
+            }
+        }
         _ => {}
     }
     let mut out = json!({});
-    let mut wrong = Value::Null;
     let changed = if matches!(op, "open" | "resume") {
         true
     } else {
@@ -987,18 +1051,24 @@ pub async fn window(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let built = match op {
         "open" => {
             // One dropped on the gallery. A file that is refused leaves the start of a new look.
-            if let Some(path) = req["path"].as_str() {
-                if let Err(why) = with(|session| session.open(Path::new(path))) {
-                    wrong = why.into();
-                }
+            let opened = match () {
+                _ if req["path"].is_null() || !wrong.is_null() => Ok(()),
+                _ if given => shared(&path),
+                _ => with(|session| session.open(&path)),
+            };
+            if let Err(why) = opened {
+                wrong = why.into();
             }
             true
         }
         "resume" => true,
         "change" => false,
         "file" => {
-            let path = PathBuf::from(req["path"].as_str().unwrap_or_default());
-            with(|session| session.open(&path))?;
+            if given {
+                shared(&path)?;
+            } else {
+                with(|session| session.open(&path))?;
+            }
             true
         }
         "raw" => {

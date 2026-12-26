@@ -189,6 +189,81 @@ pub(super) async fn write(port: &dyn ObsPort, connection: &str, req: &Value) -> 
     Ok(json!({"saved":format!("own:{name}"),"art":art}))
 }
 
+/// What a shared look says of itself, beside `look.json` and the file it names.
+const ABOUT: &str = "about.json";
+
+/// One file with all of a look, to give to someone.
+pub(in crate::core) fn pack(name: &str) -> Result<Vec<u8>, String> {
+    let look = read(name, true)?;
+    let mut files = vec![
+        (
+            ABOUT.to_owned(),
+            json!({"format": 1, "kind": "look", "name": name})
+                .to_string()
+                .into_bytes(),
+        ),
+        (
+            "look.json".to_owned(),
+            serde_json::to_vec_pretty(&look["art"]).map_err(|e| e.to_string())?,
+        ),
+    ];
+    for (file, data) in look["files"].as_object().into_iter().flatten() {
+        files.push((
+            file.clone(),
+            STANDARD
+                .decode(data.as_str().unwrap_or_default())
+                .map_err(|e| e.to_string())?,
+        ));
+    }
+    crate::zip::write(&files)
+}
+
+struct Shared {
+    name: String,
+    art: Value,
+    file: Option<(String, Vec<u8>)>,
+}
+
+/// A look somebody shared. Only the file it names is taken from it, and nothing is kept yet.
+fn unpack(path: &Path) -> Result<Shared, String> {
+    let bad = || tr("face.make.shared.bad").to_owned();
+    const MOST: usize = MAX_ASSET + 2 * MAX_ART;
+    if !fs::metadata(path).map_err(io)?.is_file() || fs::metadata(path).map_err(io)?.len() > MOST as u64 {
+        return Err(bad());
+    }
+    let mut files = crate::zip::read(&fs::read(path).map_err(io)?, MOST as u64).map_err(|_| bad())?;
+    let mut take = |name: &str| {
+        let at = files.iter().position(|(file, _)| file == name)?;
+        Some(files.swap_remove(at).1)
+    };
+    let about: Value = serde_json::from_slice(&take(ABOUT).ok_or_else(bad)?).map_err(|_| bad())?;
+    if about["kind"] != "look" {
+        return Err(bad());
+    }
+    if about["format"].as_u64().is_none_or(|format| format > 1) {
+        return Err(tr("face.make.shared.newer").into());
+    }
+    let art = take("look.json")
+        .filter(|art| art.len() <= 2 * MAX_ART)
+        .ok_or_else(bad)?;
+    let art: Value = serde_json::from_slice(&art).map_err(|_| bad())?;
+    if !art.is_object() || art.to_string().len() > MAX_ART {
+        return Err(bad());
+    }
+    let file = match asset(&art)? {
+        Some(name) => match take(name).filter(|data| !data.is_empty() && data.len() <= MAX_ASSET) {
+            Some(data) => Some((name.to_owned(), data)),
+            None if BUILT_IN.contains(&name) => None,
+            None => return Err(bad()),
+        },
+        None => None,
+    };
+    let name = named(about["name"].as_str().unwrap_or_default())
+        .map_err(|_| bad())?
+        .to_owned();
+    Ok(Shared { name, art, file })
+}
+
 /// A draft becomes the look `name`, once the add-on has drawn it. What was there stays until then.
 async fn keep(
     port: &dyn ObsPort,

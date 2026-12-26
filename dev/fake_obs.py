@@ -1479,7 +1479,8 @@ class FakeObsState:
         """The face filters: keeps what is on each camera, and answers with a grey picture for a preview."""
         op = data.get("op")
         if op == "looks":
-            return {"state": "ready", "looks": []}
+            art = {"parts": [{"shape": "ball", "on": "forehead", "size": [2, 3, 1], "at": [5, 6, 0], "color": "#8b5a2b", "mirror": True}]}
+            return {"state": "ready", "looks": [{"id": data["look"], "art": json.dumps(art)}] if data.get("look") else []}
         if op == "preview":
             return {"state": "ready", "size": 16, "rgb": base64.b64encode(bytes([90]) * 768).decode()}
         if data.get("source") not in self.inputs:

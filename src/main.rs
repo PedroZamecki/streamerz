@@ -227,6 +227,8 @@ pub struct Config {
     software_render: bool,
     /// Paint with the desktop's accent and, when it has one (Omarchy, KDE), its palette (Settings, Appearance).
     desktop_colors: bool,
+    /// How the face filters follow a face, when it isn't `automatic`.
+    face_quality: String,
     autostart: bool,
     /// Keep [DEBUG] lines in the log.
     debug_log: bool,
@@ -380,6 +382,7 @@ impl Default for Config {
             animations: true,
             software_render: false,
             desktop_colors: true,
+            face_quality: String::new(),
             autostart: false,
             debug_log: false,
             actions: model::ActionsFile::default(),

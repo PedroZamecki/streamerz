@@ -355,7 +355,7 @@ It never reads the desktop. For example, to place chat on the first screen, send
 | `guide`, `write`, `read`, `check`, `render`, `use` | [Looks of your own](FACE-LOOKS.md): the format, keep one with its file, read it back, check it, see it on a drawn head, put it on stream. `write` with `fit` seats a `.glb` or picture as a person has it. |
 | `try` | Changes the look in the private preview, when the streamer turned that on. Gives its name, never a picture. |
 | `install` | Asks in the window, then puts the add-on in place. The caller can't answer for the person or choose the file. |
-| `status` | What is on a camera, the faces seen, and the cost. |
+| `status` | What is on a camera, the faces seen, and the cost. With `quality` (`automatic`, `fastest`, `lightest`, `glued`) it changes how a face is followed, also with `set` and `add`. |
 | `set`, `add` | Puts looks on: in place of all others, or besides them. `look` (or several with commas), `file` or `picture` with its options, or `layers`. `seconds` makes it go by itself. |
 | `remove`, `next`, `off` | Takes one off by its `key` or `look`, goes on to the next one (of a `group`), takes all off. |
 | `picture` | Any of these on a drawn head, with `turn`, `tilt` and an expression (`doing`). Look at it before putting something on. |

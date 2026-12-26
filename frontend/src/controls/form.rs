@@ -1489,7 +1489,10 @@ impl Render for Form {
         }
         // In a dialog the form keeps to its size; on a page (`tall`) it takes the room the page has.
         let room = f32::from(window.viewport_size().height);
-        let cap = if self.model["tall"] == true {
+        // `"tall": "free"` is on a page that scrolls the whole form itself (JSON scrolls in its own box).
+        let cap = if self.model["tall"] == "free" && self.json_editor.is_none() {
+            f32::MAX
+        } else if self.model["tall"] == true || self.model["tall"] == "free" {
             (room - 300.).max(120.)
         } else {
             (room - 220.).clamp(120., 560.)

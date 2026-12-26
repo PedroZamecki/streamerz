@@ -905,11 +905,12 @@ impl Sections {
         let workspace = self.model["tabs"].is_object();
         let fold = !roomy && self.compact && !workspace;
         let buttons = |list: &[Value], cx: &mut Context<Self>| {
-            // Never wider than its place: buttons that don't fit on one line go on the next, at the right.
+            // Never wider than its place: buttons that don't fit on one line go on the next, at the right
+            // (at the left with `"start"`).
             let mut line = div()
                 .flex()
                 .flex_wrap()
-                .justify_end()
+                .when(control["start"] != true, |line| line.justify_end())
                 .gap_2()
                 .flex_shrink_0()
                 .max_w_full()
@@ -1005,7 +1006,8 @@ impl Sections {
                                 Select::new(select)
                                     .small()
                                     .icon(Icon::empty().path("icons/chevrons-up-down.svg").size(px(16.)))
-                                    .h(px(CONTROL_HEIGHT)),
+                                    .h(px(CONTROL_HEIGHT))
+                                    .accessibility_label(row["label"].as_str().unwrap_or_default().to_owned()),
                             ),
                     );
                 }

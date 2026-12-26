@@ -11,6 +11,8 @@ const HEAD: usize = 12;
 const POINTS: usize = 60_000;
 const TRIANGLES: usize = 100_000;
 const PICTURES: usize = 8;
+/// Points in all of its pictures together.
+const PIXELS: u64 = 8 << 20;
 pub const PICTURE_SIDE: u32 = 2048;
 
 const OURS: &str = "Streamerz";
@@ -159,6 +161,17 @@ fn forget(root: &mut Value, material: usize, map: &str) {
         .and_then(Value::as_object_mut)
     {
         of.remove(key);
+        // The numbers beside a picture are for its brightest point: alone they would make all of it glow or a mirror.
+        match key {
+            "emissiveTexture" => {
+                of.remove("emissiveFactor");
+            }
+            "metallicRoughnessTexture" => {
+                of.insert("metallicFactor".into(), 0.into());
+                of.insert("roughnessFactor".into(), 0.7.into());
+            }
+            _ => {}
+        }
     }
 }
 
@@ -218,8 +231,16 @@ fn pictures(root: &mut Value, numbers: &[u8]) -> Result<(), String> {
             .iter()
             .flat_map(|material| MAPS.iter().filter_map(|map| picture_of(root, material, map)))
             .collect();
-        if used.len() <= PICTURES {
+        let points: u64 = used
+            .iter()
+            .filter_map(|picture| size(root, *picture))
+            .map(|(w, h)| u64::from(w) * u64::from(h))
+            .sum();
+        if used.len() <= PICTURES && points <= PIXELS {
             return Ok(());
+        }
+        if map == COLOUR {
+            return Err(tr("face.model.pictures").into());
         }
         for at in 0..list(root, "materials").len() {
             forget(root, at, map);
@@ -615,6 +636,64 @@ pub mod tests {
             "{material}"
         );
         assert_eq!(png(4096).err().unwrap(), trf("face.model.picture", &[("side", "2048")]));
+    }
+
+    #[test]
+    fn of_too_many_large_pictures_the_colours_stay() {
+        crate::i18n::set("en_US");
+        // As exports have it: 2048 by 2048 for each thing a surface can do.
+        let model = |materials: usize| {
+            let mut bytes = a_box([1.; 3], |root| {
+                let (mut images, mut textures, mut looks) = (vec![], vec![], vec![]);
+                for material in 0..materials {
+                    let mut look = json!({"pbrMetallicRoughness": {}, "emissiveFactor": [1, 1, 1]});
+                    for map in [
+                        "emissiveTexture",
+                        "occlusionTexture",
+                        "metallicRoughnessTexture",
+                        "baseColorTexture",
+                    ] {
+                        let view = 2 + images.len();
+                        images.push(json!({"bufferView": view, "mimeType": "image/png"}));
+                        textures.push(json!({"source": view - 2}));
+                        let of = if map.ends_with("ssTexture") || map.starts_with("base") {
+                            "pbrMetallicRoughness"
+                        } else {
+                            ""
+                        };
+                        let slot = if of.is_empty() { &mut look } else { &mut look[of] };
+                        slot[map] = json!({"index": view - 2});
+                        root["bufferViews"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"buffer": 0, "byteOffset": 168, "byteLength": 24}));
+                    }
+                    looks.push(look);
+                    let mut part = root["meshes"][0]["primitives"][0].clone();
+                    part["material"] = material.into();
+                    part["attributes"]["TEXCOORD_0"] = 0.into();
+                    root["meshes"][0]["primitives"].as_array_mut().unwrap().push(part);
+                }
+                root["images"] = images.into();
+                root["textures"] = textures.into();
+                root["materials"] = looks.into();
+                root["meshes"][0]["primitives"].as_array_mut().unwrap().remove(0);
+                root["buffers"][0]["byteLength"] = 192.into();
+            });
+            let (root, numbers) = open(&bytes).unwrap();
+            let mut numbers = numbers[..168].to_vec();
+            numbers.extend(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+            numbers.extend([2048u32.to_be_bytes(), 2048u32.to_be_bytes()].concat());
+            bytes = write(&root, &numbers);
+            tidy(&bytes)
+        };
+        let (root, _) = open(&model(1).unwrap().bytes).map(|(r, n)| (r, n.len())).unwrap();
+        let look = &root["materials"][0];
+        assert!(look.pointer(COLOUR).is_some() && look["pbrMetallicRoughness"]["metallicRoughnessTexture"].is_object());
+        assert!(
+            look["emissiveTexture"].is_null() && look["emissiveFactor"].is_null() && look["occlusionTexture"].is_null()
+        );
+        assert_eq!(model(3).err().unwrap(), tr("face.model.pictures"));
     }
 
     #[test]

@@ -22,6 +22,8 @@ pub mod design;
 pub mod try_on;
 
 pub const VENDOR: &str = "streamerz-face";
+/// How often a face is looked for, the usual way first.
+pub const QUALITIES: &[&str] = &["automatic", "fastest", "lightest", "glued"];
 /// Places on the face a picture can be put on.
 pub const PLACES: &[&str] = &[
     "forehead", "brows", "eyes", "eye", "nose", "lip", "mouth", "chin", "cheek", "ear", "temple", "brow", "corner",
@@ -96,6 +98,8 @@ pub(super) struct State {
     /// The one the page shows.
     pub camera: String,
     pub cost: Value,
+    /// One of [`QUALITIES`], for every camera.
+    pub quality: String,
     pub trouble: String,
 }
 
@@ -337,6 +341,12 @@ async fn vendor(port: &dyn ObsPort, connection: &str, data: Value) -> Result<Val
 /// Asks the module about one camera, and keeps what it says is on.
 async fn ask(port: &dyn ObsPort, key: &Camera, mut data: Value) -> Result<Value, Refused> {
     data["source"] = key.1.clone().into();
+    if matches!(data["op"].as_str(), Some("set" | "add")) {
+        let quality = state(|state| state.quality.clone());
+        if !quality.is_empty() {
+            data["quality"] = quality.into();
+        }
+    }
     let said = vendor(port, &key.0, data.clone()).await?;
     state(|state| {
         state.addon = Addon::Ready;
@@ -370,7 +380,7 @@ async fn ask(port: &dyn ObsPort, key: &Camera, mut data: Value) -> Result<Value,
         }
         if state.connection == key.0 && state.camera == key.1 {
             state.cost = json!({"rate": said["rate"], "workerUs": said["workerUs"], "faces": said["faces"],
-                "retrying": said["state"] == "retrying"});
+                "quality": said["quality"], "delayMs": said["delayMs"], "retrying": said["state"] == "retrying"});
         }
     });
     Ok(said)
@@ -380,7 +390,7 @@ async fn ask(port: &dyn ObsPort, key: &Camera, mut data: Value) -> Result<Value,
 fn told(key: &Camera, said: &Value) -> Value {
     let layers: Vec<Value> = said["layers"].as_array().into_iter().flatten().map(view).collect();
     json!({"connectionId": key.0, "camera": key.1, "layers": layers, "facesSeen": said["faces"].as_u64(),
-        "looksPerSecond": said["rate"].as_u64(), "lookMicroseconds": said["workerUs"].as_u64(),
+        "quality": said["quality"], "cameraDelayMs": said["delayMs"], "looksPerSecond": said["rate"].as_u64(), "lookMicroseconds": said["workerUs"].as_u64(),
         "processorPercent": percent(&said["rate"], &said["workerUs"]), "retrying": said["state"] == "retrying"})
 }
 
@@ -464,7 +474,7 @@ fn own_art(name: &str) -> Result<String, String> {
 }
 
 /// A look as a person or a viewer may write it: its id, its name on screen, or a look of one's own.
-fn find_look(text: &str) -> Result<String, String> {
+pub(super) fn find_look(text: &str) -> Result<String, String> {
     let text = text.trim();
     let plain = text.to_lowercase().replace([' ', '-'], "_");
     if let Some(id) = IDS.iter().find(|id| **id == plain) {
@@ -667,6 +677,17 @@ fn over(mut on: Vec<Value>, new: Vec<Value>) -> Vec<Value> {
 /// What is in OBS: the cameras, the pictures and the add-on. Only names and kinds are asked for.
 pub(super) async fn look_around(engine: &Rc<Engine>, wanted: &str) -> Result<Value, String> {
     let (port, id) = local(engine, wanted)?;
+    let quality = engine.config().face_quality.clone();
+    state(|state| {
+        // The usual one is only said to an OBS that may have heard of another.
+        if !quality.is_empty() || !state.quality.is_empty() {
+            state.quality = if quality.is_empty() {
+                QUALITIES[0].into()
+            } else {
+                quality
+            };
+        }
+    });
     let got = port.send_request(Some(&id), "GetInputList", json!({})).await?;
     let (mut cameras, mut images) = (Vec::new(), Vec::new());
     for item in got["inputs"].as_array().into_iter().flatten() {
@@ -924,6 +945,25 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
                 .ok_or_else(|| trf("face.bounds", &[("name", "faces"), ("low", "1"), ("high", "3")]))?,
         ),
     };
+    let quality = match &req["quality"] {
+        Value::Null => None,
+        quality => Some(
+            quality
+                .as_str()
+                .filter(|quality| QUALITIES.contains(quality))
+                .ok_or(tr("face.quality.which"))?,
+        ),
+    };
+    if let Some(quality) = quality {
+        engine.change(|config| {
+            config.face_quality = if quality == QUALITIES[0] { "" } else { quality }.to_owned();
+        });
+        state(|state| state.quality = quality.to_owned());
+        let worn: Vec<Camera> = state(|state| state.on.keys().filter(|on| on.0 == key.0).cloned().collect());
+        for camera in worn {
+            ask(&*port, &camera, json!({"op": "add", "layers": []})).await?;
+        }
+    }
     let mut data = match op {
         "status" => json!({"op": "status"}),
         "set" => json!({"op": "set", "layers": layers(req)?}),
