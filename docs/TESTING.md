@@ -328,6 +328,8 @@ They never send input to the current desktop. Build with `cargo build --profile 
   `beside-LOCALE.png`, the same lines on the Chat page and in the floating chat, and the settings at both
   widths. Then it hides the main window, sends more chat and closes the floating chat by its own button.
 - `python3 -P dev/floating.py` measures both renderers. See [Performance](PERFORMANCE.md#floating-chat).
+- `python3 -P dev/floating-motion.py` (17 seconds) drags and pulls the window with a virtual hand in a hidden Hyprland
+  at 125%, films every frame, and fails when it trails the pointer more than a native window does.
 - The scenario runner includes `tests/scenarios/floating-chat.json`. It needs no display.
 
 ### Windows check
