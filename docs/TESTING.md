@@ -361,6 +361,19 @@ lifetime. Verify that chat remains reachable and old messages go away. Close the
 window to the tray and use the shortcut and tray controls. Check that hiding floating chat
 removes its child process.
 
+### 1.17.0 with everything merged (b3945bf6)
+
+| What | Result |
+|---|---|
+| `python3 -P dev/check.py --windows` | 20 of 21 steps passed: 2383 tests, 21 ignored. The contracts check still asked the website for the generator it no longer has: corrected, and its 91 tests pass |
+| `dev/verify-contracts.py` with the website, extension, relay and OBS add-ons beside it | 5 of 5 passed |
+| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed, one at a time (both use the same port) |
+| `dev/journeys.py --jobs 1 run`, with the real face add-on | 14 of 14 passed. Judged by eye: a floating window in the middle covers its own Edit form |
+| `dev/mcp_smoke.py`, `dev/face-page.py` | 133 tools passed; passed |
+| `dev/hidden.py` (release build) | 6.6 MB alone, 13.6 MB with OBS, 6.7 MB with Kick only, 0.00% idle |
+| `dev/crash.py` (release build) | Back with OBS within 0.4 s, stays closed after the fourth |
+| Not run yet | `--release` packaging, the editor on Windows, live accounts, signing, GitHub-only checks |
+
 ### Face filters (1.17.0), on Linux with an i7-1355U and Iris Xe unless it says so
 
 | Command | Result |
