@@ -161,7 +161,7 @@ class Walk:
         if not (0 <= x < SIZE[0] and 0 <= y < SIZE[1]):
             raise RuntimeError(f"{label} is outside the screen")
         self.desk.hand("to", x, y)
-        time.sleep(.1)
+        time.sleep(.25)  # The hover is drawn first, so only the click is measured.
         self.respond(lambda: self.desk.run("xdotool", "click", str(button)))
         self.check(until, seconds)
 
@@ -172,7 +172,12 @@ class Walk:
         self.desk.hand("up")
         time.sleep(.08)
         self.desk.run("xdotool", "key", "ctrl+a")
-        self.respond(lambda: self.desk.run("xdotool", "type", "--delay", "3", value))
+        time.sleep(.35)  # Let the selection be drawn, so only the typing is measured.
+        # The first letter is the one to answer: look while the rest is still being typed.
+        typing = []
+        self.respond(lambda: typing.append(sp.Popen(["xdotool", "type", "--delay", "3", value], env=self.desk.env)))
+        if typing[0].wait(8):
+            raise RuntimeError("xdotool could not type")
         self.check(None)
 
     def quit(self):

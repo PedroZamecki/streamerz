@@ -14,7 +14,8 @@ sys.path.append(str(ROOT / "dev"))
 from journeys import chat, face, report, studio, windows
 from journeys.walk import Walk
 
-JOURNEYS = {"first": studio.first, "overlay": studio.overlay, "command": chat.command, "windows": windows.windows}
+JOURNEYS = {"first": studio.first, "overlay": studio.overlay, "command": chat.command, "windows": windows.windows,
+            "windows-kinds": windows.kinds}
 JOURNEYS.update(dict.fromkeys(("face", "face-absent", "face-open", "face-failure", "face-cancel"), face.face))
 
 

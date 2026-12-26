@@ -45,3 +45,29 @@ def windows(w):
             lambda: not w.ask("StreamerzFloatingChat", op="read", window="Gifts")["settings"]["enabled"])
     w.click("Delete", "It asks first.", "Cancel")
     w.click("Delete", "Nothing is left.", lambda: not w.has("Gifts"), role="Button")
+
+
+def make(w, name, downs, shown, value=None):
+    """A new window by its name and what it shows, picked with the arrow keys."""
+    w.click("New window", "The form asks for a name and what it shows.", "Name", role="Button")
+    w.type("Name", name)
+    w.click("Shows", "The kinds of window are offered.", None)
+    w.begin(f"Pick the choice {downs} down", shown)
+    w.respond(lambda: w.desk.run("xdotool", "key", *["Down"] * downs, "Return"))
+    w.check(None)
+    if value:
+        w.type(*value)
+    w.click("OK", f"{name} is in the list and on the screen.", name, seconds=10)
+
+
+def kinds(w):
+    w.start()
+    w.observe("Start Streamerz", "Floating is in the sidebar.", "Floating")
+    w.click("Floating", "An empty page says what these are and offers a new one.", "New window")
+    make(w, "Goal", 2, "Only the text is asked, with its appearance and place.", ("Text", "Next goal: 50 subs"))
+    make(w, "Gifts", 1, "The alerts to tick are there: follows, subs, gifts and more.")
+    w.begin("Sam follows and sends a TikTok gift", "Both alerts are in the Gifts window, and the text did not change.")
+    w.respond(lambda: [w.ask("FireTrigger", trigger=kind, args=dict(user="Sam", userName="sam", userId="23", giftName="Rose",
+                                                               repeatCount=5, platform="tiktok")) for kind in (101, 41002)])
+    w.check(None)
+    w.click("Hide all", "Both windows go away and stay in the list.", None)
