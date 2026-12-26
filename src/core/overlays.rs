@@ -2308,7 +2308,13 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
         let text = serde_json::to_string_pretty(&item).map_err(|error| error.to_string())?;
         return Ok(json!({"item": item, "json": text}));
     }
-    let text = |key: &str| item[key].as_str().unwrap_or_default().trim().to_owned();
+    let text = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
     match name.as_str() {
         "look" => super::look::save_form(engine, &item),
         "duplicate" => {
@@ -3635,6 +3641,14 @@ mod tests {
             assert_eq!(fields[1]["key"], "page");
             assert_eq!(fields[1]["choices"][0]["id"], "chat.html");
             assert_eq!(fields[1]["choices"][1]["id"], "alerts.html");
+            // An overlay of one page has no page to choose: adding it goes on without that field.
+            let form = obs_setup_form(&e, "example_obs", "clock").unwrap();
+            assert_eq!(form["fields"].as_array().unwrap().len(), 1);
+            let saved = edit_form(&e, &json!({"kind": form["kind"]}), false).unwrap();
+            assert!(
+                saved["saved"].as_str().is_some_and(|id| id.ends_with("index.html")),
+                "{saved}"
+            );
             // Disconnected OBS: no destinations.
             e.obs().unwrap().disconnect(None);
             let dests = obs_destinations(&e);
