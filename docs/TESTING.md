@@ -378,6 +378,8 @@ removes its child process.
 | Models on the card against the processor's, `face-test card` | At most 0.0003 of a point and 0.0001 of an expression apart, on both systems |
 | What is behind a person, `face-test people` | Passed on both systems: the person whole, the room never shown while the model is missing, lost or just back |
 | `test-face-module.py` on the real graphics card, with rooms under a crown | Passed |
+| The new looks (streamerz-obs 0e9e692): `ctest`, its Python tests, Windows compile, 12 shaders for Direct3D | 16 and 10 passed, clean |
+| `face-test bench 1920 1080 60 3` with Lynx, Aviators, Petals, Ember | No late picture, 0.3 to 0.8% of the processor, 1 to 7.6 ms of the card with a build running beside it |
 
 Not run: the add-on in a whole OBS on Windows and built by Visual Studio, GitHub's own jobs, and a real camera with a person.
 

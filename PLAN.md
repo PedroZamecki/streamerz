@@ -392,8 +392,8 @@ For every item:
 
 ### Face filters (1.17.0)
 
-- [x] A plugin of its own in OBS for Windows and Linux: finds and follows up to three faces, draws 42
-  looks (solids, paint, effects, bends, colours) and own pictures. Nothing runs while nothing is on or the camera is hidden.
+- [x] A plugin of its own in OBS for Windows and Linux: finds and follows up to three faces, draws 43
+  looks (solids, models, pictures, paint, effects, bends, colours) and own pictures. Nothing runs while nothing is on or the camera is hidden.
 - [x] The Face filters page, sub-actions 99770 to 99773, triggers 99774 to 99779 and 99791 to 99793, `obs_face` in MCP,
   own looks, both languages.
 - [x] Measured and tested on drawn heads on Linux, with software and integrated graphics.
@@ -409,7 +409,7 @@ For every item:
   threads. The processor runs them only where the card can't.
 - [x] Blur, dim, grey or take away what is behind a person, on the card, in the same picture. It never shows the room by accident.
 - [ ] Replace it with a colour or a picture.
-- [ ] Better looks in place of the first ones.
+- [x] Better looks in place of the first ones: Lynx, Aviators, Petals and Ember, and the weakest three gone.
 - No recognising of who someone is, no age and no gender, now or later.
 
 ### Releases and measurements
@@ -706,3 +706,4 @@ The dates are the tags'. Everything in each one is in its [release notes](https:
 - **1.15.0** (2026-12-14): local setup backups, sources for Kick follows, the website's new look.
 - **1.16.0** (2026-12-24): Ask AI, OBS's own picture and transitions, add-ons and modules, films, recovery everywhere, overlays
   drawn by hand, AI steps.
+- **1.17.0** (open): everything cleaned, lighter and faster, floating windows of any content, face filters.
