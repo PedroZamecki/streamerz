@@ -84,6 +84,12 @@ happens twice?
 | Downloads | cut halfway | go on from where they stopped, and are checked before use |
 | Settings | a crash while saving, a damaged file, a full disk | the last good copy is used and the damaged one kept aside; saving is tried again until it works |
 | Community, chats with the assistant, the song queue | the same | a crash leaves the old file whole; a damaged one is kept aside and it starts anew |
+| Floating chat | the renderer exits, the display server closes, its queue fills or its pipe stops accepting data | unsubscribe, end that child and start a new one with the saved settings after a growing wait. Clear the warning when it answers. Hiding cancels the wait |
+| | the child never starts or a picture never arrives | allow 8 seconds to start and 4 seconds for a picture, then restart. A request ends within 5 seconds |
+| | Windows refuses capture exclusion, or Wayland has neither layer-shell nor XWayland | keep chat closed and explain how to enable it. Wait for a setting change |
+| | the screen goes away or gets smaller | fit on the available screen. Keep the saved choice so it can return. On X11 switch to shaped rows while the compositor is down |
+| | the computer sleeps or the clock changes | expire old lines by wall time on wake. On Linux the expiry alarm includes time asleep. Windows sends a power event |
+| | a picture fails or is late | draw the emote name immediately. Refresh visible rows when Chat's shared cache has the picture |
 | The window | it crashes | opens again by itself, twice a minute at most; everything else keeps running |
 | | on Windows, the graphics driver restarts while nothing is drawn | noticed within a second, and every window is drawn again with the new one |
 | Streamerz | it crashes, or a driver or library faults inside it | starts itself again at once and says so, hidden if its window was; after 3 crashes in 10 minutes it stays closed |

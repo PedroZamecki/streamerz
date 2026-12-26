@@ -495,6 +495,12 @@ Moderator on TikTok, captured from TikTok's own request on the user's live and t
 
 ### Overlays, sounds and voices
 
+- [x] Floating chat for 1.17.0. Show existing Chat messages and events above other windows
+  in a separate process. Lock it to pass clicks through. Control it from Chat, the tray,
+  a shortcut, actions and MCP. See [Floating chat](docs/FLOATING.md).
+- [ ] Check floating chat on physical Windows displays with different scaling and graphics
+  adapters, capture exclusion and sleep. Check GNOME's XWayland fallback on a real session.
+
 - [ ] Move the existing Song requests (Spotify) action builder from `src/templates/songs.rs` to
   bundled files last, as the other examples. Its queue display is already bundled.
 - [ ] Templates and overlays, last checks: full smoke, `dev/test-overlays.mjs`, hidden RSS and idle CPU before and after, Windows check.

@@ -273,3 +273,42 @@ module otherwise. "Display" needs a hidden X display.
 
 Commands and results of the version being worked on go here, with what couldn't be run said plainly. They go in its pull
 request, and the next version starts this section again.
+
+## Floating chat
+
+Use an offline profile. The Linux scripts create private displays and temporary home folders.
+They never send input to the current desktop. Build with `cargo build --profile fast --features dev-ui`.
+
+- `cargo test --workspace --features dev-ui floating` covers starting off, settings, actions,
+  filters, bounded rows, deletion, expiry, screenshots and placement.
+- `python3 -P dev/floating-test.py --out target/floating` opens a scene and real chat window
+  under Xvfb, Xvfb with a small XRender compositor, and headless Sway. It reads pixels, sends
+  clicks and counts frames. It saves each look locked and unlocked over three backgrounds.
+  Needs Python with Pillow, GTK 4, PyGObject and Cairo, ImageMagick, xdotool, Xvfb, Sway,
+  grim, a C compiler, wayland-scanner and headers for Wayland, X11, XComposite, XFixes and XRender.
+  The virtual pointer uses the protocol XML from Cargo's wayland-protocols-wlr sources.
+- `python3 -P dev/floating-app.py` and `python3 -P dev/floating-app.py --locale pt_BR` exercise
+  the running app through its local requests. The script starts with no child, checks filters,
+  a transparent PNG, the lock shortcut, moving and recovery after killing only its renderer.
+  It opens the Chat dialog at both widths, then hides the main window and sends more chat.
+- `python3 -P dev/floating.py` measures both renderers. See [Performance](PERFORMANCE.md#floating-chat).
+- The scenario runner includes `tests/scenarios/floating-chat.json`. It needs no display.
+
+### Windows check
+
+On Windows 10 version 2004 or later, with Python 3 and the same dev build, run
+`python dev/windows-floating.py target/fast/Streamerz.exe` on a clear primary screen.
+Leave the mouse alone until the test exits. It opens a white scene, checks the window under
+each test point, and sends clicks only when the expected window is there. It checks alpha,
+focus, topmost and tool window flags, click-through, locking, fade deadlines, idle redraws
+and capture policy. It restores the pointer and closes its own windows.
+
+For the hardware check use a disposable profile. Set the two displays to different scales
+(for example 100% and 150%), with one attached to each GPU if available. Choose each display
+in Chat, drag and resize, center, and click behind locked chat. Check that the game keeps its
+keyboard focus and that Alt+Tab and the taskbar omit chat. Turn on Hide from captures and
+check an actual screen capture. Turn it off and check the chat returns in the recording.
+Disconnect the selected display, reconnect, change resolution and sleep past a message's
+lifetime. Verify that chat remains reachable and old messages go away. Close the main
+window to the tray and use the shortcut and tray controls. Check that hiding floating chat
+removes its child process.
