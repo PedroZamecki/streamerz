@@ -708,6 +708,14 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             Ok(value) => ok(&id, value),
             Err(message) => error(&id, &message),
         },
+        "StreamerzEntityForm" | "StreamerzEditEntity" | "StreamerzEntityDraft"
+            if get("kind").starts_with("floating:") =>
+        {
+            match crate::core::floating::page::entity(e, req) {
+                Ok(v) => ok(&id, v),
+                Err(err) => error(&id, &err),
+            }
+        }
         "StreamerzEntityForm" if crate::core::overlays::handles(get("kind")) => {
             match crate::core::overlays::form_for(e, req) {
                 Ok(value) => ok(&id, value),

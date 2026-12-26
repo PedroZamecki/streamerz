@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use std::rc::Rc;
 
 pub const DOMAINS: &[&str] = &[
+    "floating_windows",
     "queues",
     "globals",
     "history",
@@ -75,6 +76,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
 pub fn read_with(engine: &Rc<Engine>, domain: &str, view: &Value) -> Result<Value, String> {
     let mut tabs = None;
     let mut tables = match domain {
+        "floating_windows" => vec![super::floating::page::model(engine)],
         "queues" => queues(engine),
         "globals" => vec![globals(engine)],
         "history" => vec![history(engine)],
@@ -1874,6 +1876,9 @@ fn values(title: &str, hint: &str, values: &crate::model::Obj) -> Value {
 
 /// Run one table operation. Row ids come from the page models above.
 pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<Value, String> {
+    if domain == "floating_windows" {
+        return super::floating::page::act(engine, action, id);
+    }
     if domain == "backups" {
         if let Some(action @ ("backup" | "choose_backup")) = action.strip_prefix("cloud.") {
             return super::cloud::act(engine, action);

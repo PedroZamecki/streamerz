@@ -1,6 +1,7 @@
 //! The floating view is another consumer of the bounded Chat feed. It owns no accounts.
 //! The only long-lived state when hidden is the user's saved choices.
 pub mod options;
+pub mod page;
 mod windows;
 use crate::{
     engine::{
