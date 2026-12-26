@@ -38,6 +38,8 @@ fn addon(engine: &Rc<Engine>) -> Value {
     let (health, text, about) = match known {
         _ if installing => ("busy", "addons.installing", "face.addon.about"),
         Addon::Ready => ("up", "addons.ready", "face.addon.about"),
+        // Without OBS here it only waits for the next start.
+        Addon::Restart if local(engine, "").is_err() => ("off", "addons.installed", "face.addon.waits"),
         Addon::Restart => ("attention", "addons.restart", "face.addon.restart"),
         _ if there => ("off", "addons.installed", "face.addon.about"),
         _ => ("unset", "addons.missing", "face.addon.about"),
@@ -78,7 +80,12 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
     if addon_state != Addon::Ready {
         rows.push(addon(engine));
     }
-    if connected.is_none() {
+    // Lost, and tried again by itself: nothing to set up.
+    let returning = connected.is_none().then(|| face::returning(engine)).flatten();
+    if let Some(name) = returning {
+        let about = trf("stream.obs_returning", &[("name", &name)]);
+        rows.push(row("face.connect", tr("face.obs"), &about, vec![]));
+    } else if connected.is_none() {
         let mut set_up = button("set_up", "studio.connect", "plug");
         set_up["go"] = "Stream Apps".into();
         rows.push(row("face.connect", tr("face.obs"), tr("face.connect"), vec![set_up]));

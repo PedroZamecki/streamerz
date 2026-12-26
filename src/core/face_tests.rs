@@ -484,6 +484,31 @@ fn ones_own_look_is_kept_only_when_it_can_be_read() {
 }
 
 #[test]
+fn without_obs_the_page_says_what_to_do_only_when_there_is_something_to_do() {
+    use super::super::{face_page::sections, status};
+    let _guard = guard();
+    let (engine, studio) = studio(&[]);
+    run(async move {
+        studio.down.set(true);
+        let said = || {
+            let page = json!(sections(&engine)).to_string();
+            (
+                page.contains(tr("face.connect")),
+                page.contains(tr("face.addon.restart")),
+            )
+        };
+        assert_eq!(said(), (true, false), "never connected");
+        // Just installed, with no OBS to start again.
+        state(|state| state.addon = Addon::Restart);
+        assert_eq!(said(), (true, false));
+        status::record_failure("obs:local", status::Failure::Closed);
+        assert_eq!(said(), (false, false), "it comes back by itself");
+        studio.down.set(false);
+        assert_eq!(said(), (false, true));
+    });
+}
+
+#[test]
 fn the_page_shows_what_is_there_and_does_what_it_says() {
     use super::super::face_page::{act, form, save, sections, set};
     let _guard = guard();
