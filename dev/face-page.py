@@ -145,9 +145,18 @@ def main():
                 shot(f"page-{width}")
             ui("resize 1100 800")
             time.sleep(.4)
+            def use(look):
+                click(text[f"face.look.{look}"], "Button", button=3)
+                click(text["face.try.use"])
+
+            # The pretend OBS has no picture to give: a press tries the look, says so, and changes nothing on stream.
             click(text["face.look.cat"], "Button")
+            time.sleep(1)
+            assert on() == [], "a trial went on stream"
+            shot("no-picture")
+            use("cat")
             until("the cat is on", lambda: on() == ["cat"])
-            click(text["face.look.dog"], "Button")
+            use("dog")
             until("a dog takes the cat's place", lambda: on() == ["dog"])
             until("it is listed", lambda: shown(text["face.adjust"]))
             shot("on")
@@ -175,7 +184,7 @@ def main():
             fake = obs()
             until("the look goes on again", lambda: on() == ["dog"], 40)
             until("the page shows it", lambda: shown(text["face.adjust"]))
-            click(text["face.look.dog"], "Button")
+            click(text["face.take"], "Button")
             until("it comes off", lambda: on() == [])
             print(f"ok: pictures in {out}")
         finally:

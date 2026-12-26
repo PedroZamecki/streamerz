@@ -99,7 +99,6 @@
   "face.failed": "O OBS não conseguiu. Tente de novo.",
   "face.refused": "O complemento recusou: {why}.",
   "face.on": "Em uso",
-  "face.on.none": "Nada ainda. Escolha um visual abaixo.",
   "face.on.waiting": "Nenhum visual. A câmera é seguida porque uma ação espera uma expressão nela.",
   "face.adjust": "Ajustar",
   "face.take": "Tirar",

@@ -88,5 +88,5 @@ pub async fn window(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         .as_str()
         .filter(|n| !n.is_empty())
         .ok_or(tr("face.try.lost"))?;
-    Ok(json!({"shared":{"name":name, "fps":12}, "revision":said["revision"]}))
+    Ok(json!({"shared":{"name":name, "fps":30}, "revision":said["revision"]}))
 }

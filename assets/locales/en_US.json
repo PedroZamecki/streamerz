@@ -99,7 +99,6 @@
   "face.failed": "OBS couldn't do it. Try again.",
   "face.refused": "The add-on refused it: {why}.",
   "face.on": "On now",
-  "face.on.none": "Nothing yet. Pick a look below.",
   "face.on.waiting": "No looks. The camera is followed because an action waits for an expression on it.",
   "face.adjust": "Adjust",
   "face.take": "Take off",

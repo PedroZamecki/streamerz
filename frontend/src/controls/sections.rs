@@ -943,7 +943,13 @@ impl Sections {
                 })
                 .when(compact, |button| button.flex_1())
                 .map(|button| {
-                    super::body::with_body(button, spec["icon"].as_str(), (!icon_only).then(|| label.clone()), cx)
+                    super::body::filled(
+                        button,
+                        spec["icon"].as_str(),
+                        (!icon_only).then(|| label.clone()),
+                        spec["primary"] == true,
+                        cx,
+                    )
                 })
                 .when(icon_only, |button| button.tooltip(label.clone()))
                 .when(spec["primary"] == true, |b| b.primary())

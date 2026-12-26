@@ -1864,8 +1864,9 @@ impl Render for Frontend {
         }
         if let Some(sections) = &self.sections {
             sections.update(cx, |sections, cx| sections.set_fit(content_width, cx));
-            if self.data["sections"][0]["mirror"].is_object() {
-                head = head.child(sections.update(cx, |s, cx| s.camera_slot(cx)));
+            if let Some(camera) = sections.update(cx, |s, cx| s.camera_slot(cx)) {
+                head = head.child(camera);
+                head_parts += 1;
             }
         }
         if self.tabs_in_head(&visible, cx)

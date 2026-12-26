@@ -45,13 +45,15 @@ impl Sections {
         self.studio.mirror.as_ref().is_some_and(|m| m.on)
     }
 
-    pub(crate) fn camera_slot(&mut self, cx: &mut Context<Self>) -> Entity<Slot<Self>> {
-        self.studio
-            .mirror
-            .get_or_insert_with(Default::default)
-            .slot
-            .get_or_insert_with(|| Slot::new(Self::camera_bar, cx))
-            .clone()
+    pub(crate) fn camera_slot(&mut self, cx: &mut Context<Self>) -> Option<Entity<Slot<Self>>> {
+        self.model["sections"][0]["mirror"].is_object().then(|| {
+            self.studio
+                .mirror
+                .get_or_insert_with(Default::default)
+                .slot
+                .get_or_insert_with(|| Slot::new(Self::camera_bar, cx))
+                .clone()
+        })
     }
 
     pub(in crate::controls) fn sync_camera(&mut self, model: &Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -219,8 +221,6 @@ impl Sections {
                 buttons.push(json!({"id":format!("publish:{}",m.look()), "label":tr("face.try.use"),
                     "icon":"check","keepLabel":true,"primary":true,"enabled":m.pending.is_none() && m.revision.is_none() && m.feed.is_some()}));
             }
-        } else {
-            buttons.push(json!({"id":"try:","label":tr("face.try.start"),"icon":"camera","keepLabel":true}));
         }
         let mut bar = div().w_full().flex().flex_col().gap(px(SPACE_SM));
         let title = match tile {
@@ -228,22 +228,27 @@ impl Sections {
             Some(t) => text(&t["label"]).to_owned(),
             None => tr("face.try").to_owned(),
         };
+        let about = if m.on && m.selected.is_empty() {
+            tr("face.try.pick")
+        } else {
+            text(&spec["camera"])
+        };
         let heading = div()
             .flex()
             .items_center()
             .flex_wrap()
             .gap(px(SPACE_SM))
+            .min_h(px(CONTROL_HEIGHT))
             .child(div().font_weight(FontWeight::BOLD).child(title))
-            .child(notice::note(text(&spec["camera"]), cx).w_auto().truncate())
-            .child(div().ml_auto().max_w_full().child(self.control(
-                &json!({"control":{"type":"buttons","buttons":buttons}}),
-                "mirror",
-                cx,
-            )));
-        bar = bar.child(heading).child(notice::note(tr("face.privacy"), cx));
-        if m.lost {
-            bar = bar.child(notice::info(tr("face.try.lost"), cx));
-        }
+            .child(notice::note(about, cx).w_auto().truncate())
+            .when(m.on, |line| {
+                line.child(div().ml_auto().max_w_full().child(self.control(
+                    &json!({"control":{"type":"buttons","buttons":buttons}}),
+                    "mirror",
+                    cx,
+                )))
+            });
+        bar = bar.child(heading);
         if m.on {
             let focus = self.studio.focus.get_or_insert_with(|| cx.focus_handle()).clone();
             bar = bar
@@ -274,31 +279,51 @@ impl Sections {
                     s.camera_press(&json!({"id":ids[at]}), w, cx);
                     cx.stop_propagation();
                 }));
-            if let Some(image) = m.feed.as_ref().and_then(feed::Feed::image).cloned() {
-                let size = image.size(0);
-                let ratio = size.width.0 as f32 / size.height.0 as f32;
-                let h = (self.fit / ratio).min(f32::from(window.viewport_size().height) * 0.42);
-                bar = bar.child(
-                    div().flex().justify_center().w_full().child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _| {
-                                if !crate::controls::overlay::WINDOW_SHOT.load(std::sync::atomic::Ordering::Relaxed) {
-                                    moving::paint(&image, bounds, Corners::default(), window);
-                                }
-                            },
-                        )
-                        .w(px(h * ratio))
-                        .h(px(h)),
-                    ),
-                );
-            } else {
-                bar = bar.child(notice::note(tr("face.try.wait"), cx));
-            }
-            if m.selected.is_empty() {
-                bar = bar.child(notice::note(tr("face.try.pick"), cx));
-            }
         }
+        // The same room with the preview on or off: the looks below never move from under the pointer.
+        let height = (self.fit * 9. / 16.).min(f32::from(window.viewport_size().height) * 0.36);
+        let mut room = div()
+            .w_full()
+            .h(px(height))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(SPACE_SM))
+            .overflow_hidden()
+            .rounded(px(8.))
+            .bg(cx.theme().sidebar);
+        if let Some(image) = m.feed.as_ref().and_then(feed::Feed::image).cloned() {
+            let size = image.size(0);
+            let ratio = size.width.0 as f32 / size.height.0 as f32;
+            let h = (self.fit / ratio).min(height);
+            room = room.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        if !crate::controls::overlay::WINDOW_SHOT.load(std::sync::atomic::Ordering::Relaxed) {
+                            moving::paint(&image, bounds, Corners::default(), window);
+                        }
+                    },
+                )
+                .w(px(h * ratio))
+                .h(px(h)),
+            );
+        } else if m.on {
+            room = room.child(notice::note(tr("face.try.wait"), cx).w_auto());
+        } else {
+            let said = tr(if m.lost { "face.try.lost" } else { "face.privacy" });
+            room = room
+                .px(px(SPACE_LG))
+                .child(self.control(
+                    &json!({"control":{"type":"buttons","buttons":[
+                        {"id":"try:","label":tr("face.try.start"),"icon":"camera","keepLabel":true}]}}),
+                    "mirror",
+                    cx,
+                ))
+                .child(notice::note(said, cx).text_center());
+        }
+        bar = bar.child(room);
         bar.into_any_element()
     }
 }

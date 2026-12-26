@@ -124,7 +124,19 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
     if !trouble.is_empty() {
         rows.insert(0, json!({"about": trouble}));
     }
-    out.push(json!({"title": tr(if ready {"face.camera"} else {"face.try"}), "icon": "camera", "rows": rows}));
+    // With the preview up, the looks come right below it and the settings after them. Which camera it is
+    // stays first when there is a choice, and so does what went wrong.
+    let settings = if ready {
+        let first = usize::from(cameras.len() > 1) + usize::from(!trouble.is_empty());
+        let settings = rows.split_off(first);
+        if !rows.is_empty() {
+            out.push(json!({"rows": rows}));
+        }
+        settings
+    } else {
+        out.push(json!({"title": tr("face.try"), "icon": "camera", "rows": rows}));
+        vec![]
+    };
 
     if connected.is_some() && !cameras.is_empty() {
         let mut rows: Vec<Value> = on
@@ -144,16 +156,17 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             })
             .collect();
         if rows.is_empty() {
-            rows.push(json!({"about": tr(if on.events > 0 { "face.on.waiting" } else { "face.on.none" })}));
+            if on.events > 0 {
+                out.push(
+                    json!({"title": tr("face.on"), "icon": "sparkles", "rows": [{"about": tr("face.on.waiting")}]}),
+                );
+            }
+        } else {
+            if rows.len() > 1 {
+                rows.push(row("face.more", "", "", vec![button("off", "face.off", "trash-2")]));
+            }
+            out.push(json!({"title": tr("face.on"), "icon": "sparkles", "rows": rows}));
         }
-        let mut own = button("picture", "face.own_picture", "image");
-        own["form"] = "obs_face_picture".into();
-        let mut foot = vec![own];
-        if !on.layers.is_empty() {
-            foot.push(button("off", "face.off", "trash-2"));
-        }
-        rows.push(row("face.more", "", "", foot));
-        out.push(json!({"title": tr("face.on"), "icon": "sparkles", "rows": rows}));
     }
 
     let worn = |id: &str| on.layers.iter().any(|layer| face::key_of(layer) == id);
@@ -169,6 +182,9 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             if ready { "face.try" } else { "addons.install" },
             "camera",
         )];
+        if ready && !on {
+            menu.push(button(&format!("publish:{id}"), "face.try.use", "check"));
+        }
         if on {
             menu.push(button(&format!("take:{id}"), "face.take", "x"));
             let mut adjust = button("adjust", "face.adjust", "sliders-horizontal");
@@ -188,9 +204,6 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             tile(format!("own:{name}"), name, picture)
         })
         .collect();
-    if !mine.is_empty() {
-        out.push(json!({"title": tr("face.group.own"), "tiles": mine}));
-    }
     for group in GROUPS {
         let tiles: Vec<Value> = LOOKS
             .iter()
@@ -198,6 +211,18 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             .map(|look| tile(look.id.into(), look_name(look.id), format!("faces/{}.webp", look.id)))
             .collect();
         out.push(json!({"title": word("group", group), "tiles": tiles}));
+    }
+    let mut yours = json!({"title": tr("face.group.own"), "tiles": mine});
+    if connected.is_some() && !cameras.is_empty() {
+        let mut own = button("picture", "face.own_picture", "image");
+        own["form"] = "obs_face_picture".into();
+        yours["rows"] = json!([row("face.more", "", "", vec![own])]);
+    }
+    if yours["rows"].is_array() || yours["tiles"] != json!([]) {
+        out.push(yours);
+    }
+    if !settings.is_empty() {
+        out.push(json!({"title": tr("face.camera"), "icon": "camera", "rows": settings}));
     }
     out
 }

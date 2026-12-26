@@ -199,8 +199,7 @@ def main():
                     time.sleep(.3)
                     e = button(label)
                     x, y = round(e["x"] + e["w"] / 2), round(e["y"] + e["h"] / 2)
-                    assert 0 < x < 1100 and 0 < y < 900, (label, x, y)
-                    mouse("mousemove", "--window", wid, str(x), str(y), "click", "1")
+                    mouse("mousemove", str(x), str(y), "click", "1")  # "bounds" answers in screen coordinates
 
                 def capture(stem):
                     # Only this test's window with the drawn camera. Dev screenshots omit camera pixels.
@@ -211,14 +210,15 @@ def main():
                 mouse("windowraise", wid, "windowfocus", wid, "windowsize", wid, "1100", "900")
                 until("window ready", lambda: ui("pageready") == "true")
                 assert ui("page Faces") == "ok"
-                until("camera ready", lambda: button("Turn on preview"))
-                time.sleep(.5)
-                capture("ready")
-                filters = obs.request("GetSourceFilterList", sourceName="Lens")
-                click("Cat")
-                until("private preview", lambda: button("Stop preview"))
-                mouse("mousemove", "--window", wid, "50", "60")
                 try:
+                    until("camera ready", lambda: button("Turn on preview"))
+                    time.sleep(.5)
+                    capture("ready")
+                    filters = obs.request("GetSourceFilterList", sourceName="Lens")
+                    before = button("Dog")["y"]
+                    click("Cat")
+                    until("private preview", lambda: button("Stop preview"))
+                    mouse("mousemove", "--window", wid, "50", "60")
                     until("separate stream button", lambda: button("Use on stream"), 6)
                     time.sleep(1)
                     capture("try-on")
@@ -227,6 +227,14 @@ def main():
                     assert ask("StreamerzFaceView", camera="Lens", private_pipe=True)["status"] == "error"
                     assert face("try", look="dog").get("tried") == "dog"
                     assert not keys()
+                    # A look stays where it was: the preview keeps its room.
+                    assert (button("Dog") or {}).get("y") == before, "the looks moved"
+                    click("Use on stream")
+                    until("on stream", lambda: keys() == ["dog"])
+                    time.sleep(1)
+                    capture("used")
+                    (out / "scene-used.png").write_bytes(obs.picture())
+                    face("off")
                     click("Stop preview")
                     until("stopped", lambda: button("Turn on preview"))
                     time.sleep(.5)
