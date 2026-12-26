@@ -1364,7 +1364,24 @@ fn avatars_unchanged(engine: &Rc<Engine>, config: &crate::Config, cache: &ReadCa
 /// A request carries `gen` and `seq` (where the frontend is), `have` (how many lines it holds, to
 /// notice a line that left the log without a reset), `look` (what they were drawn with), and `page` and
 /// `words` (the rest of the page and its texts, as it last got them: the same ones aren't sent again).
+///
+/// What is kept from the last read (`ReadCache`) may never change an answer: in tests each one is made again without
+/// it and compared.
 pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
+    let answer = read_page(engine, request);
+    // Pins and polls count down, and nothing is kept while there are any.
+    #[cfg(test)]
+    if engine.chat_pins().is_empty() && engine.chat_polls().is_empty() {
+        let kept = READ_CACHE.take();
+        assert_eq!(answer, read_page(engine, request), "an answer from what was kept");
+        if kept.is_some() {
+            READ_CACHE.set(kept);
+        }
+    }
+    answer
+}
+
+fn read_page(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let config = engine.config();
     let window = &config.window;
     let peek = request["peek"] == true;
