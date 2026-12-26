@@ -2,6 +2,7 @@
 //! The only long-lived state when hidden is the user's saved choices.
 pub mod options;
 pub mod page;
+mod web;
 mod windows;
 use crate::{
     engine::{
@@ -27,6 +28,14 @@ pub struct Settings {
     pub id: String,
     name: String,
     content: String,
+    url: String,
+    overlay: String,
+    css: String,
+    script: String,
+    zoom: u32,
+    muted: bool,
+    transparent: bool,
+    reload_seconds: u32,
     kinds: String,
     words: String,
     roles: String,
@@ -76,6 +85,14 @@ struct Rule {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            url: String::new(),
+            overlay: String::new(),
+            css: String::new(),
+            script: String::new(),
+            zoom: 100,
+            muted: true,
+            transparent: true,
+            reload_seconds: 0,
             id: CHAT.into(),
             name: String::new(),
             content: "chat".into(),
@@ -262,12 +279,18 @@ enum Trouble {
     Denied,
     /// Nothing here can put it above the others.
     Display,
+    Engine,
+    Page,
+    Overlay,
 }
 impl Trouble {
     fn tell(self, key: &str, name: &str) {
         let (about, then) = match self {
             Self::Closed => (tr("floating.retry"), tr("floating.retry_do")),
             Self::Denied => (tr("floating.denied"), tr("floating.denied_do")),
+            Self::Engine => (tr("floating.no_engine"), tr("floating.install")),
+            Self::Page => (tr("floating.page_failed"), tr("floating.reload_help")),
+            Self::Overlay => (tr("floating.no_overlay"), tr("floating.overlay_help")),
             Self::Display => (tr("floating.display"), tr("floating.display_do")),
         };
         let error = crate::error::StreamerzError::new("floating_chat", name, about, then);
@@ -392,7 +415,9 @@ fn listen(e: &Engine, listener: u64, s: &Settings) -> Rc<EventQueue> {
     let mut subs = events::Subs::new();
     let wanted = match s.content.as_str() {
         "events" => json!({"Chat":["Alert","Removed"]}),
-        "text" => json!({"Misc":["GlobalVariableCreated","GlobalVariableUpdated","GlobalVariableDeleted"]}),
+        "text" => {
+            json!({"Misc":["GlobalVariableCreated","GlobalVariableUpdated","GlobalVariableDeleted"]})
+        }
         "chat" => json!({"Chat":["Line","Alert","Removed"]}),
         _ => Value::Null,
     };
@@ -540,10 +565,15 @@ fn style(e: &Engine) -> Value {
 fn config(s: &Settings, style: &Value) -> Value {
     let mut all = style.clone();
     all["settings"] = json!(s);
+    if let Some(settings) = all["settings"].as_object_mut() {
+        for key in ["css", "script", "url", "overlay"] {
+            settings.remove(key);
+        }
+    }
     all["title"] = s.title().into();
     all["lockLabel"] = tr("floating.lock").into();
     // Shown while it is unlocked and nobody wrote yet: how it will look, and what to do.
-    if !s.locked {
+    if !s.locked && !s.web() {
         let shown = crate::engine::PLATFORMS.into_iter().zip([
             tr("floating.hint_chat"),
             tr("floating.hint_move"),
@@ -575,6 +605,10 @@ async fn session(
     recent: &mut Recent,
 ) -> Result<Trouble, Failure> {
     let mut opts = changes.borrow_and_update().clone();
+    let mut web = match web::Page::open(e, &opts).await {
+        Ok(page) => page,
+        Err(trouble) => return Ok(trouble),
+    };
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
@@ -613,6 +647,12 @@ async fn session(
         }
         tokio::select! {
             _=async {if let Some(end)=deadline{tokio::time::sleep_until(end).await}},if deadline.is_some()=>return Err("Floating chat did not answer".into()),
+            frame=web::next(&mut web),if web.is_some()=>{
+                let line=match frame{Ok(line)=>line,Err(why)=>return Ok(why)};
+                timeout(Duration::from_secs(4),pipe.write_all(line.as_bytes())).await??;
+                timeout(Duration::from_secs(4),pipe.write_all(b"\n")).await??;
+                crate::error::clear_active(&error_key(&opts.id));
+            }
             _=queue.overloaded()=>return Err("Floating chat fell behind".into()),
             line=output.next_line()=>{
                 let line=line?.ok_or("Floating chat closed")?;
@@ -636,6 +676,9 @@ async fn session(
                 change?;
                 let next=changes.borrow_and_update().clone();
                 again=next.feed()!=opts.feed();
+                if let Some(page)=&mut web {
+                    if let Err(why)=page.configure(e,&next).await{return Ok(why)}
+                }
                 opts=next;
                 write(&mut pipe,config(&opts,&look)).await?;
             }

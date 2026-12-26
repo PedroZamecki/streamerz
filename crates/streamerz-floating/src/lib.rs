@@ -392,11 +392,16 @@ fn wait(chat: &mut Chat, fd: i32) -> Result<bool> {
     }
     if read || fds[1].revents != 0 {
         let mut line = String::new();
-        if chat.input.by_ref().take(4 << 20).read_line(&mut line)? == 0 {
+        if chat.input.by_ref().take(16 << 20).read_line(&mut line)? == 0 {
             // The core closed or is gone, and the window goes with it.
             std::process::exit(0)
         }
-        chat.command(serde_json::from_str(&line)?);
+        if let Some(data) = line.strip_prefix('@') {
+            chat.paint.page(data.trim_end())?;
+            chat.dirty = true;
+        } else {
+            chat.command(serde_json::from_str(&line)?);
+        }
     }
     Ok(fds[0].revents != 0)
 }

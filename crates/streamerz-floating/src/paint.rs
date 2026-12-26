@@ -52,6 +52,7 @@ pub struct Frame {
 
 pub struct Paint {
     text: Text,
+    page: Option<Canvas>,
     pictures: Pictures,
     pub canvas: Canvas,
     rows: VecDeque<Row>,
@@ -81,6 +82,7 @@ impl Paint {
     pub fn new(assets: Assets) -> Self {
         Self {
             text: Text::new(),
+            page: None,
             pictures: Pictures::new(assets),
             canvas: Canvas::default(),
             rows: VecDeque::new(),
@@ -328,6 +330,29 @@ impl Paint {
         }
     }
 
+    /// A WebKit frame, premultiplied BGRA, just like the window.
+    pub fn page(&mut self, line: &str) -> crate::Result {
+        use base64::Engine;
+        let mut fields = line.splitn(3, ' ');
+        let mut number = || {
+            fields
+                .next()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|v| (1..=1600).contains(v))
+                .ok_or("Bad page size")
+        };
+        let (w, h) = (number()?, number()?);
+        let data = fields.next().ok_or("Missing page")?;
+        let page = self.page.get_or_insert_with(Canvas::default);
+        page.px.resize((w * h * 4) as usize, 0);
+        if base64::engine::general_purpose::STANDARD.decode_slice(data, &mut page.px)? != page.px.len() {
+            return Err("Short page".into());
+        }
+        (page.w, page.h) = (w, h);
+        self.whole = true;
+        Ok(())
+    }
+
     pub fn draw(&mut self) -> Frame {
         let (now, today) = (Instant::now(), SystemTime::now());
         let ttl = self.ttl;
@@ -427,6 +452,24 @@ impl Paint {
             if let Some(bar) = self.bar.as_ref().filter(|_| changed.y < top) {
                 self.canvas.put(bar, bar.area(), 0, 0, 255);
             }
+            if let Some(page) = &self.page {
+                let h = area.h - top;
+                let scale = self.scale;
+                if scale == 1. {
+                    self.canvas.over(page, page.area(), 0, top, self.style.opacity);
+                } else {
+                    let px = image::imageops::resize(
+                        &image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(page.w as u32, page.h as u32, &page.px[..])
+                            .unwrap(),
+                        area.w as u32,
+                        h as u32,
+                        image::imageops::FilterType::Triangle,
+                    )
+                    .into_raw();
+                    let scaled = Canvas { w: area.w, h, px };
+                    self.canvas.over(&scaled, scaled.area(), 0, top, self.style.opacity);
+                }
+            }
             damage.push(changed);
         }
         let changed = damage.first().copied().unwrap_or(Area::new(0, 0, 0, 0));
@@ -504,7 +547,7 @@ impl Paint {
                 }
             }
         }
-        let empty = self.locked && shown.is_empty();
+        let empty = self.locked && shown.is_empty() && self.page.is_none();
         (self.shown, self.whole) = (shown, false);
         damage.retain(|part| !part.is_empty());
         Frame { damage, next, empty }

@@ -6,7 +6,7 @@ use crate::core::{
 };
 
 pub const DOMAIN: &str = "floating_windows";
-const CONTENT: &[&str] = &["chat", "events", "text"];
+const CONTENT: &[&str] = &["chat", "events", "text", "web", "overlay"];
 fn label(key: &str) -> &'static str {
     crate::i18n::lookup(&format!("windows.{key}"))
         .or_else(|| crate::i18n::lookup(&format!("floating.{key}")))
@@ -73,6 +73,7 @@ pub fn model(e: &Engine) -> Value {
         a["hideDisabled"] = true.into();
         actions.push(a);
     }
+    actions.push(button("reload", "windows.reload", "refresh-cw", true));
     actions.push(button("center", "floating.center", "crosshair", true));
     actions.push(danger(confirm(
         button("remove", "btn.delete", "trash-2", true),
@@ -100,7 +101,7 @@ pub fn model(e: &Engine) -> Value {
 pub fn act(e: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String> {
     let op = match action {
         "remove" => "delete",
-        "show" | "hide" | "lock" | "unlock" | "center" | "lockAll" | "hideAll" | "centerAll" => action,
+        "show" | "hide" | "lock" | "unlock" | "reload" | "center" | "lockAll" | "hideAll" | "centerAll" => action,
         _ => return Err(tr("floating.invalid").into()),
     };
     request(e, &json!({"op":op,"window":id}))?;
@@ -168,6 +169,14 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             "roles",
             "words",
             "rules",
+            "url",
+            "overlay",
+            "css",
+            "script",
+            "zoom",
+            "muted",
+            "transparent",
+            "reloadSeconds",
             "enabled",
             "locked",
             "screen",
@@ -208,6 +217,17 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
                 "look" => pick(key, &s.look, &["default", "compact", "bubble"]),
                 _ => field(key, &item[key]),
             };
+            match key {
+                "url" => f["showIf"] = json!({"field":1,"equals":3}),
+                "overlay" => f["showIf"] = json!({"field":1,"equals":4}),
+                "css" | "script" | "zoom" | "muted" | "transparent" | "reloadSeconds" => {
+                    f["showIf"] = json!({"field":1,"equals":[3,4]})
+                }
+                "template" | "font" | "textSize" | "foreground" | "background" | "spacing" => {
+                    f["showIf"] = json!({"field":1,"equals":[0,1,2]})
+                }
+                _ => (),
+            }
             if matches!(
                 key,
                 "kinds"

@@ -29,7 +29,7 @@ const MAX_BODY: usize = 16 << 20;
 const MAX_HEAD: usize = 64 << 10;
 
 /// scheme, host, port, path and query.
-fn parse(url: &str) -> Result<(bool, String, u16, String), String> {
+pub(crate) fn parse(url: &str) -> Result<(bool, String, u16, String), String> {
     let (tls, rest) = match url.split_once("://") {
         Some((s, r)) if s.eq_ignore_ascii_case("https") => (true, r),
         Some((s, r)) if s.eq_ignore_ascii_case("http") => (false, r),

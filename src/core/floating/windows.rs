@@ -37,6 +37,9 @@ impl Settings {
             &self.name
         }
     }
+    pub(super) fn web(&self) -> bool {
+        matches!(self.content.as_str(), "web" | "overlay")
+    }
     pub(super) fn validate(&self, previous: &Self) -> Result<(), String> {
         let color = |s: &str| {
             s.is_empty() || (s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|c| c.is_ascii_hexdigit()))
@@ -46,11 +49,19 @@ impl Settings {
             || self.name.trim() != self.name
             || (self.id != CHAT && self.name.is_empty())
             || self.name.chars().any(char::is_control)
-            || !matches!(self.content.as_str(), "chat" | "events" | "text")
+            || !matches!(self.content.as_str(), "chat" | "events" | "text" | "overlay" | "web")
             || (self.id == CHAT && self.content != "chat")
             || [&self.kinds, &self.roles, &self.users, &self.words, &self.template]
                 .iter()
                 .any(|s| s.len() > 4096)
+            || self.url.len() > 8192
+            || self.overlay.len() > 256
+            || self.css.len() > 65536
+            || self.script.len() > 65536
+            || !(25..=400).contains(&self.zoom)
+            || self.reload_seconds > 86400
+            || (self.content == "web" && crate::http::parse(&self.url).is_err())
+            || (self.content == "overlay" && self.overlay.is_empty())
             || self.font.len() > 128
             || self.spacing > 64
             || !color(&self.foreground)
@@ -263,6 +274,14 @@ pub fn request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             crate::host::changed();
             return Ok(json!({"deleted":s.id}));
         }
+        "reload" => {
+            if let Some(live) = e.floating.borrow_mut().remove(&s.id) {
+                e.unlisten(live.listener);
+            }
+            sync(e);
+            return Ok(report(e, &s));
+        }
+        "load" => json!({"content":"web","url":req["url"],"enabled":true}),
         "rename" => json!({"name":req["name"]}),
         "show" | "hide" => json!({"enabled":op=="show"}),
         "toggle" => json!({"enabled":!s.enabled}),
