@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageGrab
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -108,8 +108,10 @@ class Desk:
             n = len(self.paints)
             self.paint()
             wait(lambda: len(self.paints) > n)
-        data = self.run("grim", "-t", "ppm", "-") if self.wayland else self.run("import", "-window", "root", "ppm:-")
-        image = Image.open(BytesIO(data)).convert("RGB")
+        if self.wayland:
+            image = Image.open(BytesIO(self.run("grim", "-t", "ppm", "-"))).convert("RGB")
+        else:
+            image = ImageGrab.grab(xdisplay=self.env["DISPLAY"]).convert("RGB")
         return image if self.scale == 1 or image.size == (W, H) else image.resize((W, H), Image.Resampling.BOX)
 
     def settled(self):

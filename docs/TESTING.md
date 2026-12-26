@@ -309,14 +309,14 @@ They never send input to the current desktop. Build with `cargo build --profile 
   filters, bounded rows, deletion, expiry, screenshots and placement.
 - `cargo test -p streamerz-floating` covers how lines are laid out and drawn: right-to-left words, emoji,
   long names, moving emotes, what is drawn again, fades, removals, dragging.
-- `python3 -P dev/floating-test.py` (40 seconds) runs the real window on four private displays at once: X11
+- `python3 -P dev/floating-test.py` (10 seconds) runs the real window on four private displays at once: X11
   without a compositor, X11 with one, Wayland, and Wayland at 150%. It reads pixels, uses a mouse
   and counts frames: see-through, clicks, focus, fades, no window when quiet, floods, a moving
   emote, locking, dragging, another window on top, a compositor that stops, a screen that goes away. With
   `--out FOLDER` it saves each look locked and unlocked over three backgrounds. `--only wayland` runs one.
   For quick work on the window use `--bin target/fast/examples/floating` after `cargo build --profile fast
   -p streamerz-floating --example floating --features streamerz-floating/test-support` (seconds, not minutes).
-  Needs Python with Pillow, GTK 4, PyGObject and Cairo, ImageMagick, xdotool, Xvfb, Sway,
+  Needs Python with Pillow, GTK 4, PyGObject and Cairo, xdotool, Xvfb, Sway,
   grim, a C compiler, wayland-scanner and headers for Wayland, X11, XComposite, XFixes and XRender.
   The virtual pointer uses the protocol XML from Cargo's wayland-protocols-wlr sources.
 - `python3 -P dev/floating-app.py` and `python3 -P dev/floating-app.py --locale pt_BR` exercise
