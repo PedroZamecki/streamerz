@@ -9,6 +9,8 @@ picture of a person is made or needed. It takes about a minute.
 """
 import argparse
 import base64
+from collections import Counter
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -102,7 +104,13 @@ class Obs:
         return base64.b64decode(self.request("GetSourceScreenshot", sourceName="Scene", imageFormat="png")["imageData"].split(",")[1])
 
     def threads(self):
-        return len(os.listdir(f"/proc/{self.process.pid}/task"))
+        """How many there are of each name, without the pool of Qt: it answers requests, and comes and goes with them."""
+        names = Counter()
+        for task in Path(f"/proc/{self.process.pid}/task").iterdir():
+            with suppress(FileNotFoundError, ProcessLookupError):
+                names[(task / "comm").read_text().strip()] += 1
+        del names["Thread (pooled)"]
+        return names
 
 
 def author(binary, env, port, out, model):
@@ -306,7 +314,7 @@ def main():
             until("the action for a smile runs", lambda: runs("a1"))
             until("the action for a face lost runs, and it is found again", lambda: runs("a3") and runs("a2") > 1, 20)
             cost = face("status")
-            assert obs.threads() > idle, (idle, obs.threads())
+            assert obs.threads().total() > idle.total(), (idle, obs.threads())
             print(f"     {cost['looksPerSecond']} looks a second, {cost['lookMicroseconds'] / 1000:.1f} ms each, {cost['processorPercent']}% of the processor")
 
             face("add", look="love", seconds=2)
@@ -336,9 +344,9 @@ def main():
 
             assert face("off")["status"] == "ok"
             time.sleep(1.5)
-            count = obs.threads()
             face("status")
-            assert count <= idle + 1, f"{idle} threads before, {count} after"
+            left = obs.threads()
+            assert left.total() <= idle.total() + 1, f"threads left: {left - idle}, gone: {idle - left}"
             heard = [runs(f"a{n}") for n in (1, 2, 3)]
             time.sleep(8.5)
             assert heard == [runs(f"a{n}") for n in (1, 2, 3)], "off, and still heard"

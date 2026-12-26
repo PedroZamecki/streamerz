@@ -2,7 +2,10 @@
 """The Face filters page beside a stand-in OBS (dev/fake_obs.py): the gallery, putting looks on and off, their options,
 what the page says when OBS closes and comes back. No camera, no real OBS, and nothing of the person's settings.
 
-    DISPLAY=:99 python3 -P dev/face-page.py [target/fast/Streamerz] [--out FOLDER] [--locale pt_BR] [--theme light]
+    DISPLAY=:99 python3 -P dev/face-page.py [target/fast/Streamerz] [--out FOLDER] [--locale pt_BR] [--theme light] [--camera]
+
+With --camera it only looks at the settings of the camera. That also works while an OBS is open on this computer, which
+the installation of the add-on rightly refuses.
 
 It needs a hidden display and a build with `cargo build --profile fast --features dev-ui`.
 """
@@ -31,6 +34,7 @@ def main():
     parser.add_argument("--out", type=Path, default=ROOT / "target/face-page")
     parser.add_argument("--locale", default="en_US")
     parser.add_argument("--theme", choices=("dark", "light"), default="dark")
+    parser.add_argument("--camera", action="store_true")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -64,7 +68,7 @@ def main():
             return subprocess.Popen([sys.executable, "-P", str(ROOT / "dev/fake_obs.py"), "--port", str(obs_port), "--plugins", plugins],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        fake = obs("source-clone")
+        fake = obs("all" if args.camera else "source-clone")
         with (out / "runtime.log").open("w") as log:
             app = subprocess.Popen([str(binary), "--config", str(config / "fixture.json")], env=env, stdout=log, stderr=log)
         try:
@@ -121,6 +125,49 @@ def main():
             # A dev run connects to nothing by itself.
             ws.ask({"request": "StreamerzConnection", "id": "s", "kind": "obs_connection", "itemId": CONNECTION, "action": "connect"})
             assert ui("page Faces") == "ok"
+
+            def camera():
+                """A camera that is slow and behind: what the page says, what helps, and what is under Advanced."""
+                until("the gallery", lambda: shown(text["face.make"]), 40)
+
+                def down():
+                    e = shown(text["face.make"])[0]
+                    return ui(f"wheel {round(e['x'])} {round(e['y']) + 450} 9000") == "ok"
+                for width, height in ((540, 700), (1100, 800)):
+                    assert ui(f"resize {width} {height}") == "ok"
+                    until("the last row", lambda: down() and shown(text["face.speed.check"]))
+                    cut = ui("overflow")
+                    assert cut in ("", "[]", "none"), cut
+                    shot(f"camera-{width}")
+                click(text["face.speed.check"], "Button")
+                until("both are offered", lambda: shown(text["face.speed.catch"]) and shown(text["face.speed.keep"]))
+                for width, height in ((540, 700), (1100, 800)):
+                    assert ui(f"resize {width} {height}") == "ok"
+                    until("the buttons", lambda: down() and shown(text["face.speed.catch"]))
+                    cut = ui("overflow")
+                    assert cut in ("", "[]", "none"), cut
+                    shot(f"camera-slow-{width}")
+                click(text["face.speed.keep"], "Button")
+                until("it asks first", lambda: shown(text["dialogs.cancel"]))
+                shot("camera-asks")
+                click(text["dialogs.cancel"], "Button", last=True)
+                until("nothing changed", lambda: not shown(text["dialogs.cancel"]))
+                click(text["face.adjust"], "Button", last=True)
+                until("its settings", lambda: shown(text["face.apply"]))
+                shot("camera-advanced")
+                click(text["face.fix"])
+                click(text["face.apply"], "Button")
+                until("it asks before it does that by itself", lambda: shown(text["face.fix.yes"]))
+                shot("camera-fix-asks")
+                click(text["face.fix.yes"], "Button")
+                until("the camera is as it should be", lambda: not shown(text["face.fix.yes"])
+                      and not shown(text["face.speed.keep"]) and shown(text["face.speed.check"]))
+                shot("camera-kept")
+
+            if args.camera:
+                camera()
+                print(f"ok: pictures in {out}")
+                return
             # Put the add-on in place the way a person does, and see that it is really there.
             click(text["addons.install"], "Button")
             until("it asks first", lambda: shown(text["dialogs.cancel"]))
@@ -198,6 +245,7 @@ def main():
             shot("picture")
             click(text["dialogs.cancel"], "Button", last=True)
             until("they close", lambda: not shown(text["face.apply"]))
+            camera()
             # A page nobody touches draws nothing (a field's caret may blink for 5 seconds first).
             until("the page rests", resting, 20)
             # OBS closes with a look on, and comes back without it.

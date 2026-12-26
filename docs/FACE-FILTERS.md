@@ -41,16 +41,29 @@ To make a look of your own, see [Looks of your own](FACE-LOOKS.md).
 
 | | looks for your face | delay of your camera |
 | --- | --- | --- |
-| **Automatic** | 30 times a second, 15 while you hold still | none |
-| **Fastest** | at every picture, up to 60 times a second | none |
+| **Automatic** | 30 times a second, 15 while you hold still | none, unless this computer needs it |
+| **Never delay** | at every picture, up to 60 times a second | none |
 | **Lightest** | 10 times a second | none |
-| **Glued** | as Fastest | two pictures: 67 ms at 30 a second, 33 ms at 60 |
+| **Always exact** | at every picture, up to 60 times a second | none, unless this computer needs it |
 
-In the first three a look is guessed a few milliseconds ahead, so it can slip a little when you turn fast. Measured with
-a drawn head turning at 60 pictures a second, 960 points wide, it was 3.6 points away on average with Automatic, 3.7 with
-Fastest and 1.9 with Glued (3.8 at worst, instead of 18 and 12). Glued shows your camera a little later so both fit. The
-sound doesn't wait: give the microphone the same delay in OBS (Advanced Audio Properties, Sync Offset). It is kept for
-every camera.
+A look is drawn on the very picture it belongs to. On most computers it is ready in time and nothing is delayed. When it
+keeps being late, your camera is shown one picture later (33 ms at 30 a second), and two only when one isn't enough. Your
+microphone then waits just as long, so your lips match. With a drawn head turning fast, a look was about 1.4
+points away on average, instead of 9 to 15 before. The page says what is delayed now. How you are followed is kept for every camera.
+
+**Advanced** has the longest delay (0 never waits), smoothing, which microphone waits, and **Keep the camera quick by
+itself**. Each camera has its own, and the usual is right for almost everyone.
+
+## When your camera gets slow
+
+**Camera speed** says how many pictures a second your camera gives, and helps with the two usual causes:
+
+- **The room is dark.** Many webcams then take fewer pictures, so each gets more light. **Keep full speed** tells the
+  camera not to, which can make the picture darker. More light helps more.
+- **OBS stays behind.** After a hiccup OBS can show the camera half a second late until you open it again. **Catch up**
+  drops the pictures that wait.
+
+**Keep the camera quick by itself** does both each time OBS starts, after you say yes once. It is off until then.
 
 ## In actions
 
@@ -66,7 +79,7 @@ An assistant can do all of it through [MCP](MCP.md) with `obs_face`.
 
 Nothing while nothing is on, while the camera isn't shown, or without the add-on. With something on, the graphics card
 does nearly all of it: it looks for the face (up to 30 times a second, 15 while you hold still) and draws. Pictures
-never leave it. OBS never waits: a late answer is only used later. A card without OpenGL 4.3 or Direct3D 11 leaves the
+never leave it. OBS waits for an answer for a third of a picture at most, 10 ms at the longest. A card without OpenGL 4.3 or Direct3D 11 leaves the
 search to one quiet thread of the processor, which looks less often on a slow or busy computer.
 
 Measured on two laptops with the graphics inside their processors, a drawn head moving. Each is on top of the camera
@@ -92,4 +105,6 @@ No picture came late. **Measure** on the page shows what it takes on your comput
 | A 3D model is refused | It says why: too many triangles (100,000 at most), too large (8 MB) or compressed. In Blender, export as glTF Binary (.glb) without compression. Its own movement and bones are left out. |
 | It trembles or lags | More light helps the most. Close what keeps the graphics card busy. |
 | "This graphics card can't tell people from the room" | **Behind you** needs OpenGL 4.3 or Direct3D 11. |
-| The mark lags behind when moving fast | That is normal: a look takes some milliseconds, and the movement between is guessed. |
+| A look slips when you move fast | Choose **Automatic** or **Always exact**, and leave the longest delay in **Advanced** at 50 ms or more. |
+| Your lips and your voice don't match | **Advanced** says which microphone waits with the camera. |
+| The camera is slow or late | **Camera speed**, Check. See above. |

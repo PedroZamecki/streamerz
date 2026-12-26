@@ -17,6 +17,11 @@ struct Studio {
     on: RefCell<BTreeMap<String, Value>>,
     seen: RefCell<Vec<Value>>,
     requests: Cell<u32>,
+    /// The ids of the microphones in OBS, and what the add-on says of the camera itself.
+    mics: RefCell<Vec<&'static str>>,
+    camera: RefCell<Value>,
+    /// What OBS opened for the camera.
+    device: RefCell<Option<&'static str>>,
 }
 
 impl Studio {
@@ -38,11 +43,23 @@ impl Studio {
             return Err("OBS is not ready to perform the request.".into());
         }
         if kind == "GetInputList" {
-            return Ok(json!({"inputs": [
-                {"inputName": "Lens", "unversionedInputKind": "v4l2_input"},
-                {"inputName": "Phone", "unversionedInputKind": "dshow_input"},
-                {"inputName": "Logo", "unversionedInputKind": "image_source"},
-                {"inputName": "Mic", "unversionedInputKind": "pulse_input_capture"}]}));
+            let mut inputs = vec![
+                json!({"inputName": "Lens", "unversionedInputKind": "v4l2_input"}),
+                json!({"inputName": "Phone", "unversionedInputKind": "dshow_input"}),
+                json!({"inputName": "Logo", "unversionedInputKind": "image_source"}),
+                json!({"inputName": "Desktop", "inputUuid": "desk", "unversionedInputKind": "pulse_output_capture"}),
+            ];
+            inputs.extend(self.mics.borrow().iter().map(|id| {
+                json!({"inputName": format!("Mic {id}"), "inputUuid": id, "unversionedInputKind": "wasapi_input_capture"})
+            }));
+            return Ok(json!({ "inputs": inputs }));
+        }
+        if kind == "GetInputSettings" {
+            let field = if cfg!(windows) { "video_device_id" } else { "device_id" };
+            let device = *self.device.borrow();
+            return device
+                .map(|device| json!({"inputSettings": {field: device}}))
+                .ok_or("No source was found.".into());
         }
         assert_eq!(
             (kind, &data["vendorName"]),
@@ -57,7 +74,11 @@ impl Studio {
         let answer = |out: Value| Ok(json!({"responseData": out}));
         match data["op"].as_str().unwrap() {
             "looks" if data["look"] == "unicorn" => return answer(json!({"state": "ready", "looks": []})),
-            "looks" => return answer(json!({"state": "ready", "looks": [{"id": "cat", "art": "{\"parts\":[]}"}]})),
+            "looks" => {
+                return answer(
+                    json!({"state": "ready", "cameraTiming":true,"looks": [{"id": "cat", "art": "{\"parts\":[]}"}]}),
+                )
+            }
             "try_on" => return answer(json!({"state":"ready","name":"/streamerz-face-0123456789abcdef","revision":1})),
             "preview" => {
                 use base64::Engine as _;
@@ -109,7 +130,7 @@ impl Studio {
             }
             "remove" => layers.retain(|old| old["key"] != data["key"]),
             "off" => layers.clear(),
-            "status" => {}
+            "status" | "watch" | "catch_up" => {}
             other => panic!("{other}"),
         }
         camera["layers"] = layers.into();
@@ -118,12 +139,25 @@ impl Studio {
                 camera[key] = data[key].clone();
             }
         }
+        let mic = data["micUuid"].as_str().unwrap_or_default();
+        let mut said = self.camera.borrow().clone();
+        if !said.is_object() {
+            said = json!({});
+        }
+        said["mic"] = if mic.is_empty() {
+            "off"
+        } else if self.mics.borrow().contains(&mic) {
+            "on"
+        } else {
+            "missing"
+        }
+        .into();
         // More than Streamerz asked for: none of it may go on from here.
-        answer(
-            json!({"state": "ready", "layers": camera["layers"], "rate": 20, "workerUs": 6000, "faces": 1,
+        let more = json!({"state": "ready", "layers": camera["layers"], "rate": 20, "workerUs": 6000, "faces": 1,
             "quality": camera["quality"], "delayMs": if camera["quality"] == "glued" { 67 } else { 0 },
-            "points": [1, 2], "score": 0.9}),
-        )
+            "points": [1, 2], "score": 0.9});
+        said.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        answer(said)
     }
 }
 
@@ -275,18 +309,24 @@ fn only_what_was_asked_comes_back() {
             "cameraDelayMs",
             "connectionId",
             "facesSeen",
+            "fixCamera",
             "layers",
             "lookMicroseconds",
             "looksPerSecond",
+            "maxDelayMs",
+            "microphone",
+            "microphoneState",
             "processorPercent",
             "quality",
             "retrying",
+            "smoothing",
         ];
         assert_eq!(keys, may);
         let sent = studio.asked().pop().unwrap();
         assert_eq!(
             sent,
-            json!({"op": "set", "source": "Lens", "events": 0, "layers": [{"look": "cat", "key": "cat"}]})
+            json!({"op": "set", "source": "Lens", "events": 0, "layers": [{"look": "cat", "key": "cat"}],
+                "maxDelayMs": 50, "smoothing": 50, "catchUp": false, "micUuid": ""})
         );
         let shot = request(&engine, &json!({"op": "picture", "look": "cat", "turn": 20}))
             .await
@@ -345,7 +385,8 @@ fn a_word_reaches_only_the_actions_that_wait_for_it() {
         let sent = studio.asked();
         assert_eq!(
             sent.last().unwrap(),
-            &json!({"op": "add", "source": "Lens", "layers": [], "events": 4})
+            &json!({"op": "add", "source": "Lens", "layers": [], "events": 4,
+                "maxDelayMs": 50, "smoothing": 50, "catchUp": false, "micUuid": ""})
         );
         follow(&engine);
         soon().await;
@@ -551,10 +592,10 @@ fn the_page_shows_what_is_there_and_does_what_it_says() {
         act(&engine, "wear:crown").unwrap();
         soon().await;
         assert_eq!(studio.keys("Phone"), ["crown"]);
-        let shown = form("obs_face", "crown").unwrap();
+        let shown = form(&engine, "obs_face", "crown").unwrap();
         assert_eq!(
             shown["fields"].as_array().unwrap().len(),
-            super::super::face_page::FIELDS.len()
+            super::super::face_page::fields("obs_face").len()
         );
         for field in shown["fields"].as_array().unwrap() {
             let usual = NUMBERS
@@ -576,7 +617,7 @@ fn the_page_shows_what_is_there_and_does_what_it_says() {
         soon().await;
         assert_eq!(studio.on.borrow()["Phone"]["layers"][0]["size"], 150);
         assert_eq!(studio.on.borrow()["Phone"]["layers"][0]["color"], 0xff00);
-        form("obs_face_picture", "").unwrap();
+        form(&engine, "obs_face_picture", "").unwrap();
         save(
             &engine,
             "obs_face_picture",
@@ -591,7 +632,7 @@ fn the_page_shows_what_is_there_and_does_what_it_says() {
         act(&engine, "wear:crown").unwrap();
         soon().await;
         assert!(studio.keys("Phone").is_empty());
-        assert!(form("obs_face", "crown").is_err());
+        assert!(form(&engine, "obs_face", "crown").is_err());
         assert!(act(&engine, "dance").is_err());
     });
 }
@@ -999,7 +1040,7 @@ fn a_shared_look_says_what_it_holds_and_is_kept_only_when_saved() {
         ask(json!({"op": "save"})).await.unwrap();
         // The form writes one file, with the extension it needs.
         let file = hat.with_file_name("for a friend");
-        let form = super::super::face_page::form("obs_face_share", "own:Gift hat").unwrap();
+        let form = super::super::face_page::form(&engine, "obs_face_share", "own:Gift hat").unwrap();
         assert!(form["fields"][0]["value"]
             .as_str()
             .unwrap()
@@ -1060,5 +1101,198 @@ fn a_shared_look_says_what_it_holds_and_is_kept_only_when_saved() {
                 .await
                 .unwrap();
         }
+    });
+}
+
+#[test]
+fn each_camera_keeps_how_it_is_followed() {
+    let _guard = guard();
+    let (engine, studio) = studio(&[]);
+    *studio.mics.borrow_mut() = vec!["one", "two"];
+    run(async move {
+        let set = |camera: &str| json!({"op": "set", "camera": camera, "look": "cat"});
+        let last = || studio.asked().pop().unwrap();
+        // The usual: the first microphone, found by itself, also before the page was ever open.
+        let said = request(&engine, &set("Lens")).await.unwrap();
+        let sent = last();
+        assert_eq!(
+            (
+                &sent["micUuid"],
+                &sent["maxDelayMs"],
+                &sent["smoothing"],
+                &sent["catchUp"]
+            ),
+            (&json!("one"), &json!(50), &json!(50), &json!(false))
+        );
+        assert_eq!(said["microphone"], "Mic one");
+        assert!(engine.config().camera_timing.is_empty(), "the usual isn't saved");
+
+        let mut ask =
+            json!({"op": "status", "camera": "Lens", "microphone": "Mic two", "smoothing": 25, "maxDelayMs": 35});
+        request(&engine, &ask).await.unwrap();
+        let sent = last();
+        assert_eq!(
+            (&sent["op"], &sent["micUuid"]),
+            (&json!("add"), &json!("two")),
+            "told at once"
+        );
+        assert_eq!((&sent["smoothing"], &sent["maxDelayMs"]), (&json!(25), &json!(35)));
+        for (field, wrong) in [
+            ("maxDelayMs", json!(201)),
+            ("smoothing", json!(-1)),
+            ("microphone", json!("Mic nine")),
+        ] {
+            let mut ask = json!({"op": "status", "camera": "Lens"});
+            ask[field] = wrong;
+            assert!(request(&engine, &ask).await.is_err(), "{field}");
+        }
+        request(&engine, &set("Phone")).await.unwrap();
+        assert_eq!(last()["smoothing"], 50, "another camera has its own");
+
+        // The one that was picked is gone: the look goes on, and the next page says so.
+        *studio.mics.borrow_mut() = vec!["one"];
+        let said = request(&engine, &set("Lens")).await.unwrap();
+        assert_eq!(
+            (&said["microphone"], &said["microphoneState"]),
+            (&Value::Null, &json!("missing"))
+        );
+        assert_eq!(studio.keys("Lens"), ["cat"]);
+        // The usual finds another one.
+        ask["microphone"] = "automatic".into();
+        request(&engine, &ask).await.unwrap();
+        *studio.mics.borrow_mut() = vec!["three"];
+        studio.asked();
+        let said = request(&engine, &set("Lens")).await.unwrap();
+        assert_eq!(
+            (&said["microphone"], &last()["micUuid"]),
+            (&json!("Mic three"), &json!("three"))
+        );
+        ask["microphone"] = "off".into();
+        request(&engine, &ask).await.unwrap();
+        assert_eq!(last()["micUuid"], "");
+
+        let form = super::super::face_page::form(&engine, "obs_face_camera", "Lens").unwrap();
+        let fields = form["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), super::super::face_page::fields("obs_face_camera").len());
+        assert_eq!((&fields[0]["value"], &fields[2]["value"]), (&json!(35), &json!("off")));
+        assert_eq!(fields[2]["choices"][0]["label"], "Automatic (Mic three)");
+        ask = json!({"op": "status", "camera": "Lens", "microphone": "automatic", "smoothing": 50, "maxDelayMs": 50});
+        request(&engine, &ask).await.unwrap();
+        assert!(
+            engine.config().camera_timing.is_empty(),
+            "back to the usual leaves nothing"
+        );
+    });
+}
+
+#[test]
+fn the_page_says_what_is_wrong_with_a_camera_and_only_that() {
+    let _guard = guard();
+    let (engine, studio) = studio(&[]);
+    run(async move {
+        look_around(&engine, "").await.unwrap();
+        state(|state| state.camera = "Lens".into());
+        let row = |key: &str| {
+            let sections = super::super::face_page::sections(&engine);
+            let rows = sections
+                .iter()
+                .flat_map(|s| s["rows"].as_array().cloned().unwrap_or_default());
+            rows.into_iter().find(|row| row["key"] == key).unwrap()
+        };
+        let buttons = |row: &Value| -> Vec<String> {
+            let all = row["control"]["buttons"].as_array().unwrap();
+            all.iter().map(|b| b["id"].as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(buttons(&row("face.speed")), ["measure"]);
+        let good = json!({"cameraFps": 30, "obsFps": 60, "ageMs": 0, "ageKnown": true, "late": 0});
+        for (change, says, offers) in [
+            (json!({}), "30 pictures", vec!["measure"]),
+            (json!({"cameraFps": 24, "obsFps": 24}), "24 pictures", vec!["measure"]),
+            (
+                json!({"ageKnown": false}),
+                "If it looks late",
+                vec!["measure", "catch_up"],
+            ),
+            (json!({"ageMs": 433}), "0.4 s behind", vec!["measure", "catch_up"]),
+            (json!({"caughtMs": 433}), "It was 0.4 s behind", vec!["measure"]),
+            (json!({"cameraFps": 15}), "A dark room, its USB port", vec!["measure"]),
+            (json!({"cameraFps": 0}), "No pictures", vec!["measure"]),
+            (
+                json!({"cameraFps": 20, "late": 12}),
+                "OBS itself is late: 12",
+                vec!["measure"],
+            ),
+        ] {
+            let mut now = good.clone();
+            now.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            *studio.camera.borrow_mut() = now;
+            request(&engine, &json!({"op": "measure", "camera": "Lens"}))
+                .await
+                .unwrap();
+            let row = row("face.speed");
+            let about = row["about"].as_str().unwrap();
+            assert!(about.contains(says), "{change}: {about}");
+            assert_eq!(buttons(&row), offers, "{change}");
+        }
+        // Why it is slow is said only when its driver was asked.
+        for (slows, says) in [(true, "when the room is dark"), (false, "not because the room is dark")] {
+            state(|state| {
+                state.cost = json!({"cameraFps": 15, "obsFps": 30, "ageKnown": true, "slowsInTheDark": slows});
+            });
+            let row = row("face.speed");
+            assert!(row["about"].as_str().unwrap().contains(says));
+            assert_eq!(buttons(&row).contains(&"keep_rate".to_owned()), slows);
+        }
+        assert!(engine.config().camera_timing.is_empty(), "a look at it changes nothing");
+    });
+}
+
+#[test]
+fn a_camera_is_kept_quick_only_after_a_yes_and_again_after_each_start() {
+    let _guard = guard();
+    let (engine, studio) = studio(&[]);
+    run(async move {
+        // Never a real one: this path is no camera, so the driver is left alone.
+        *studio.device.borrow_mut() = Some("/dev/null");
+        let ask = |on: bool| json!({"op": "status", "camera": "Lens", "fixCamera": on});
+        for (yes, kept) in [(false, false), (true, true)] {
+            let asked = {
+                let engine = engine.clone();
+                tokio::task::spawn_local(async move { request(&engine, &ask(true)).await })
+            };
+            soon().await;
+            assert!(
+                !timing::options(&engine, &("local".into(), "Lens".into())).fix,
+                "not before the answer"
+            );
+            crate::core::prompts::answer(crate::core::prompts::list().last().unwrap().id, json!(yes)).unwrap();
+            asked.await.unwrap().unwrap();
+            assert_eq!(timing::options(&engine, &("local".into(), "Lens".into())).fix, kept);
+        }
+        let sent = studio.asked();
+        assert_eq!(sent.iter().rfind(|sent| sent["op"] == "add").unwrap()["catchUp"], true);
+        // Taking the looks off leaves that on.
+        request(&engine, &json!({"op": "set", "camera": "Lens", "look": "cat"}))
+            .await
+            .unwrap();
+        request(&engine, &json!({"op": "off", "camera": "Lens"})).await.unwrap();
+        let sent = studio.asked().pop().unwrap();
+        assert_eq!((&sent["op"], &sent["catchUp"]), (&json!("set"), &json!(true)));
+        assert!(studio.keys("Lens").is_empty() && state(|state| state.on.is_empty()));
+        // OBS starts, and its scenes come a moment later.
+        *studio.device.borrow_mut() = None;
+        returned(&engine, "local");
+        *studio.device.borrow_mut() = Some("/dev/null");
+        soon().await;
+        let sent = studio.asked().pop().unwrap();
+        assert_eq!((&sent["op"], &sent["catchUp"]), (&json!("add"), &json!(true)));
+        request(&engine, &ask(false)).await.unwrap();
+        assert!(
+            studio.asked().iter().any(|sent| sent["op"] == "off"),
+            "nothing stays on the camera"
+        );
+        returned(&engine, "local");
+        soon().await;
+        assert!(studio.asked().is_empty());
     });
 }

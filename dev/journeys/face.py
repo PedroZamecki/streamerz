@@ -123,3 +123,33 @@ def face(w):
     open_obs(w)
     w.observe("Start OBS again", "Dog returns on its own.", lambda: w.has("Adjust") and layers() == ["dog"], 25)
     w.click("Take off", "No look remains on the camera.", lambda: not w.has("Adjust") and not layers())
+
+
+def timing(w):
+    from .studio import first
+    first(w)
+    w.click("Face filters", "The gallery is ready.", "Make your own")
+    w.click("Cat", "Its menu offers to use it on stream.", "Use on stream", role="Button", button=3, action="Right-click Cat")
+    w.click("Use on stream", "Cat is on.", "Adjust")
+
+    def scroll(times):
+        w.desk.hand("to", *w.at("Look again") if w.has("Look again") else w.at("Adjust"))
+        w.desk.run("xdotool", "click", "--repeat", str(times), "--delay", "6", "5")
+
+    w.begin("Scroll down to Camera", "How it follows you is Automatic, and nothing is delayed. The camera has one Check.")
+    scroll(160)
+    w.check("Check")
+    w.click("Check", "The camera is slow because the room is dark, and 0.4 s behind. Each has its own button.", "Catch up")
+    w.click("Catch up", "It says how far behind it was. Only the dark room is left.", lambda: w.has("Keep full speed") and not w.has("Catch up"))
+    w.click("Keep full speed", "A question says what changes and what it costs.", "Cancel")
+    w.click("Cancel", "Nothing changed.", lambda: not w.has("Cancel"))
+    w.click("Keep full speed", "The question again.", "Cancel")
+    w.click("Keep full speed", "30 pictures a second, as it should be.", lambda: w.has("Check") and not w.has("Cancel") and not w.has("Keep full speed"),
+            role="Button", action="Confirm Keep full speed")
+    w.click("Adjust", "Advanced: four settings, each with its usual value and a word on what it does.", "Apply", index=-1)
+    w.click("Cancel", "Back on the page.", lambda: not w.has("Cancel"))
+    w.begin("Narrow the window", "The rows of the camera are readable at a narrow width.")
+    window = w.desk.run("xdotool", "search", "--onlyvisible", "--name", "^Streamerz").splitlines()[-1]
+    w.desk.run("xdotool", "windowsize", window.decode(), "850", "800")
+    scroll(60)
+    w.check("Check")
