@@ -1003,12 +1003,20 @@ pub fn page_with(html: &str, settings: &Value, controls: &Value, group: &str, se
     }
     let config = config.to_string().replace("</", "<\\/");
     // The fonts that come with Streamerz, by name. Before the script and the page's own styles.
-    let script = format!(
-        "<link rel=\"stylesheet\" href=\"{server}/overlays/-/fonts.css\"><script>{}</script>",
-        CLIENT.replace("__STREAMERZ__", &config)
-    );
     let (before, after) = html.split_at(head_end(html));
-    format!("{before}{script}{after}")
+    let (client, rest) = CLIENT.split_once("__STREAMERZ__").unwrap_or((CLIENT, ""));
+    [
+        before,
+        "<link rel=\"stylesheet\" href=\"",
+        server,
+        "/overlays/-/fonts.css\"><script>",
+        client,
+        &config,
+        rest,
+        "</script>",
+        after,
+    ]
+    .concat()
 }
 
 /// Where the script goes: just inside `<head>`, else after the doctype (before it, a browser would

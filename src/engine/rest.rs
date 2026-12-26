@@ -6126,6 +6126,16 @@ mod tests {
                 .unwrap()
                 .clone()];
         });
+        let want = [
+            "T hello !hi [there friend] there 1 1 ana",
+            "T cooldown 100",
+            "T hello !hey []  2 2 ana",
+            "T list !hey, !hi",
+            "T state False",
+            "T cleared Regulars",
+            "T run 3 first 1",
+            "T tick tock 1",
+        ];
         let out = run(async move {
             let viewer = |text: &str| Chat {
                 platform: "twitch".into(),
@@ -6164,20 +6174,20 @@ mod tests {
                 .send_modify(|c| drop(c.commands[0].insert("userCooldown".into(), 0.into())));
             e.timers();
             e.queue("a5", Obj::new());
-            tokio::time::sleep(Duration::from_millis(1300)).await;
+            // The timer takes a second and the program is a real one: on a busy computer, longer.
+            let logged = || {
+                crate::CAPTURE.with_borrow(|lines| {
+                    let lines = lines.as_deref().unwrap_or_default();
+                    want.iter().all(|w| lines.iter().any(|line| line == w))
+                })
+            };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !logged() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             assert!(e.cfg.borrow().groups[0]["userIds"].as_array().unwrap().is_empty());
             assert!(!b(&e.cfg.borrow().timers[0], "enabled", true));
         });
-        let want = [
-            "T hello !hi [there friend] there 1 1 ana",
-            "T cooldown 100",
-            "T hello !hey []  2 2 ana",
-            "T list !hey, !hi",
-            "T state False",
-            "T cleared Regulars",
-            "T run 3 first 1",
-            "T tick tock 1",
-        ];
         for w in want {
             assert!(out.iter().any(|x| x == w), "{w} missing: {out:?}");
         }
