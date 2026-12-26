@@ -69,13 +69,21 @@ pub(super) enum Addon {
     Ready,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Install {
+    #[default]
+    Idle,
+    Asking,
+    Installing,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub on: BTreeMap<Camera, On>,
     /// The connection last looked at, and what was found there.
     pub connection: String,
     pub looking: bool,
-    pub installing: bool,
+    pub install: Install,
     pub addon: Addon,
     pub cameras: Vec<String>,
     pub images: Vec<String>,
