@@ -162,7 +162,7 @@ class Walk:
             raise RuntimeError(f"{label} is outside the screen")
         self.desk.hand("to", x, y)
         time.sleep(.25)  # The hover is drawn first, so only the click is measured.
-        self.respond(lambda: self.desk.run("xdotool", "click", str(button)))
+        self.respond(lambda: self.desk.run("xdotool", "click", "--delay", "0", str(button)))
         self.check(until, seconds)
 
     def type(self, label, value):

@@ -118,7 +118,8 @@ def face(w):
                 lambda: w.has("Adjust") and layers() == [look.lower()])
     w.expected.append(r"\[WARN\] OBS 'OBS Studio': connection closed")
     stop(w.fake)
-    w.observe("Close OBS", "The page offers Set up OBS and keeps the selected look.", "Set up OBS")
+    w.observe("Close OBS", "The page says OBS comes back by itself, and offers no setup.",
+              lambda: not w.has("Adjust") and not w.has("Set up OBS"))
     open_obs(w)
     w.observe("Start OBS again", "Dog returns on its own.", lambda: w.has("Adjust") and layers() == ["dog"], 25)
     w.click("Take off", "No look remains on the camera.", lambda: not w.has("Adjust") and not layers())
