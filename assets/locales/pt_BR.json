@@ -1,4 +1,6 @@
 {
+  "face.search": "Buscar efeito",
+  "face.empty": "Nenhum efeito encontrado",
   "face.title": "Filtros de rosto",
   "face.camera": "Câmera do OBS",
   "face.privacy": "O rastreamento fica no OBS. Nenhuma imagem ou ponto do rosto é salvo ou enviado.",

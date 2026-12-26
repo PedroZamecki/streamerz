@@ -1457,6 +1457,20 @@ impl Engine {
         if !self.plugins.borrow().is_empty() {
             self.plugins_hear(name(TRIGGERS, kind).unwrap_or(trigger_name), args);
         }
+        self.fire_actions(kind, trigger_name, category, source, args, matches)
+    }
+
+    /// Local triggers can dispatch straight to matching actions without publishing
+    /// the event to extensions, chat or the general event recorder.
+    pub(crate) fn fire_actions(
+        self: &Rc<Self>,
+        kind: u32,
+        trigger_name: &str,
+        category: &str,
+        source: &str,
+        args: &Obj,
+        matches: impl Fn(&Obj) -> bool,
+    ) -> usize {
         let hits: Vec<(String, String)> = {
             let c = self.cfg.borrow();
             c.actions

@@ -1,4 +1,6 @@
 {
+  "face.search": "Find an effect",
+  "face.empty": "No matching effects",
   "face.title": "Face filters",
   "face.camera": "OBS camera",
   "face.privacy": "Tracking stays in OBS. No images or face points are saved or sent.",

@@ -13,6 +13,19 @@ static ICONS: Pack = Pack(include_bytes!("../../assets/icons.pack"));
 
 /// The badges and logos the app is built with, by the path the window loads them from.
 const BUNDLED: &[(&str, &[u8])] = &[
+    ("faces/midnight.png", include_bytes!("../../assets/faces/midnight.png")),
+    ("faces/royal.png", include_bytes!("../../assets/faces/royal.png")),
+    ("faces/kitten.png", include_bytes!("../../assets/faces/kitten.png")),
+    ("faces/halo.png", include_bytes!("../../assets/faces/halo.png")),
+    ("faces/rouge.png", include_bytes!("../../assets/faces/rouge.png")),
+    ("faces/freckles.png", include_bytes!("../../assets/faces/freckles.png")),
+    ("faces/magnify.png", include_bytes!("../../assets/faces/magnify.png")),
+    ("faces/bubble.png", include_bytes!("../../assets/faces/bubble.png")),
+    ("faces/pinch.png", include_bytes!("../../assets/faces/pinch.png")),
+    ("faces/love.png", include_bytes!("../../assets/faces/love.png")),
+    ("faces/twinkle.png", include_bytes!("../../assets/faces/twinkle.png")),
+    ("faces/flame.png", include_bytes!("../../assets/faces/flame.png")),
+    ("faces/rainbow.png", include_bytes!("../../assets/faces/rainbow.png")),
     ("styles/poster.png", include_bytes!("../../assets/styles/poster.png")),
     ("styles/comic.png", include_bytes!("../../assets/styles/comic.png")),
     ("styles/arcade.png", include_bytes!("../../assets/styles/arcade.png")),

@@ -11,10 +11,22 @@ use serde_json::{json, Value};
 use std::{cell::RefCell, rc::Rc};
 
 pub const VENDOR: &str = "streamerz-face";
-pub const PRESETS: &[&str] = &[
+// Only the synthetic reference pictures can appear in MCP or the gallery.
+macro_rules! gallery {
+    ($($id:literal),+ $(,)?) => {
+        pub const PRESETS: &[&str] = &[$($id),+];
+        fn preview(id: &str) -> Option<&'static [u8]> {
+            match id {
+                $($id => Some(include_bytes!(concat!("../../assets/faces/", $id, ".png")))),+,
+                _ => None,
+            }
+        }
+    };
+}
+gallery!(
     "midnight", "royal", "kitten", "halo", "rouge", "freckles", "magnify", "bubble", "pinch", "love", "twinkle",
-    "flame", "rainbow",
-];
+    "flame", "rainbow"
+);
 pub const TRIGGERS: &[(&str, u32, &str)] = &[
     ("mouth", 99774, "ObsMouthOpen"),
     ("brows", 99775, "ObsBrowsRaised"),
@@ -29,14 +41,20 @@ pub fn event(engine: &Rc<Engine>, connection: &str, name: &str, data: &Value) {
         return;
     };
     let Some(source) = data["source"].as_str() else { return };
-    if !engine.uses_trigger(code) {
+    if !engine.uses_trigger(code)
+        || !engine.uses("obs")
+        || !engine.config().obs.connections.iter().any(|c| {
+            let info = crate::obs::ObsConnInfo::from_obj(c);
+            info.id == connection && is_local(&info.host)
+        })
+    {
         return;
     }
     let args = Obj::from_iter([
         ("connectionId".into(), connection.into()),
         ("sourceName".into(), source.into()),
     ]);
-    engine.fire(code, title, "OBS Studio", "obs", &args, |t| {
+    engine.fire_actions(code, title, "OBS Studio", "obs", &args, |t| {
         [("connectionId", connection), ("sourceName", source)]
             .into_iter()
             .all(|(k, v)| t.get(k).and_then(Value::as_str).is_none_or(|s| s.is_empty() || s == v))
@@ -50,6 +68,10 @@ fn events(engine: &Engine) -> u32 {
         .fold(0, |bits, (i, t)| bits | (u32::from(engine.uses_trigger(t.1)) << i))
 }
 
+fn is_local(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
 fn local(engine: &Engine, req: &Value) -> Result<(Rc<dyn ObsPort>, String), String> {
     let port = engine.obs().filter(|_| engine.uses("obs")).ok_or(tr("face.connect"))?;
     let selected = req["connectionId"].as_str().unwrap_or("");
@@ -59,11 +81,7 @@ fn local(engine: &Engine, req: &Value) -> Result<(Rc<dyn ObsPort>, String), Stri
         .connections
         .iter()
         .map(crate::obs::ObsConnInfo::from_obj)
-        .find(|c| {
-            (selected.is_empty() || selected == c.id)
-                && matches!(c.host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
-                && port.is_connected(Some(&c.id))
-        })
+        .find(|c| (selected.is_empty() || selected == c.id) && is_local(&c.host) && port.is_connected(Some(&c.id)))
         .ok_or(tr("face.connect"))?
         .id;
     Ok((port, id))
@@ -178,6 +196,13 @@ async fn call(port: &dyn ObsPort, id: &str, data: Value) -> Result<Value, String
 
 pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     if req["op"] == "gallery" {
+        use base64::Engine as _;
+        if let Some(preset) = req["preset"].as_str() {
+            let bytes = preview(preset).ok_or(tr("face.invalid"))?;
+            return Ok(json!({"preset":preset,"synthetic":true,
+                "inlineImage":{"mimeType":"image/png","width":112,"height":112,
+                    "data":base64::engine::general_purpose::STANDARD.encode(bytes)}}));
+        }
         return Ok(json!({"presets":PRESETS}));
     }
     if req["op"] == "install" {
@@ -235,21 +260,39 @@ pub fn form() -> Result<Value, String> {
         item,
         vec![tr("face.privacy").into()],
     );
+    let choices = |items: &Value| {
+        Value::Array(
+            items
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|name| json!({"id":name,"label":name}))
+                .collect(),
+        )
+    };
     for f in form["fields"].as_array_mut().unwrap() {
         let key = f["key"].as_str().unwrap_or_default().to_owned();
         f["label"] = tr(FIELDS.iter().find(|f| f.0 == key).unwrap().1).into();
         match key.as_str() {
-            "source" => f["choices"] = found["cameras"].clone(),
+            "source" => {
+                f["choices"] = choices(&found["cameras"]);
+                f["strict"] = true.into();
+                f["allowEmpty"] = false.into();
+            }
             "picture" | "point" => {
                 f["showIf"] = json!({"field":1,"equals":["picture"]});
                 if key == "picture" {
-                    f["choices"] = found["pictures"].clone();
+                    f["choices"] = choices(&found["pictures"]);
+                    f["strict"] = true.into();
+                    f["allowEmpty"] = false.into();
                 }
             }
             "preset" => {
+                f["gallery"] =
+                    json!({"required":true,"icon":"camera","search":tr("face.search"),"empty":tr("face.empty")});
                 f["choices"] = json!(PRESETS
                     .iter()
-                    .map(|p| json!({"id":p,"label":crate::i18n::lookup(&format!("face.{p}")).unwrap_or(p)}))
+                    .map(|p| json!({"id":p,"picture":format!("faces/{p}.png"),"label":crate::i18n::lookup(&format!("face.{p}")).unwrap_or(p)}))
                     .collect::<Vec<_>>());
                 if found["pictures"][0].is_string() {
                     f["choices"]
@@ -419,6 +462,13 @@ mod tests {
         let logged = run(async move {
             let _ = section();
             request(&e, &json!({"op":"gallery"})).await.unwrap();
+            for preset in PRESETS {
+                let shot = request(&e, &json!({"op":"gallery","preset":preset})).await.unwrap();
+                assert_eq!(shot["synthetic"], true);
+                assert_eq!(shot["inlineImage"]["mimeType"], "image/png");
+                assert!(shot["inlineImage"]["data"].as_str().unwrap().starts_with("iVBOR"));
+            }
+            assert!(request(&e, &json!({"op":"gallery","preset":"picture"})).await.is_err());
             assert!(request(&e, &json!({"op":"list","connectionId":"remote"}))
                 .await
                 .is_err());
@@ -432,6 +482,7 @@ mod tests {
                 json!({"op":"set","source":"Lens","preset":"kitten","events":4})
             );
             let before = serde_json::to_value(&*e.config()).unwrap();
+            event(&e, "remote", "smile", &json!({"source":"Lens"}));
             event(&e, "local", "smile", &json!({"source":"Other"}));
             event(&e, "local", "blink", &json!({"source":"Lens"}));
             event(&e, "local", "smile", &json!({"source":"Lens","landmarks":"private"}));
@@ -442,6 +493,19 @@ mod tests {
             assert_eq!(port.seen.borrow().len(), 2);
         });
         assert_eq!(logged, ["T Lens"]);
+    }
+
+    #[test]
+    fn form_uses_the_camera_and_synthetic_gallery() {
+        DISCOVERY.with_borrow_mut(|found| *found = json!({"cameras":["Lens","Second"],"pictures":["Photo"]}));
+        let model = form().unwrap();
+        let fields = &model["fields"];
+        assert_eq!(fields[0]["choices"][1]["id"], "Second");
+        assert_eq!(fields[0]["value"], "Lens");
+        assert_eq!(fields[1]["gallery"]["required"], true);
+        assert_eq!(fields[1]["choices"][0]["picture"], "faces/midnight.png");
+        assert_eq!(fields[2]["choices"][0]["id"], "Photo");
+        DISCOVERY.with_borrow_mut(|found| *found = Value::Null);
     }
 
     #[test]

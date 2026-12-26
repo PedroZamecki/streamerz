@@ -335,4 +335,4 @@ OBS. If a reply goes missing, use status before deciding what to do. Never repla
 Sub-actions 99770 to 99773 set, remove, cycle or time an effect. Triggers 99774 to 99779
 are mouth open, eyebrows raised, smile, blink, found and lost. The module requests no
 events by default. There is no camera screenshot, score or face coordinate in this tool.
-The rendering test uses synthetic inputs while the tracking backend is pending.
+For a picture, pass a single built-in preset to `gallery`. It returns a synthetic example, even offline.

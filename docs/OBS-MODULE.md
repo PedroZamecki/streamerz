@@ -166,10 +166,10 @@ directly. OBS shares one set of profiler switches. Avoid opening or closing
 another profiler during the one-second sample. A dropped request automatically
 stops sampling on the first OBS video tick after four seconds.
 
-## Face filters (development)
+## Face filters (1.17.0)
 
 The camera filter lives in its own optional OBS plugin, `streamerz-face`. Its inference
-backend is pending. A build without one says so before reading any camera. The ordinary
+backend runs locally. A build without one says so before reading any camera. The ordinary
 module never loads it. Choosing **Install** in **Settings > Add-ons > Face filters** asks
 in the window before downloading the filter. It uses the OBS release signature and its
 own plugin folder. Close OBS before approving the file change. Restart OBS when ready.
@@ -185,4 +185,4 @@ Camera frames, landmark positions and expression scores stay in OBS memory. OBS 
 stream or record the filtered picture as usual. Enabled action triggers request only the
 corresponding edges and camera name when applying a preset. Apply again after changing
 triggers. The selection lasts for this OBS session, or until its time ends or it is removed.
-No gallery preview should ever use a camera screenshot.
+Previews use only the synthetic test head, including in MCP.

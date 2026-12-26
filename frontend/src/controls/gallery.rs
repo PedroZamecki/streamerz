@@ -135,7 +135,7 @@ impl Gallery {
 
     /// 1 when "any" leads the grid (no search narrowing it), else 0.
     fn any(&self, cx: &App) -> usize {
-        usize::from(self.search.read(cx).value().trim().is_empty())
+        usize::from(self.spec["required"] != true && self.search.read(cx).value().trim().is_empty())
     }
 
     /// Arrows move between the cells (Down from the search goes to the first, Up from the first row goes
@@ -251,6 +251,13 @@ impl Gallery {
     }
 
     fn picture(&self, url: &str, size: f32, cx: &App) -> AnyElement {
+        if url.starts_with("faces/") {
+            return img(SharedString::from(url.to_owned()))
+                .size(px(size))
+                .flex_shrink_0()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element();
+        }
         match self.images.get(url) {
             Some(file) => img(file.clone())
                 .size(px(size))

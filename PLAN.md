@@ -390,7 +390,7 @@ For every item:
 
 ## Open items
 
-### Optional OBS face filters
+### Optional OBS face filters (1.17.0)
 
 - [ ] Finish the separate, opt-in camera filter on Windows and Linux. Keep inference inside OBS,
   off when hidden and separate from the normal module. Use only a local camera input already
