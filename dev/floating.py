@@ -59,33 +59,42 @@ def display(kind, renderer="pixman"):
                 wait(lambda: Path(f"/tmp/.X11-unix/X{number}").exists())
                 assert compositor.poll() is None
                 env["DISPLAY"] = f":{number}"
+            env["STREAMERZ_DISPLAY_PID"] = str(compositor.pid)
             yield env
         finally:
             stop(compositor)
 
 
 class Surface:
-    def __init__(self, binary, env, proof=False):
+    def __init__(self, binary, env, proof=False, log=None):
         self.frames = []
+        # What each frame said of itself, and the settings sent last.
+        self.said = []
         self.events = []
+        self.settings = {}
         self.app = sp.Popen([binary, "--floating-proof" if proof else "--floating-chat"],
-                            stdin=sp.PIPE, stdout=sp.PIPE, text=True, env=env)
+                            stdin=sp.PIPE, stdout=sp.PIPE, stderr=log, text=True, env=env)
 
         def collect():
             for line in self.app.stdout:
                 event = json.loads(line)
                 if "frame" in event:
+                    self.said.append(event)
                     self.frames.append(time.monotonic())
                 else:
                     self.events.append(event)
         threading.Thread(target=collect, daemon=True).start()
 
     def send(self, **fields):
+        self.settings = fields.get("settings", self.settings)
         self.app.stdin.write(json.dumps(fields) + "\n")
         self.app.stdin.flush()
 
     def close(self):
-        self.app.stdin.close()
+        try:
+            self.app.stdin.close()
+        except BrokenPipeError:
+            pass
         stop(self.app)
 
 
