@@ -16,6 +16,27 @@
       {"run":"hide"},
       {"request":{"request":"StreamerzFloatingChat","op":"set","settings":{"width":1}},"reply":{"status":"error"}}
     ],
-    "expect":{"config":{"window":{"floatingChat":{"enabled":false,"locked":false,"look":"compact","width":400}}},"log":["chat lock"],"calls":[]}
+    "expect":{"config":{"window":{"floatingWindows":[{"id":"chat","enabled":false,"locked":false,"look":"compact","width":400}]}},"log":["chat lock"],"calls":[]}
+  },
+  {
+    "name": "actions control a floating window by its name",
+    "actions": [
+      {"name":"start", "triggers":[{"type":101}], "subActions":[
+        {"type":99886,"window":"Gifts","operation":"set","value":"{\"width\":500}"},
+        {"type":99886,"window":"Gifts","operation":"lock"}]},
+      {"name":"changed", "triggers":[{"type":99886,"window":"Gifts"}], "subActions":[
+        {"type":1020,"message":"window %floatingWindowName% %floatingWindowLocked%","logLevel":2}]},
+      {"name":"other", "triggers":[{"type":99886,"window":"Goal"}], "subActions":[
+        {"type":1020,"message":"wrong window","logLevel":2}]}
+    ],
+    "steps":[
+      {"request":{"request":"StreamerzFloatingChat","op":"new","name":"Gifts","settings":{"content":"events","kinds":"gift"}},"reply":{"name":"Gifts"}},
+      {"fire":101,"args":{"user":"Sam"},"ran":1},
+      {"request":{"request":"StreamerzFloatingChat","window":"Gifts"},"reply":{"settings":{"locked":true,"width":500,"kinds":"gift"}}},
+      {"request":{"request":"StreamerzFloatingChat","op":"unlock","window":"Gifts"},"reply":{"settings":{"locked":false}}},
+      {"request":{"request":"StreamerzFloatingChat","op":"hide","window":"Gifts"},"reply":{"settings":{"enabled":false}}},
+      {"request":{"request":"StreamerzFloatingChat","op":"show","window":"Nobody"},"reply":{"status":"error"}}
+    ],
+    "expect":{"config":{"window":{"floatingWindows":[{"name":"Gifts","content":"events","enabled":false,"width":500}]}},"log":["window Gifts False"],"calls":[]}
   }
 ]

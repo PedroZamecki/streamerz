@@ -37,8 +37,7 @@ pub fn model(e: &Engine) -> Value {
                 "starting"
             };
             json!({"id":s.id,"name":s.title(),"enabled":true,"cells":[s.title(),label(&s.content),label(state),
-            format!("{} x {}",s.width,s.height),s.screen],"can":{"show":!s.enabled,"hide":s.enabled,
-            "lock":!s.locked,"unlock":s.locked}})
+            format!("{} x {}",s.width,s.height),if s.screen.is_empty(){tr("floating.auto")}else{&s.screen}],"can":{"reload":s.enabled && s.web()}})
         })
         .collect();
     let mut actions = vec![
@@ -56,23 +55,14 @@ pub fn model(e: &Engine) -> Value {
     }
     for (id, key, icon) in [
         ("configure", "btn.edit", "pencil"),
-        ("rename", "btn.rename", "type"),
         ("duplicate", "btn.duplicate", "copy"),
     ] {
         let mut a = button(id, key, icon, true);
         a["form"] = format!("floating:{id}:").into();
         actions.push(a);
     }
-    for (id, key, icon) in [
-        ("show", "windows.show", "eye"),
-        ("hide", "windows.hide", "eye-off"),
-        ("lock", "floating.lock", "lock"),
-        ("unlock", "windows.unlock", "lock-open"),
-    ] {
-        let mut a = button(id, key, icon, true);
-        a["hideDisabled"] = true.into();
-        actions.push(a);
-    }
+    actions.push(button("toggle", "windows.toggle", "eye", true));
+    actions.push(button("toggleLock", "windows.toggle_lock", "lock", true));
     actions.push(button("reload", "windows.reload", "refresh-cw", true));
     actions.push(button("center", "floating.center", "crosshair", true));
     actions.push(danger(confirm(
@@ -101,34 +91,247 @@ pub fn model(e: &Engine) -> Value {
 pub fn act(e: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String> {
     let op = match action {
         "remove" => "delete",
-        "show" | "hide" | "lock" | "unlock" | "reload" | "center" | "lockAll" | "hideAll" | "centerAll" => action,
+        "toggle" | "toggleLock" | "reload" | "center" | "lockAll" | "hideAll" | "centerAll" => action,
         _ => return Err(tr("floating.invalid").into()),
     };
     request(e, &json!({"op":op,"window":id}))?;
     Ok(json!({"accepted":true}))
 }
 
-fn field(key: &str, value: &Value) -> Value {
-    let (kind, value) = match value {
-        Value::Bool(_) => ("bool", value.clone()),
-        Value::String(_) => (
-            if matches!(key, "template" | "css" | "script") {
-                "multi"
-            } else {
-                "text"
-            },
-            value.clone(),
-        ),
-        Value::Object(_) => ("multi", serde_json::to_string_pretty(value).unwrap_or_default().into()),
-        _ => ("text", value.to_string().into()),
-    };
-    json!({"key":key,"label":if matches!(key,"hidden"|"locked"|"events"){crate::i18n::lookup(&format!("floating.{key}")).unwrap_or_default()}else{label(key)},"value":value,"widget":{"kind":kind}})
+/// What a window can show, with every other choice of the form behind it.
+const CHAT_ONLY: &[u8] = &[0];
+const LINES: &[u8] = &[0, 1];
+const WRITTEN: &[u8] = &[0, 1, 2];
+const PAGES: &[u8] = &[3, 4];
+const ANY: &[u8] = &[];
+const ALERTS: &[&str] = &[
+    "follow",
+    "sub",
+    "resub",
+    "giftsub",
+    "giftbomb",
+    "cheer",
+    "raid",
+    "superchat",
+    "member",
+    "gift",
+    "share",
+    "reward",
+    "donation",
+];
+const ROLES: &[&str] = &["moderator", "subscriber", "vip"];
+
+/// A setting's name. Some words also say what a window is doing in the list, and mean something else here.
+fn called(key: &str) -> &'static str {
+    match key {
+        "locked" => tr("floating.locked"),
+        "hidden" => tr("floating.hidden"),
+        "events" => tr("floating.events"),
+        _ => label(key),
+    }
 }
 
-fn pick(key: &str, chosen: &str, options: &[&str]) -> Value {
-    let names = options.iter().map(|s| label(s)).collect::<Vec<_>>();
-    json!({"key":key,"label":label(key),"value":options.iter().position(|s|*s==chosen).unwrap_or(0),
-    "values":options,"widget":{"kind":"pick","options":names}})
+struct Form {
+    fields: Vec<Value>,
+}
+
+impl Form {
+    fn add(&mut self, key: &str, label: &str, value: Value, widget: Value, shows: &[u8]) -> &mut Value {
+        let mut field = json!({"key":key,"label":label,"value":value,"widget":widget});
+        if !shows.is_empty() {
+            field["showIf"] = json!({"field":1,"equals":shows});
+        }
+        self.fields.push(field);
+        self.fields.last_mut().unwrap()
+    }
+    fn text(&mut self, key: &str, item: &Value, hint: &str, shows: &[u8]) {
+        self.add(key, called(key), item[key].clone(), json!({"kind":"text"}), shows)["placeholder"] = hint.into();
+    }
+    fn multi(&mut self, key: &str, name: &str, value: Value, hint: &str, shows: &[u8]) {
+        self.add(key, name, value, json!({"kind":"multi"}), shows)["placeholder"] = hint.into();
+    }
+    fn toggle(&mut self, key: &str, item: &Value, shows: &[u8]) -> &mut Value {
+        self.add(key, called(key), item[key].clone(), json!({"kind":"bool"}), shows)
+    }
+    fn slider(&mut self, key: &str, item: &Value, (min, max, step): (u32, u32, u32), suffix: &str, shows: &[u8]) {
+        let widget = json!({"kind":"slider","min":min,"max":max,"step":step,"suffix":suffix});
+        self.add(key, called(key), item[key].clone(), widget, shows);
+    }
+    /// A list whose choices stand for `values`.
+    fn pick(&mut self, key: &str, item: &Value, values: Vec<Value>, names: Vec<String>, shows: &[u8]) -> &mut Value {
+        let at = values.iter().position(|v| *v == item[key]).unwrap_or(0);
+        let field = self.add(
+            key,
+            called(key),
+            at.into(),
+            json!({"kind":"pick","options":names}),
+            shows,
+        );
+        field["values"] = values.into();
+        field
+    }
+    /// Boxes to tick for a list kept as words with commas. What it holds besides them stays.
+    fn checks(&mut self, key: &str, item: &Value, options: &[&str], shows: &[u8]) {
+        let had: Vec<&str> = entries(item[key].as_str().unwrap_or_default()).collect();
+        let all: Vec<Value> = options
+            .iter()
+            .chain(had.iter().filter(|h| !options.contains(h)))
+            .map(|id| json!({"id":id,"label":crate::i18n::lookup(&format!("windows.kind.{id}")).unwrap_or(id)}))
+            .collect();
+        self.add(
+            key,
+            called(key),
+            json!(had),
+            json!({"kind":"checks","options":all}),
+            shows,
+        )["tip"] = tr("windows.any").into();
+    }
+    /// The next field starts a part of the form that opens with a press.
+    fn part(&mut self, from: usize, title: &str) {
+        if let Some(field) = self.fields.get_mut(from) {
+            field["section"] = title.into();
+            field["collapsed"] = true.into();
+        }
+    }
+}
+
+fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
+    let mut f = Form { fields: vec![] };
+    f.text("name", item, "", ANY);
+    let kinds: &[&str] = if s.id == CHAT && !fresh { &CONTENT[..1] } else { CONTENT };
+    let names = kinds.iter().map(|k| label(k).to_owned()).collect();
+    f.pick("content", item, kinds.iter().map(|k| json!(k)).collect(), names, ANY);
+    f.text("url", item, "https://", &[3]);
+    {
+        let config = e.config();
+        let mut pages: Vec<String> = crate::overlays::list(&config)
+            .into_iter()
+            .map(|(group, _)| group)
+            .collect();
+        pages.dedup();
+        if !s.overlay.is_empty() && !pages.contains(&s.overlay) {
+            pages.push(s.overlay.clone());
+        }
+        let picked = item["overlay"].clone();
+        let field = f.add("overlay", called("overlay"), picked, json!({"kind":"text"}), &[4]);
+        field["choices"] = pages.iter().map(|name| json!({"id":name,"label":name})).collect();
+        field["strict"] = true.into();
+    }
+    f.multi(
+        "template",
+        label("text"),
+        item["template"].clone(),
+        tr("windows.globals"),
+        &[2],
+    );
+    f.checks("kinds", item, ALERTS, &[1]);
+    f.toggle("transparent", item, PAGES);
+    f.toggle("muted", item, PAGES);
+    f.slider("zoom", item, (25, 400, 5), "%", PAGES);
+    // A page is shown as it is, and only a panel starts see-through.
+    let mut solid = item.clone();
+    if !s.web() {
+        solid["opacity"] = 100.into();
+    }
+    f.slider("opacity", &solid, (10, 100, 5), "%", PAGES);
+
+    let from = f.fields.len();
+    for platform in crate::engine::PLATFORMS {
+        let name = crate::engine::platform_name(platform);
+        f.add(platform, name, item[platform].clone(), json!({"kind":"bool"}), LINES);
+    }
+    f.toggle("events", item, CHAT_ONLY);
+    f.toggle("hideCommands", item, CHAT_ONLY);
+    f.toggle("hideBots", item, CHAT_ONLY);
+    f.checks("roles", item, ROLES, CHAT_ONLY);
+    let commas = tr("floating.commas");
+    f.text("users", item, commas, LINES);
+    f.text("hidden", item, commas, LINES);
+    f.text("words", item, tr("windows.commas"), LINES);
+    f.part(from, tr("windows.filters"));
+
+    let from = f.fields.len();
+    let looks = ["default", "compact", "bubble"];
+    let names = looks.iter().map(|k| label(k).to_owned()).collect();
+    f.pick("look", item, looks.iter().map(|k| json!(k)).collect(), names, LINES);
+    let font = json!({"kind":"font"});
+    f.add("font", called("font"), item["font"].clone(), font, WRITTEN);
+    f.slider("textSize", item, (10, 40, 1), "px", WRITTEN);
+    f.slider("spacing", item, (0, 64, 1), "px", WRITTEN);
+    for key in ["foreground", "background"] {
+        f.add(key, called(key), item[key].clone(), json!({"kind":"color"}), WRITTEN);
+    }
+    f.slider("opacity", item, (0, 100, 5), "%", WRITTEN);
+    f.slider("seconds", item, (1, 300, 1), "s", LINES);
+    for key in ["fade", "newestFirst", "timestamps", "badges", "avatars"] {
+        f.toggle(key, item, LINES);
+    }
+    f.part(from, tr("floating.style"));
+
+    let from = f.fields.len();
+    if !fresh {
+        f.toggle("enabled", item, ANY);
+    }
+    f.toggle("locked", item, ANY)["tip"] = tr("floating.pass").into();
+    if cfg!(windows) {
+        f.toggle("excludeCapture", item, ANY)["tip"] = tr("floating.capture").into();
+    }
+    let screens = options::screens(e, s);
+    let mut names = screens.clone();
+    names[0] = tr("floating.auto").into();
+    f.pick(
+        "screen",
+        item,
+        screens.into_iter().map(Value::from).collect(),
+        names,
+        ANY,
+    );
+    f.slider("width", item, (160, 1600, 10), "px", ANY);
+    f.slider("height", item, (80, 1600, 10), "px", ANY);
+    let keys = crate::hotkeys::keys();
+    let codes = std::iter::once(json!(0))
+        .chain(keys.iter().map(|k| json!(k.code)))
+        .collect();
+    let names = std::iter::once(tr("floating.off").to_owned())
+        .chain(keys.iter().map(|k| k.name.clone()))
+        .collect();
+    f.pick("keyCode", item, codes, names, ANY);
+    let code = if s.key_code == 0 { 120 } else { s.key_code };
+    let masks = options::MASKS.iter().map(|m| json!(m)).collect();
+    // Without a key it says the modifiers alone.
+    let names = options::MASKS
+        .map(|mask| {
+            let full = crate::hotkeys::label(code, mask);
+            match full.rsplit_once('+') {
+                Some((held, _)) => held.trim().to_owned(),
+                None => tr("floating.off").to_owned(),
+            }
+        })
+        .into();
+    f.pick("modifierMask", item, masks, names, ANY);
+    f.part(from, tr("floating.place"));
+
+    let from = f.fields.len();
+    f.slider("reloadSeconds", item, (0, 3600, 5), "s", PAGES);
+    f.multi("css", label("css"), item["css"].clone(), "", PAGES);
+    f.multi(
+        "script",
+        label("script"),
+        item["script"].clone(),
+        tr("windows.trust"),
+        PAGES,
+    );
+    f.multi(
+        "template",
+        label("template"),
+        item["template"].clone(),
+        tr("windows.line_hint"),
+        LINES,
+    );
+    let rules = serde_json::to_string_pretty(&item["rules"]).unwrap_or_default();
+    f.multi("rules", label("rules"), rules.into(), "", LINES);
+    f.part(from, tr("windows.advanced"));
+    f.fields
 }
 
 pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
@@ -155,119 +358,21 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     }
     let mut item = json!(s);
     item.as_object_mut().unwrap().remove("id");
-    let mut fields = vec![field("name", &item["name"])];
-    let short = matches!(op, "rename" | "duplicate");
-    if short {
-        item = json!({"name":s.name});
-    } else {
-        let kinds = if id == CHAT { &CONTENT[..1] } else { CONTENT };
-        fields.push(pick("content", &s.content, kinds));
-        for key in [
-            "template",
-            "kinds",
-            "users",
-            "roles",
-            "words",
-            "rules",
-            "url",
-            "overlay",
-            "css",
-            "script",
-            "zoom",
-            "muted",
-            "transparent",
-            "reloadSeconds",
-            "enabled",
-            "locked",
-            "screen",
-            "x",
-            "y",
-            "width",
-            "height",
-            "opacity",
-            "look",
-            "textSize",
-            "font",
-            "foreground",
-            "background",
-            "spacing",
-            "seconds",
-            "fade",
-            "newestFirst",
-            "timestamps",
-            "badges",
-            "avatars",
-            "twitch",
-            "youtube",
-            "kick",
-            "tiktok",
-            "events",
-            "hideCommands",
-            "hideBots",
-            "hidden",
-            "keyCode",
-            "modifierMask",
-            "excludeCapture",
-        ] {
-            if key == "excludeCapture" && !cfg!(windows) {
-                item.as_object_mut().unwrap().remove(key);
-                continue;
-            }
-            let mut f = match key {
-                "look" => pick(key, &s.look, &["default", "compact", "bubble"]),
-                _ => field(key, &item[key]),
-            };
-            match key {
-                "url" => f["showIf"] = json!({"field":1,"equals":3}),
-                "overlay" => f["showIf"] = json!({"field":1,"equals":4}),
-                "css" | "script" | "zoom" | "muted" | "transparent" | "reloadSeconds" => {
-                    f["showIf"] = json!({"field":1,"equals":[3,4]})
-                }
-                "template" | "font" | "textSize" | "foreground" | "background" | "spacing" => {
-                    f["showIf"] = json!({"field":1,"equals":[0,1,2]})
-                }
-                _ => (),
-            }
-            if matches!(
-                key,
-                "kinds"
-                    | "users"
-                    | "roles"
-                    | "words"
-                    | "rules"
-                    | "seconds"
-                    | "fade"
-                    | "newestFirst"
-                    | "timestamps"
-                    | "badges"
-                    | "avatars"
-                    | "twitch"
-                    | "youtube"
-                    | "kick"
-                    | "tiktok"
-                    | "events"
-                    | "hideCommands"
-                    | "hideBots"
-                    | "hidden"
-            ) {
-                f["showIf"] = json!({"field":1,"equals":[0,1]});
-            }
-            if matches!(key, "enabled" | "look" | "twitch" | "keyCode") {
-                f["section"] = tr(match key {
-                    "enabled" => "floating.place",
-                    "look" => "floating.style",
-                    "twitch" => "floating.messages",
-                    _ => "floating.keyCode",
-                })
-                .into();
-                f["collapsed"] = true.into();
-            }
-            fields.push(f);
-        }
+    if !cfg!(windows) {
+        item.as_object_mut().unwrap().remove("excludeCapture");
     }
+    let short = matches!(op, "rename" | "duplicate");
+    let fields = if short {
+        item = json!({"name":s.name});
+        let mut f = Form { fields: vec![] };
+        f.text("name", &item, "", ANY);
+        f.fields
+    } else {
+        form(e, &s, &item, op == "new")
+    };
     if req["request"] == "StreamerzEntityForm" {
         return Ok(
-            json!({"kind":kind,"title":tr("windows.title"),"hint":if short{""}else{tr("windows.hint")},"focusField":0,
+            json!({"kind":kind,"title":tr(if op=="new"{"windows.new"}else{"windows.one"}),"focusField":0,
             "fields":fields,"new":item,"item":item,"json":!short}),
         );
     }
@@ -293,7 +398,16 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
                     .get(v.as_u64().ok_or_else(bad)? as usize)
                     .ok_or_else(bad)?
                     .clone()
-            } else if item[key].is_number() || key == "rules" {
+            } else if let Some(ticked) = v.as_array() {
+                ticked
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    .into()
+            } else if let Some(number) = v.as_f64() {
+                (number.round() as u64).into()
+            } else if key == "rules" {
                 serde_json::from_str(v.as_str().ok_or_else(bad)?).map_err(|err| err.to_string())?
             } else {
                 v.clone()
@@ -324,13 +438,20 @@ mod tests {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         run(async {
             let e = engine(json!({"actions":[]}));
+            let form = entity(&e, &json!({"request":"StreamerzEntityForm","kind":"floating:new"})).unwrap();
+            let kinds = form["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|f| f["key"] == "kinds")
+                .unwrap();
             let save = json!({"request":"StreamerzEditEntity","kind":"floating:new","changes":[
-                {"field":0,"value":"Gifts"},{"field":1,"value":1},{"field":3,"value":"gift"}
+                {"field":0,"value":"Gifts"},{"field":1,"value":1},{"field":kinds,"value":["gift","raid"]}
             ]});
             let id = entity(&e, &save).unwrap()["saved"].as_str().unwrap().to_owned();
             let rows = model(&e);
             assert_eq!(rows["rows"][0]["id"], id);
-            assert_eq!(selected(&e, &id).unwrap().kinds, "gift");
+            assert_eq!(selected(&e, &id).unwrap().kinds, "gift,raid");
             let kind = format!("floating:configure:{id}");
             let form = entity(&e, &json!({"request":"StreamerzEntityForm","kind":kind})).unwrap();
             for field in form["fields"].as_array().unwrap() {

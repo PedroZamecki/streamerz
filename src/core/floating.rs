@@ -19,7 +19,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     time::timeout,
 };
-use windows::{apply, selected, CHAT};
+use windows::{apply, entries, selected, CHAT};
 pub use windows::{control, request, windows};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

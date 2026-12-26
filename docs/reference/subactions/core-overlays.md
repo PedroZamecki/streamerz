@@ -126,3 +126,25 @@ Set `look` to `default`, `compact` or `bubble`. This does not fire Floating Chat
 ### Arguments
 
 None set.
+
+## Control Floating Window
+
+- Kind: sub-action
+- Code: 99886
+- Type: StreamerzFloatingWindow
+- Category: Core/Overlays
+
+Shows, hides, locks, moves or changes one of your floating windows (the Floating page). This does not fire Floating
+Window Changed.
+
+### Fields
+
+| Field | Key | What it holds |
+| --- | --- | --- |
+| Name | `window` | The window's name or id. |
+| Operation | `operation` | `show`, `hide`, `toggle`, `lock`, `unlock`, `toggleLock`, `center`, `set`, `load` or `reload`. |
+| Value | `value` | For `set`, the settings to change as JSON, like `{"width": 500}`. For `load`, the address of a web page. |
+
+### Arguments
+
+None set.

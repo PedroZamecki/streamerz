@@ -2,24 +2,25 @@
 use super::*;
 use crate::core::sections::{button, choice, row, section, switch};
 const LOOKS: [&str; 3] = ["default", "compact", "bubble"];
-const MASKS: [i64; 16] = [3, 10, 9, 11, 2, 8, 1, 0, 4, 5, 6, 7, 12, 13, 14, 15];
+pub(super) const MASKS: [i64; 16] = [3, 10, 9, 11, 2, 8, 1, 0, 4, 5, 6, 7, 12, 13, 14, 15];
 
-fn screens(e: &Engine) -> Vec<String> {
+/// The screens a window can go on, with the system's pick (empty) first and the one it wants kept.
+pub(super) fn screens(e: &Engine, s: &Settings) -> Vec<String> {
     let mut screens = vec![String::new()];
-    if let Some(live) = e.floating.borrow().get(CHAT) {
-        screens.extend(
-            live.info["screens"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|n| n.as_str())
-                .filter(|n| !n.is_empty())
-                .map(str::to_owned),
-        );
+    for live in e.floating.borrow().values() {
+        for name in live.info["screens"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !screens.iter().any(|had| had == name) {
+                screens.push(name.to_owned());
+            }
+        }
     }
-    let wanted = settings(e).screen;
-    if !screens.contains(&wanted) {
-        screens.push(wanted);
+    if !screens.contains(&s.screen) {
+        screens.push(s.screen.clone());
     }
     screens
 }
@@ -64,7 +65,7 @@ pub fn sections(e: &Engine) -> Vec<Value> {
     if !s.enabled {
         return groups;
     }
-    let mut names = screens(e);
+    let mut names = screens(e, &s);
     let selected = names.iter().position(|name| name == &s.screen).unwrap_or(0);
     names[0] = tr("floating.auto").into();
     let about = if cfg!(windows) {
@@ -131,7 +132,7 @@ pub fn set(e: &Rc<Engine>, key: &str, value: &Value) -> Result<Value, String> {
     let index = value.as_u64().map_or(usize::MAX, |n| n as usize);
     let bad = || tr("floating.invalid").to_owned();
     let v = match key {
-        "screen" => screens(e).get(index).ok_or_else(bad)?.clone().into(),
+        "screen" => screens(e, &settings(e)).get(index).ok_or_else(bad)?.clone().into(),
         "keyCode" if index == 0 => 0.into(),
         "keyCode" => crate::hotkeys::keys().get(index - 1).ok_or_else(bad)?.code.into(),
         "modifierMask" => (*MASKS.get(index).ok_or_else(bad)?).into(),

@@ -57,3 +57,29 @@ None.
 - `floatingChatVisible` tells whether the user has turned floating chat on.
 - `floatingChatLocked` tells whether clicks pass through.
 - `floatingChatLook` is default, compact or bubble.
+
+## Floating Window Changed
+
+- Kind: trigger
+- Code: 99886
+- Type: FloatingWindowChanged
+- Category: Core/Overlays
+
+### When
+
+Fires when a floating window's settings change on its page, from its own bar, a shortcut or a request.
+An action can change these without starting another action.
+
+### Fields
+
+| Field | Key | What it holds |
+| --- | --- | --- |
+| Name | `window` | The window's name or id. Empty means any. |
+
+### Arguments
+
+- `floatingWindowId` is the window's id. The original chat's is `chat`.
+- `floatingWindowName` is its name.
+- `floatingWindowVisible` tells whether it is on.
+- `floatingWindowLocked` tells whether clicks pass through.
+- `floatingWindowContent` is chat, events, text, web or overlay.

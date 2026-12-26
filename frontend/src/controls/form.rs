@@ -1230,6 +1230,14 @@ impl Render for Form {
             while index < self.fields.len() {
                 // A heading above the field that starts a part of the form.
                 if let Some(title) = self.model["fields"][index]["section"].as_str() {
+                    let end = (index + 1..self.fields.len())
+                        .find(|&at| self.model["fields"][at]["section"].is_string())
+                        .unwrap_or(self.fields.len());
+                    // A part with nothing to choose now has no heading either.
+                    if !(index..end).any(|at| self.shown(at, cx)) {
+                        index = end;
+                        continue;
+                    }
                     let collapsed = self.section_collapsed(index);
                     let heading = index;
                     body = body.child(

@@ -25,7 +25,7 @@ pub fn windows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Settings>, 
     Ok(all)
 }
 
-fn entries(list: &str) -> impl Iterator<Item = &str> {
+pub(super) fn entries(list: &str) -> impl Iterator<Item = &str> {
     list.split(',').map(str::trim).filter(|v| !v.is_empty())
 }
 
@@ -301,7 +301,10 @@ fn dispatch(e: &Rc<Engine>, req: &Value, notify: bool) -> Result<Value, String> 
                 new.x = new.x.saturating_add(24).min(65535);
                 new.y = new.y.saturating_add(24).min(65535);
             }
-            let next = new.patch(req.get("settings").filter(|v| !v.is_null()).unwrap_or(&json!({})))?;
+            let mut next = new.patch(req.get("settings").filter(|v| !v.is_null()).unwrap_or(&json!({})))?;
+            if op == "new" && next.web() && req["settings"]["opacity"].is_null() {
+                next.opacity = 100;
+            }
             store(e, &next)?;
             return Ok(report(e, &next));
         }

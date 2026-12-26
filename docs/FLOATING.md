@@ -32,3 +32,18 @@ To change a look for a reward, add **Floating Chat Look** to the action and pick
 See [Core / Overlays](reference/subactions/core-overlays.md) for the other actions and
 [Floating Chat Changed](reference/triggers/core-overlays.md) for its arguments.
 [The MCP tool](MCP.md#floating-chat) can also take a picture of just this window.
+
+## Windows of your own
+
+**Floating**, under Automation, has a window for anything else you want over the game. Press **New window**, name it and
+pick what it shows:
+
+- **Chat** or **Alerts**, with their own platforms, people, words and look. Tick only gifts for a gift window.
+- **Text** of yours. `~goal~` shows a saved global and follows it.
+- **Web page**: any address, with its zoom, your own CSS and a script. It starts signed out and forgets everything when
+  it closes. It has no camera, microphone or way into Streamerz, and it only shows: clicks don't reach the page.
+- **Streamerz overlay**: one of your overlays. The HTTP server has to be on.
+
+Web pages and overlays need Linux with WebKitGTK 4.1, Python 3, PyGObject and Pycairo for now, and about 220 MB each
+while they are open. Actions can control any window by name with
+[Control Floating Window](reference/subactions/core-overlays.md).
