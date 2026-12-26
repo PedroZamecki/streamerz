@@ -1,5 +1,6 @@
 //! Wayland: a surface on the overlay layer (Hyprland, Sway, KDE Plasma and others). It never takes the keyboard, and
-//! nor the pointer while locked. With no line to show there is no surface at all, so a fullscreen game goes back to
+//! nor the pointer while locked. That surface is one clear pixel stretched over the screen, and the chat is a part of
+//! it: a compositor may animate a surface that changes place (Hyprland does), which would trail behind the hand. With no line to show there is no surface at all, so a fullscreen game goes back to
 //! the screen by itself.
 use crate::paint::{pixels, Button, Frame};
 use crate::pixels::{Area, Canvas};
@@ -19,6 +20,8 @@ use wayland_client::{
         wl_seat::{self, WlSeat},
         wl_shm::{self, WlShm},
         wl_shm_pool::WlShmPool,
+        wl_subcompositor::WlSubcompositor,
+        wl_subsurface::WlSubsurface,
         wl_surface::WlSurface,
     },
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
@@ -36,6 +39,7 @@ use wayland_protocols::wp::{
         zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
         zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
     },
+    single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1,
     viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
 use wayland_protocols::xdg::xdg_output::zv1::client::{
@@ -74,7 +78,9 @@ struct State {
     outputs: Vec<Output>,
     shell: Option<ZwlrLayerShellV1>,
     compositor: Option<WlCompositor>,
+    parts: Option<WlSubcompositor>,
     shm: Option<WlShm>,
+    pixels: Option<WpSinglePixelBufferManagerV1>,
     fractions: Option<WpFractionalScaleManagerV1>,
     viewports: Option<WpViewporter>,
     shapes: Option<WpCursorShapeManagerV1>,
@@ -86,8 +92,8 @@ struct State {
     /// How far the pointer went in all: it isn't measured from the window, which moves under it.
     went: (f64, f64),
     moves: Vec<Move>,
-    /// The compositor said how large the surface may be: it can be drawn.
-    configured: bool,
+    /// The compositor said how large the screen's surface is: it can be drawn.
+    configured: Option<(i32, i32)>,
     closed: bool,
     screens_changed: bool,
     scale: Option<f32>,
@@ -97,10 +103,13 @@ struct State {
 
 delegate_noop!(State: ignore WlCompositor);
 delegate_noop!(State: ignore WlSurface);
+delegate_noop!(State: ignore WlSubcompositor);
+delegate_noop!(State: ignore WlSubsurface);
 delegate_noop!(State: ignore WlShm);
 delegate_noop!(State: ignore WlShmPool);
 delegate_noop!(State: ignore WlRegion);
 delegate_noop!(State: ignore ZwlrLayerShellV1);
+delegate_noop!(State: ignore WpSinglePixelBufferManagerV1);
 delegate_noop!(State: ignore WpFractionalScaleManagerV1);
 delegate_noop!(State: ignore WpViewporter);
 delegate_noop!(State: ignore WpViewport);
@@ -131,6 +140,7 @@ dispatch!(WlRegistry, (), |state, registry, event, _data, q| {
             version,
         } => match interface.as_str() {
             "wl_compositor" => state.compositor = Some(registry.bind(name, version.min(4), q, ())),
+            "wl_subcompositor" => state.parts = Some(registry.bind(name, 1, q, ())),
             "wl_shm" => state.shm = Some(registry.bind(name, 1, q, ())),
             "wl_seat" => {
                 registry.bind::<WlSeat, _, _>(name, version.min(5), q, ());
@@ -158,6 +168,7 @@ dispatch!(WlRegistry, (), |state, registry, event, _data, q| {
             }
             "zwlr_layer_shell_v1" => state.shell = Some(registry.bind(name, version.min(4), q, ())),
             "wp_fractional_scale_manager_v1" => state.fractions = Some(registry.bind(name, 1, q, ())),
+            "wp_single_pixel_buffer_manager_v1" => state.pixels = Some(registry.bind(name, 1, q, ())),
             "wp_viewporter" => state.viewports = Some(registry.bind(name, 1, q, ())),
             "wp_cursor_shape_manager_v1" => state.shapes = Some(registry.bind(name, 1, q, ())),
             "zwp_relative_pointer_manager_v1" => state.relatives = Some(registry.bind(name, 1, q, ())),
@@ -256,9 +267,9 @@ dispatch!(WlPointer, (), |state, _proxy, event, _data, _q| {
 });
 dispatch!(ZwlrLayerSurfaceV1, (), |state, surface, event, _data, _q| {
     match event {
-        layer::Event::Configure { serial, .. } => {
+        layer::Event::Configure { serial, width, height } => {
             surface.ack_configure(serial);
-            state.configured = true;
+            state.configured = Some((width as i32, height as i32));
         }
         layer::Event::Closed => state.closed = true,
         _ => (),
@@ -375,8 +386,13 @@ impl Drop for Buffers {
 }
 
 struct Surface {
-    surface: WlSurface,
+    /// The clear pixel over the screen.
+    sheet: WlSurface,
+    stretch: Option<WpViewport>,
     layer: ZwlrLayerSurfaceV1,
+    /// The chat, and where it is on that sheet. What it is told counts from the sheet's next commit: all at once.
+    surface: WlSurface,
+    part: WlSubsurface,
     viewport: Option<WpViewport>,
     fraction: Option<WpFractionalScaleV1>,
     /// What the compositor was told last.
@@ -390,8 +406,13 @@ impl Drop for Surface {
         if let Some(viewport) = &self.viewport {
             viewport.destroy();
         }
-        self.layer.destroy();
+        if let Some(stretch) = &self.stretch {
+            stretch.destroy();
+        }
+        self.part.destroy();
         self.surface.destroy();
+        self.layer.destroy();
+        self.sheet.destroy();
     }
 }
 
@@ -426,6 +447,17 @@ pub(crate) fn run(chat: &mut Chat) -> Result<bool> {
     queue.roundtrip(&mut state)?;
     let compositor = state.compositor.take().ok_or("No compositor")?;
     let shm = state.shm.take().ok_or("No shared memory")?;
+    let parts = state.parts.take().ok_or("No parts of a surface")?;
+    let clear = if let Some(pixels) = &state.pixels {
+        // Some compositors know this one draws nothing.
+        pixels.create_u32_rgba_buffer(0, 0, 0, 0, &q, 0)
+    } else {
+        let memory = Memory::new(4)?;
+        let pool = shm.create_pool(memory.fd.as_fd(), 4, &q, ());
+        let clear = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &q, 0);
+        pool.destroy();
+        clear
+    };
     state.screens_changed = true;
     let mut ids = 0;
     let mut surface: Option<Surface> = None;
@@ -492,12 +524,14 @@ pub(crate) fn run(chat: &mut Chat) -> Result<bool> {
                 chat.again();
             }
         }
-        if std::mem::take(&mut state.configured) {
-            if let Some(surface) = surface.as_mut().filter(|surface| surface.placed.is_none()) {
-                // Not as it is, so that the first picture says it all.
-                surface.placed = Some((chat.place, !chat.locked));
-                chat.again();
+        if let (Some((w, h)), Some(surface)) = (state.configured.take(), &mut surface) {
+            surface.sheet.attach(Some(&clear), 0, 0);
+            if let Some(stretch) = surface.stretch.as_ref().filter(|_| w > 0 && h > 0) {
+                stretch.set_destination(w, h);
             }
+            // Not as it is, so that the next picture says it all.
+            surface.placed = Some((chat.place, !chat.locked));
+            chat.again();
         }
         // It can't be drawn while the compositor holds every picture of it, or before it said the surface is there.
         let can = output.is_some()
@@ -512,7 +546,7 @@ pub(crate) fn run(chat: &mut Chat) -> Result<bool> {
             } else if let Some(surface) = &mut surface {
                 show(chat, surface, &mut buffers, &frame, (&shm, &compositor, &q, &mut ids))?;
             } else if let Some(output) = output {
-                surface = Some(open(chat, &state, output, &shell, &compositor, &q));
+                surface = Some(open(&state, output, &shell, (&compositor, &parts), &q));
             }
         }
         later(queue.flush())?;
@@ -538,31 +572,38 @@ fn later(done: std::result::Result<(), WaylandError>) -> Result {
 }
 
 fn open(
-    chat: &Chat,
     state: &State,
     output: &Output,
     shell: &ZwlrLayerShellV1,
-    compositor: &WlCompositor,
+    (compositor, parts): (&WlCompositor, &WlSubcompositor),
     q: &QueueHandle<State>,
 ) -> Surface {
-    let surface = compositor.create_surface(q, ());
+    let sheet = compositor.create_surface(q, ());
+    let nowhere = compositor.create_region(q, ());
+    sheet.set_input_region(Some(&nowhere));
+    nowhere.destroy();
     let name = "streamerz-chat".to_owned();
-    let layer = shell.get_layer_surface(&surface, Some(&output.proxy), Layer::Overlay, name, q, ());
-    layer.set_anchor(Anchor::Top | Anchor::Left);
+    let layer = shell.get_layer_surface(&sheet, Some(&output.proxy), Layer::Overlay, name, q, ());
+    layer.set_anchor(Anchor::all());
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     // Its place is the screen's, panels or not.
     layer.set_exclusive_zone(-1);
-    layer.set_size(chat.place.w as u32, chat.place.h as u32);
-    layer.set_margin(chat.place.y, 0, 0, chat.place.x);
+    layer.set_size(0, 0);
+    let surface = compositor.create_surface(q, ());
+    let part = parts.get_subsurface(&surface, &sheet, q, ());
+    let stretch = (state.viewports.as_ref()).map(|viewports| viewports.get_viewport(&sheet, q, ()));
     // Both, or whole scales: a picture in pixels has to be told its size in points.
     let viewport = (state.viewports.as_ref().filter(|_| state.fractions.is_some()))
         .map(|viewports| viewports.get_viewport(&surface, q, ()));
     let fraction = (state.fractions.as_ref().filter(|_| viewport.is_some()))
         .map(|fractions| fractions.get_fractional_scale(&surface, q, ()));
-    surface.commit();
+    sheet.commit();
     Surface {
-        surface,
+        sheet,
+        stretch,
         layer,
+        surface,
+        part,
         viewport,
         fraction,
         placed: None,
@@ -586,8 +627,7 @@ fn show(
     let moved = surface.placed != Some((place, chat.locked));
     if moved {
         surface.placed = Some((place, chat.locked));
-        surface.layer.set_size(place.w as u32, place.h as u32);
-        surface.layer.set_margin(place.y, 0, 0, place.x);
+        surface.part.set_position(place.x, place.y);
         if chat.locked {
             let nowhere = compositor.create_region(q, ());
             surface.surface.set_input_region(Some(&nowhere));
@@ -610,6 +650,7 @@ fn show(
     }
     if moved || !damage.is_empty() {
         surface.surface.commit();
+        surface.sheet.commit();
     }
     Ok(())
 }
