@@ -10,7 +10,6 @@ import argparse
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -25,12 +24,6 @@ import harness  # noqa: E402
 CONNECTION = "c0000000-0000-4000-8000-000000000001"
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary", nargs="?", type=Path, default=ROOT / "target/fast/Streamerz")
@@ -41,7 +34,7 @@ def main():
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     text = json.loads((ROOT / f"assets/locales/{args.locale}.json").read_text(encoding="utf-8"))
-    port, obs_port = free_port(), free_port()
+    port, obs_port = harness.free_port(), harness.free_port()
     harness.PORT = port
     name = "Streamerz face test " + uuid.uuid4().hex
     with tempfile.TemporaryDirectory(prefix="streamerz-face-") as folder:
