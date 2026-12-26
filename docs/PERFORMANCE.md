@@ -57,9 +57,9 @@ Hidden (`dev/hidden.py`):
 The program file went from 46.8 to 42.8 MB. 1.16.0 had already taken a new chat's message from 44 to 22 us and a start with
 20,000 people from 113 to 50 ms (from 1.15.0).
 
-1.16.0 on Windows 11, a laptop with a Ryzen 5 5500U, a pretend OBS connected: 4.3 MB of its own. It is in 28 MB when just started
-and settles at about 3 MB once hidden, with no processor time in a minute and a half. After a crash it is back in 0.4 s
-and has OBS again after 1.4 s.
+On Windows 11, a laptop with a Ryzen 5 5500U, a pretend OBS connected (1.17.0): 4.3 MB of its own, under 1 MB in use once
+hidden, and no processor time at rest. After a crash it is back in 0.4 s and has OBS again after 1.3 s. The program file went
+from 35.1 to 32.7 MB. The chat page at 20 messages a second with emotes takes 5.5 to 8.4% of one core (8.4 to 10.1% before).
 
 ## The window, 1.16.0
 

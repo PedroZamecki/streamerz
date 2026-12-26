@@ -283,4 +283,6 @@ request, and the next version starts this section again.
 | `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed |
 | `dev/hidden.py`, `dev/busy.py` against 1.16.0 | In PERFORMANCE.md |
 | `dev/crash.py` on the release build | Back with OBS within 0.4 s after each crash, stays closed after the fourth |
-| Not run yet | A real Windows computer, `--release` packaging, live accounts, signing, GitHub-only checks |
+| Windows 11 laptop: unit tests, scenarios, `dev/ui-smoke.py` in both languages | Passed, 194 of 194 scenarios |
+| Windows 11 laptop: `dev/windows-crash.py`, `dev/windows-stream.py`, `dev/windows-cost.py` | Back in 0.4 s; the Stream page costs the same |
+| Not run yet | `--release` packaging, live accounts, signing, GitHub-only checks |

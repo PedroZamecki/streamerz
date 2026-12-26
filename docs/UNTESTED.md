@@ -9,7 +9,7 @@ How the rest is tested is in [TESTING.md](TESTING.md).
 ## On a real Windows machine
 
 The Windows build is tested under Wine on Linux (unit tests, scenarios, the UI and the Windows paths:
-see TESTING.md). 1.16.0 also ran on a Windows 11 laptop at 125% scaling: the unit tests, the scenarios, the
+see TESTING.md). 1.16.0 and 1.17.0 also ran on a Windows 11 laptop at 125% scaling: the unit tests, the scenarios, the
 interface check, what the window costs, and coming back after a crash. Nobody has checked these there yet:
 
 - **Spotify local** (Now Playing from the Spotify app): Windows' media session. Wine doesn't have it.
