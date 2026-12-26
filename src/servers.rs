@@ -2016,7 +2016,10 @@ fn authoring_for(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Valu
             }
             let new_id = item["id"].as_str().unwrap().to_owned();
             if what == "action" {
-                let a = crate::automation::action_from_item(item)?;
+                let mut a = crate::automation::action_from_item(item)?;
+                for step in a.triggers.iter_mut().chain(&mut a.sub_actions) {
+                    crate::core::floating::bind(e, step);
+                }
                 e.change(|c| match c.actions.actions.iter_mut().find(|x| x.id == a.id) {
                     Some(x) => *x = a,
                     None => c.actions.actions.push(a),

@@ -1,4 +1,6 @@
 {
+  "windows.builtin": "{name} (built in)",
+  "windows.missing": "Choose an existing floating window.",
   "windows.action": "Control floating window",
   "windows.changed": "Floating window changed",
   "windows.value": "Settings (JSON) or page URL",

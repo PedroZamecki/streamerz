@@ -1,4 +1,6 @@
 {
+  "windows.builtin": "{name} (integrado)",
+  "windows.missing": "Escolha uma janela flutuante existente.",
   "windows.action": "Controlar janela flutuante",
   "windows.changed": "Janela flutuante alterada",
   "windows.value": "Configurações (JSON) ou URL da página",

@@ -14,9 +14,9 @@ pub fn windows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Settings>, 
     for (n, s) in all.iter().enumerate() {
         if s.id.is_empty()
             || s.id.len() > 128
-            || all[..n]
-                .iter()
-                .any(|old| old.id == s.id || old.title().eq_ignore_ascii_case(s.title()))
+            || all[..n].iter().any(|old| {
+                old.id == s.id || (old.id != CHAT && s.id != CHAT && old.title().eq_ignore_ascii_case(s.title()))
+            })
         {
             return Err(D::Error::custom("Duplicate or missing floating window"));
         }
@@ -154,17 +154,61 @@ impl Settings {
     }
 }
 
+/// An exact id always wins. The built-in id exists even before Chat is first opened.
+fn find<'a>(all: &'a [Settings], which: &str) -> Option<&'a Settings> {
+    all.iter()
+        .find(|s| s.id == which)
+        .or_else(|| {
+            all.iter()
+                .find(|s| s.id != CHAT && s.title().eq_ignore_ascii_case(which))
+        })
+        .or_else(|| all.iter().find(|s| s.title().eq_ignore_ascii_case(which)))
+}
+
 pub(super) fn selected(e: &Engine, which: &str) -> Result<Settings, String> {
     if which == CHAT {
         return Ok(settings(e));
     }
-    let c = e.config();
-    let all = &c.window.floating_windows;
-    all.iter()
-        .find(|s| s.id == which)
-        .or_else(|| all.iter().find(|s| s.title().eq_ignore_ascii_case(which)))
+    find(&e.config().window.floating_windows, which)
         .cloned()
-        .ok_or_else(|| tr("floating.invalid").into())
+        .ok_or_else(|| tr("windows.missing").into())
+}
+
+/// Do this for both the editor and full actions supplied by MCP, including branches.
+/// Leave expressions and references to windows not installed here alone.
+pub fn bind(e: &Engine, item: &mut crate::model::Obj) {
+    if crate::edit::kind(item) == 99886 {
+        if let Some(target) = item.get_mut("window") {
+            if let Some(name) = target.as_str().filter(|v| !v.is_empty() && *v != CHAT) {
+                if let Some(window) = find(&e.config().window.floating_windows, name) {
+                    *target = json!(window.id);
+                }
+            }
+        }
+    }
+    for child in item
+        .get_mut("subActions")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        bind(e, child);
+    }
+}
+
+pub fn choices(e: &Engine) -> Vec<Value> {
+    let chat = settings(e);
+    let mut choices = vec![json!({"id":CHAT,"label":crate::i18n::trf("windows.builtin",&[("name",chat.title())])})];
+    choices.extend(
+        e.config()
+            .window
+            .floating_windows
+            .iter()
+            .filter(|s| s.id != CHAT)
+            .map(|s| json!({"id":s.id,"label":s.title()})),
+    );
+    choices
 }
 
 /// What an overlay's window shows until another is picked.
@@ -177,16 +221,27 @@ fn report(e: &Engine, s: &Settings) -> Value {
     json!({"settings":s,"name":s.title(),"window":e.floating.borrow().get(&s.id).map(|l|&l.info),"canExcludeCapture":cfg!(windows)})
 }
 
-fn store(e: &Rc<Engine>, s: &Settings) -> Result<(), String> {
-    if e.config()
-        .window
-        .floating_windows
-        .iter()
-        .any(|other| other.id != s.id && (other.title().eq_ignore_ascii_case(s.title()) || other.id == s.title()))
-        || (s.id != CHAT
-            && (s.title().eq_ignore_ascii_case(CHAT) || s.title().eq_ignore_ascii_case(tr("floating.title"))))
-    {
-        return Err(tr("floating.invalid").into());
+fn store(e: &Rc<Engine>, s: &mut Settings) {
+    if s.id != CHAT {
+        let config = e.config();
+        let taken = |name: &str| {
+            config
+                .window
+                .floating_windows
+                .iter()
+                .any(|other| other.id != CHAT && other.id != s.id && other.title().eq_ignore_ascii_case(name))
+        };
+        if taken(&s.name) {
+            for n in 2.. {
+                let suffix = format!(" {n}");
+                let stem = &s.name[..s.name.floor_char_boundary(128 - suffix.len())];
+                let name = format!("{stem}{suffix}");
+                if !taken(&name) {
+                    s.name = name;
+                    break;
+                }
+            }
+        }
     }
     e.change_window(|w| {
         let all = &mut w.floating_windows;
@@ -205,13 +260,12 @@ fn store(e: &Rc<Engine>, s: &Settings) -> Result<(), String> {
     }
     sync(e);
     crate::host::changed();
-    Ok(())
 }
 
 pub(super) fn apply(e: &Rc<Engine>, before: &Settings, patch: &Value, notify: bool) -> Result<Value, String> {
-    let next = before.patch(patch)?;
+    let mut next = before.patch(patch)?;
     if &next != before {
-        store(e, &next)?;
+        store(e, &mut next);
         if notify {
             let args = crate::model::Obj::from_iter([
                 ("floatingWindowId".into(), next.id.clone().into()),
@@ -229,7 +283,7 @@ pub(super) fn apply(e: &Rc<Engine>, before: &Settings, patch: &Value, notify: bo
                 |t| {
                     t.get("window")
                         .and_then(Value::as_str)
-                        .is_none_or(|w| w.is_empty() || w == next.id || w.eq_ignore_ascii_case(next.title()))
+                        .is_none_or(|w| w.is_empty() || selected(e, w).is_ok_and(|s| s.id == next.id))
                 },
             );
         }
@@ -337,7 +391,7 @@ fn dispatch(e: &Rc<Engine>, req: &Value, notify: bool) -> Result<Value, String> 
                     (next.x, next.y) = (next.x + step, next.y + step);
                 }
             }
-            store(e, &next)?;
+            store(e, &mut next);
             return Ok(report(e, &next));
         }
         "delete" => {
@@ -375,6 +429,33 @@ mod tests {
     use crate::engine::tests::{engine, run};
 
     #[test]
+    fn chat_names_survive_actions_duplicates_and_restart() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            let ask = |v: Value| request(&e, &v).unwrap();
+            let web = ask(json!({"op":"new","name":"Chat","settings":{"content":"web","url":"https://example.org"}}));
+            let id = &web["settings"]["id"];
+            assert_eq!(ask(json!({"window":"Chat"}))["settings"]["id"], *id);
+            assert_eq!(ask(json!({"window":"chat"}))["settings"]["id"], CHAT);
+            ask(json!({"op":"show"}));
+            assert_eq!(ask(json!({"op":"new","name":"Chat"}))["name"], "Chat 2");
+            assert_eq!(
+                ask(json!({"op":"new","name":tr("floating.title")}))["name"],
+                tr("floating.title")
+            );
+            let saved = crate::servers::answer(&e,&json!({"request":"StreamerzSave","what":"action","item":{"name":"Open","triggers":[{"type":99886,"window":"chat"}],"subActions":[{"type":99900,"subActions":[{"type":99886,"window":"Chat"}]}]}}),true).unwrap();
+            assert_eq!(saved["status"], "ok");
+            ask(json!({"op":"rename","window":id,"name":"Messages"}));
+            let c = e.config();
+            let action = &c.actions.actions[0];
+            assert_eq!(action.triggers[0]["window"], CHAT);
+            assert_eq!(action.sub_actions[0]["subActions"][0]["window"], *id);
+            let _: crate::WindowState = serde_json::from_value(json!(c.window)).unwrap();
+        });
+    }
+
+    #[test]
     fn migrates_the_old_chat_and_keeps_each_window_separate() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         run(async {
@@ -402,9 +483,9 @@ mod tests {
             assert_eq!(line["text"], "Kim x7");
             assert_eq!(line["seconds"], 6);
             ask(json!({"op":"duplicate","window":id,"name":"More"}));
-            assert!(request(&e, &json!({"op":"rename","window":id,"name":"more"})).is_err());
+            assert_eq!(ask(json!({"op":"rename","window":id,"name":"more"}))["name"], "more 2");
             ask(json!({"op":"hide","window":"More"}));
-            assert!(selected(&e, "Gifts").unwrap().enabled);
+            assert!(selected(&e, "more 2").unwrap().enabled);
             let saved = json!(&e.config().window);
             assert_eq!(saved["floatingWindows"][0]["x"], 232);
             let next: crate::WindowState = serde_json::from_value(saved).unwrap();

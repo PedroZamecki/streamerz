@@ -20,7 +20,7 @@ use tokio::{
     time::timeout,
 };
 use windows::{apply, entries, selected, CHAT};
-pub use windows::{control, request, windows};
+pub use windows::{bind, choices, control, request, windows};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
