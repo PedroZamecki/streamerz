@@ -297,6 +297,10 @@ pub fn sync(e: &Rc<Engine>) {
             if let Some(live) = engine.floating.borrow_mut().as_mut() {
                 live.info = Value::Null
             }
+            if changes.has_changed().is_err() {
+                // It was turned off, from here or by its own X. This task is about to end: nothing went wrong.
+                return;
+            }
             let reason = match result {
                 Err(reason) => reason,
                 Ok(trouble) => {
@@ -315,8 +319,9 @@ pub fn sync(e: &Rc<Engine>) {
             if start.elapsed() > Duration::from_secs(60) {
                 retries = 0;
             }
-            if retries == 0 {
-                crate::warn(format!("Streamerz: {reason}"));
+            // Once, it is just opened again. Only when it keeps closing is there something to tell.
+            crate::warn(format!("Floating chat stopped and is opened again: {reason}"));
+            if retries == 1 {
                 Trouble::Closed.tell();
             }
             let wait = crate::http::reconnect_delay(&mut retries, 60);

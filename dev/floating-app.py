@@ -202,10 +202,14 @@ def run(args):
             # Its own close button turns it off, as the switch does.
             floating("unlock")
             time.sleep(.3)
+            quiet = len((args.out / "app.log").read_text(errors="replace"))
             sp.run(["xdotool", "mousemove", str(75 + 320 - 17), str(80 + 17), "click", "1"], env=env, check=True, timeout=5)
             wait(lambda: child() is None)
             assert not floating()["settings"]["enabled"]
             time.sleep(2.2)
+            # Closed on purpose: nothing went wrong, so nothing is said.
+            said = (args.out / "app.log").read_text(errors="replace")[quiet:]
+            assert "ERROR" not in said and "WARN" not in said, said
             report("hidden after both windows closed", app.pid)
             before = usage(app.pid)[2]
             time.sleep(5)
