@@ -77,7 +77,7 @@ pub(super) fn overlay(c: &crate::Config, g: &str, f: &str, v: &Value) -> Result<
     let mut settings = crate::overlays::obs_source(c, g, f).1;
     if let Some(style) = v["style"].as_str() {
         if !styles(c, g).iter().any(|s| s == style) {
-            return Err(tr("studio.invalid_source").into());
+            return Err(tr("studio.choose_style").into());
         }
         settings["url"] = format!(
             "{}&style={style}",
@@ -141,7 +141,7 @@ fn settings(v: &Value, size: masks::Size) -> Result<(&'static str, Value), Strin
         v["path"]
             .as_str()
             .filter(|p| std::path::Path::new(p).is_absolute() && std::path::Path::new(p).is_file())
-            .ok_or(invalid)
+            .ok_or(tr("studio.choose_file"))
     };
     let (kind, settings) = match v["kind"].as_str().unwrap_or_default() {
         "image" => ("image_source", json!({"file":path()?})),
@@ -162,7 +162,7 @@ fn settings(v: &Value, size: masks::Size) -> Result<(&'static str, Value), Strin
                         .or_else(|| u.strip_prefix("http://"))
                         .is_some_and(|r| !r.is_empty() && !r.starts_with('/') && !r.contains(char::is_whitespace))
                 })
-                .ok_or(invalid)?;
+                .ok_or(tr("windows.no_url"))?;
             (
                 "browser_source",
                 json!({"url":url,"width":size.width,"height":size.height}),
@@ -171,14 +171,14 @@ fn settings(v: &Value, size: masks::Size) -> Result<(&'static str, Value), Strin
         "overlay" => ("browser_source", v["obsOverlay"].clone()),
         "text" => (
             "text_ft2_source_v2",
-            json!({"text":v["text"].as_str().filter(|s|!s.trim().is_empty()).ok_or(invalid)?}),
+            json!({"text":v["text"].as_str().filter(|s|!s.trim().is_empty()).ok_or(tr("studio.enter_text"))?}),
         ),
         "color" => {
             let hex = v["color"].as_str().unwrap_or("").trim_start_matches('#');
             if hex.len() != 6 {
-                return Err(invalid.into());
+                return Err(tr("windows.color_format").into());
             }
-            let rgb = u32::from_str_radix(hex, 16).map_err(|_| invalid)?;
+            let rgb = u32::from_str_radix(hex, 16).map_err(|_| tr("windows.color_format"))?;
             (
                 "color_source_v3",
                 json!({"color":(rgb.swap_bytes()>>8)|0xff000000,"width":size.width,"height":size.height}),

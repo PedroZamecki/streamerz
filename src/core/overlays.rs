@@ -2225,10 +2225,10 @@ fn pixels(item: &serde_json::Map<String, Value>, key: &str, label: &'static str)
     if text.is_empty() {
         return Ok(0);
     }
-    text.parse::<u32>()
-        .ok()
-        .filter(|n| *n <= 16_384)
-        .ok_or_else(|| trf("forms.invalid_value", &[("label", tr(label))]))
+    text.parse::<u32>().ok().filter(|n| *n <= 16_384).ok_or_else(|| {
+        let range = trf("windows.range", &[("min", "0"), ("max", "16384")]);
+        format!("{}: {range}", tr(label))
+    })
 }
 
 /// After the Settings form was saved: the settings it saved leave the draft (the form had the last
@@ -2295,7 +2295,7 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
     if name == "topic" && !preview {
         let topic = item["topic"].as_str().unwrap_or_default().trim().to_owned();
         if topic.is_empty() {
-            return Err(trf("forms.invalid_value", &[("label", tr("overlays.test.topic_name"))]));
+            return Err(tr("overlays.test.no_topic").into());
         }
         let text = item["value"].as_str().unwrap_or_default();
         let value = serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.to_owned()));

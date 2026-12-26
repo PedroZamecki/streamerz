@@ -314,6 +314,15 @@ impl StreamerzError {
         None
     }
 
+    /// Legacy form replies may have been guessed from translated text. Keep explicit
+    /// operational errors and their recovery actions intact.
+    pub fn refusal(&self) -> bool {
+        matches!(self.code.as_str(), "validation" | "refused")
+            && self.action.is_none()
+            && self.detail.is_none()
+            && self.recommendations.is_empty()
+    }
+
     pub fn all_recommendations(&self) -> Vec<&str> {
         let mut out = Vec::with_capacity(1 + self.recommendations.len());
         if !self.recommendation.is_empty() {
@@ -376,6 +385,18 @@ impl From<&str> for StreamerzError {
 mod tests {
     use super::{ActiveError, StreamerzError};
     use serde_json::json;
+
+    #[test]
+    fn refused_forms_show_their_sentence_even_in_a_different_language() {
+        assert!(
+            StreamerzError::from_value(&json!({"code":"refused","description":"Escolha outro nome."}))
+                .unwrap()
+                .refusal()
+        );
+        assert!(StreamerzError::validation("Enter a name.").refusal());
+        assert!(!StreamerzError::network("Connection dropped").refusal());
+        assert!(!StreamerzError::unexpected("").refusal());
+    }
 
     #[test]
     fn parses_structured_error_info_from_response() {

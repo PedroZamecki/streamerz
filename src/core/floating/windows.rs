@@ -41,47 +41,112 @@ impl Settings {
         matches!(self.content.as_str(), "web" | "overlay")
     }
     pub(super) fn validate(&self, previous: &Self) -> Result<(), String> {
-        if self.content == "web" && crate::http::parse(&self.url).is_err() {
-            return Err(tr("windows.no_url").into());
+        if self.content == "web"
+            && !crate::http::parse(&self.url).is_ok_and(|(_, host, port, _)| {
+                port != 0
+                    && !host.contains(['@', '\\', '<', '>'])
+                    && !host.contains(char::is_whitespace)
+                    && !host.contains(char::is_control)
+            })
+        {
+            return Err(problem("url", tr("windows.no_url")));
         }
-        if self.content == "overlay" && self.overlay.is_empty() {
-            return Err(tr("windows.pick_overlay").into());
+        if self.content == "overlay" && self.overlay.trim().is_empty() {
+            return Err(problem("overlay", tr("windows.pick_overlay")));
         }
         let color = |s: &str| {
             s.is_empty() || (s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|c| c.is_ascii_hexdigit()))
         };
-        if self.id != previous.id
-            || self.name.len() > 128
-            || self.name.trim() != self.name
-            || (self.id != CHAT && self.name.is_empty())
-            || self.name.chars().any(char::is_control)
-            || !matches!(self.content.as_str(), "chat" | "events" | "text" | "overlay" | "web")
-            || (self.id == CHAT && self.content != "chat")
-            || [&self.kinds, &self.roles, &self.users, &self.words, &self.template]
-                .iter()
-                .any(|s| s.len() > 4096)
-            || self.url.len() > 8192
-            || self.overlay.len() > 256
-            || self.css.len() > 65536
-            || self.script.len() > 65536
-            || !(25..=400).contains(&self.zoom)
-            || self.reload_seconds > 86400
-            || self.font.len() > 128
-            || self.spacing > 64
-            || !color(&self.foreground)
-            || !color(&self.background)
-            || self.rules.len() > 128
-            || self.rules.iter().any(|(k, r)| {
-                k.len() > 128
-                    || r.template.len() > 4096
-                    || !color(&r.color)
-                    || r.seconds.is_some_and(|s| !(1..=300).contains(&s))
-                    || r.look
-                        .as_deref()
-                        .is_some_and(|l| !matches!(l, "default" | "bubble" | "compact"))
-            })
-        {
-            return Err(tr("floating.invalid").into());
+        let look = |s: &str| matches!(s, "default" | "compact" | "bubble");
+        if self.id != previous.id {
+            return Err(tr("windows.identity").into());
+        }
+        if self.id != CHAT && self.name.is_empty() {
+            return Err(problem("name", tr("lists.name_required")));
+        }
+        if self.name.trim() != self.name || self.name.chars().any(char::is_control) {
+            return Err(problem("name", tr("windows.name_line")));
+        }
+        if !matches!(self.content.as_str(), "chat" | "events" | "text" | "overlay" | "web") {
+            return Err(problem("content", tr("windows.choose_content")));
+        }
+        if self.id == CHAT && self.content != "chat" {
+            return Err(problem("content", tr("windows.original")));
+        }
+        let limit = |n: usize| trf("windows.limit", &[("n", &n.to_string())]);
+        for (key, value, max) in [
+            ("name", &self.name, 128),
+            ("font", &self.font, 128),
+            ("screen", &self.screen, 256),
+            ("overlay", &self.overlay, 256),
+            ("kinds", &self.kinds, 4096),
+            ("roles", &self.roles, 4096),
+            ("users", &self.users, 4096),
+            ("hidden", &self.hidden, 4096),
+            ("words", &self.words, 4096),
+            ("template", &self.template, 4096),
+            ("url", &self.url, 8192),
+            ("css", &self.css, 65536),
+            ("script", &self.script, 65536),
+        ] {
+            if value.len() > max {
+                return Err(problem(key, &limit(max)));
+            }
+        }
+        for (key, value, min, max) in [
+            ("zoom", self.zoom, 25, 400),
+            ("reloadSeconds", self.reload_seconds, 0, 86400),
+            ("spacing", self.spacing, 0, 64),
+            ("width", self.width, 160, 1600),
+            ("height", self.height, 80, 1600),
+            ("x", self.x, 0, 65535),
+            ("y", self.y, 0, 65535),
+            ("seconds", self.seconds, 1, 300),
+            ("textSize", self.text_size, 10, 40),
+            ("opacity", self.opacity, 0, 100),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(problem(key, &range(min, max)));
+            }
+        }
+        if !look(&self.look) {
+            return Err(problem("look", tr("windows.choose_look")));
+        }
+        if self.key_code != 0 && crate::hotkeys::by_code(self.key_code).is_none() {
+            return Err(problem("keyCode", tr("windows.choice")));
+        }
+        if !(0..=15).contains(&self.modifier_mask) {
+            return Err(problem("modifierMask", &range(0, 15)));
+        }
+        for (key, value) in [("foreground", &self.foreground), ("background", &self.background)] {
+            if !color(value) {
+                return Err(problem(key, tr("windows.color_format")));
+            }
+        }
+        if self.rules.len() > 128 {
+            return Err(problem("rules", tr("windows.rules_limit")));
+        }
+        for (k, r) in &self.rules {
+            let reason = if k.len() > 128 {
+                problem("name", &limit(128))
+            } else if r.template.len() > 4096 {
+                problem("template", &limit(4096))
+            } else if !color(&r.color) {
+                problem("foreground", tr("windows.color_format"))
+            } else if r.seconds.is_some_and(|s| !(1..=300).contains(&s)) {
+                problem("seconds", &range(1, 300))
+            } else if r.look.as_deref().is_some_and(|l| !look(l)) {
+                problem("look", tr("windows.choose_look"))
+            } else {
+                continue;
+            };
+            return Err(problem(
+                "rules",
+                &trf(
+                    "windows.rule",
+                    &[("name", &k[..k.floor_char_boundary(128)]), ("reason", &reason)],
+                ),
+            ));
         }
         Ok(())
     }
@@ -314,7 +379,7 @@ pub fn control(e: &Rc<Engine>, window: &str, op: &str, value: &str) -> Result<()
         op,
         "show" | "hide" | "toggle" | "lock" | "unlock" | "toggleLock" | "center" | "set" | "load" | "reload"
     ) {
-        return Err(tr("floating.invalid").into());
+        return Err(tr("windows.operation").into());
     }
     let patch: Value = if op == "set" {
         serde_json::from_str(value).map_err(|err| err.to_string())?
@@ -418,7 +483,7 @@ fn dispatch(e: &Rc<Engine>, req: &Value, notify: bool) -> Result<Value, String> 
         "lock" | "unlock" => json!({"locked":op=="lock"}),
         "center" => json!({"x":65535,"y":65535}),
         "set" | "move" => req["settings"].clone(),
-        _ => return Err(tr("floating.invalid").into()),
+        _ => return Err(tr("windows.operation").into()),
     };
     apply(e, &s, &patch, notify)
 }
@@ -427,6 +492,40 @@ fn dispatch(e: &Rc<Engine>, req: &Value, notify: bool) -> Result<Value, String> 
 mod tests {
     use super::*;
     use crate::engine::tests::{engine, run};
+
+    #[test]
+    fn each_refusal_names_the_bad_field() {
+        let s = Settings {
+            id: "test".into(),
+            name: "Chat".into(),
+            ..Default::default()
+        };
+        for (key, value) in [
+            ("name", json!("")),
+            ("url", json!("https://bad host")),
+            ("content", json!("x")),
+            ("zoom", json!(401)),
+            ("reloadSeconds", json!(90000)),
+            ("opacity", json!(101)),
+            ("width", json!(0)),
+            ("foreground", json!("red")),
+            ("look", json!("no")),
+            ("spacing", json!(65)),
+            ("hidden", json!("a".repeat(4097))),
+            ("rules", json!({"sub":{"seconds":0}})),
+            ("rules", json!({"sub":{"look":"bad"}})),
+            ("rules", json!({"sub":{"color":"bad"}})),
+            ("rules", json!(true)),
+            ("modifierMask", json!(16)),
+        ] {
+            let mut patch = json!({(key):value});
+            if key == "url" {
+                patch["content"] = "web".into();
+            }
+            let error = s.patch(&patch).unwrap_err();
+            assert!(error.starts_with(&problem(key, "")), "{key}: {error}");
+        }
+    }
 
     #[test]
     fn chat_names_survive_actions_duplicates_and_restart() {

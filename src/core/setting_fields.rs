@@ -584,6 +584,7 @@ pub(super) fn read(
 ) -> Option<Result<Value, String>> {
     let label = def.label.as_str();
     let bad = || trf("forms.invalid_value", &[("label", label)]);
+    let no_color = || format!("{label}: {}", tr("windows.color_format"));
     let text = || sent.as_str().ok_or_else(bad);
     let invalid =
         |e: &dyn std::fmt::Display| trf("forms.setting_invalid", &[("label", label), ("error", &e.to_string())]);
@@ -644,6 +645,7 @@ pub(super) fn read(
                 };
                 match (color("from"), color("to"), sent["angle"].as_f64()) {
                     (Some(from), Some(to), Some(angle)) => Ok(kinds::gradient_css(angle, &[from, to]).into()),
+                    (_, _, Some(_)) => Err(no_color()),
                     _ => Err(bad()),
                 }
             }
@@ -655,7 +657,7 @@ pub(super) fn read(
                     .as_str()
                     .filter(|c| crate::groups::is_color(c))
                     .map(Value::from)
-                    .ok_or_else(bad)
+                    .ok_or_else(no_color)
             };
             Ok(json!({"font": sent["font"].as_str().unwrap_or_default(),
                 "size": number(sent, "size", tr("forms.text.size"))?,

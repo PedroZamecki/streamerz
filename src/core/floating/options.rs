@@ -130,7 +130,7 @@ pub fn sections(e: &Engine) -> Vec<Value> {
 }
 pub fn set(e: &Rc<Engine>, key: &str, value: &Value) -> Result<Value, String> {
     let index = value.as_u64().map_or(usize::MAX, |n| n as usize);
-    let bad = || tr("floating.invalid").to_owned();
+    let bad = || problem(key, tr("windows.choice"));
     let v = match key {
         "screen" => screens(e, &settings(e)).get(index).ok_or_else(bad)?.clone().into(),
         "keyCode" if index == 0 => 0.into(),
@@ -140,7 +140,7 @@ pub fn set(e: &Rc<Engine>, key: &str, value: &Value) -> Result<Value, String> {
         "width" | "height" | "seconds" | "opacity" | "textSize" => value
             .as_str()
             .and_then(|t| t.trim().parse::<u32>().ok())
-            .ok_or_else(bad)?
+            .ok_or_else(|| trf("forms.whole_number", &[("label", label(key))]))?
             .into(),
         _ => value.clone(),
     };

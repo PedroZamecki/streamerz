@@ -71,6 +71,10 @@ pub fn note(text: &str, cx: &App) -> Div {
 pub fn raise(err: &StreamerzError, window: &mut Window, cx: &mut App) {
     use gpui_kit::component::notification::Notification;
     use gpui_kit::component::WindowExt;
+    if err.refusal() {
+        window.push_notification(Notification::error(err.description.clone()), cx);
+        return;
+    }
     let mut message = err.description.clone();
     if let Some(first) = err.all_recommendations().first() {
         if !message.is_empty() {
@@ -89,7 +93,21 @@ pub fn raise(err: &StreamerzError, window: &mut Window, cx: &mut App) {
 
 /// Render a structured `StreamerzError` card with title, description, and recommendations.
 pub fn error(err: &StreamerzError, cx: &App) -> impl IntoElement {
-    error_card("validation-error", err, None, None, cx)
+    if err.refusal() {
+        return div()
+            .id("validation-error")
+            .test_support()
+            .role(Role::Alert)
+            .aria_label(err.description.clone())
+            .flex_shrink_0()
+            .min_w_0()
+            .text_size(px(crate::theme::FONT_BODY))
+            .line_height(px(crate::theme::LINE_BODY))
+            .text_color(cx.theme().danger)
+            .child(err.description.clone())
+            .into_any_element();
+    }
+    error_card("validation-error", err, None, None, cx).into_any_element()
 }
 
 /// Render a persistent active error banner with optional recovery action and dismiss button.
@@ -210,6 +228,9 @@ pub fn estimated_error_height(err: &StreamerzError, width: f32) -> f32 {
             .max(line)
     };
     let inner = (width - 44.).max(80.);
+    if err.refusal() {
+        return wrap_lines(&err.description, crate::theme::LINE_BODY, inner);
+    }
     let mut height = 22.0;
     height += wrap_lines(&err.title, 18., inner) + 4.;
     height += wrap_lines(&err.description, 18., inner) + 4.;

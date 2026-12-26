@@ -9,7 +9,7 @@ use crate::{
         events::{self, EventQueue},
         Engine,
     },
-    i18n::tr,
+    i18n::{tr, trf},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -137,37 +137,33 @@ impl Default for Settings {
         }
     }
 }
+fn problem(key: &str, message: &str) -> String {
+    let label = page::called(key);
+    format!("{}: {message}", if label.is_empty() { key } else { label })
+}
+fn range(min: u32, max: u32) -> String {
+    trf("windows.range", &[("min", &min.to_string()), ("max", &max.to_string())])
+}
+
 impl Settings {
     fn patch(&self, patch: &Value) -> Result<Self, String> {
         let mut merged = json!(self);
-        for (k, v) in patch.as_object().ok_or("settings: object")? {
+        for (k, v) in patch.as_object().ok_or(tr("windows.object"))? {
             if merged.get(k).is_none() {
-                return Err(format!("Unknown floating chat setting: {k}"));
+                return Err(trf("windows.unknown", &[("key", k)]));
             }
             merged[k] = v.clone();
         }
-        let next: Self = serde_json::from_value(merged).map_err(|e| e.to_string())?;
-        for (key, value, min, max) in [
-            ("width", next.width, 160, 1600),
-            ("height", next.height, 80, 1600),
-            ("x", next.x, 0, 65535),
-            ("y", next.y, 0, 65535),
-            ("seconds", next.seconds, 1, 300),
-            ("textSize", next.text_size, 10, 40),
-            ("opacity", next.opacity, 0, 100),
-        ] {
-            if !(min..=max).contains(&value) {
-                return Err(format!("{key}: {min}..{max}"));
+        let mut next: Self = serde_json::from_value(merged).map_err(|err| {
+            // Deserialize individual changes only on failure to identify the bad field.
+            for (key, v) in patch.as_object().unwrap() {
+                if let Err(reason) = serde_json::from_value::<Self>(json!({(key):v})) {
+                    return problem(key, &trf("windows.format", &[("reason", &reason.to_string())]));
+                }
             }
-        }
-        if !matches!(next.look.as_str(), "default" | "compact" | "bubble")
-            || next.screen.len() > 256
-            || next.hidden.len() > 4096
-            || (next.key_code != 0 && crate::hotkeys::by_code(next.key_code).is_none())
-            || !(0..=15).contains(&next.modifier_mask)
-        {
-            return Err(tr("floating.invalid").into());
-        }
+            trf("windows.format", &[("reason", &err.to_string())])
+        })?;
+        next.name = next.name.trim().to_owned();
         if !cfg!(windows) && next.exclude_capture && patch.get("excludeCapture").is_some() {
             return Err(tr("floating.linux").into());
         }
@@ -249,10 +245,10 @@ pub fn action(e: &Rc<Engine>, code: u64, value: &str) -> Result<(), String> {
     let patch = match code {
         99882 | 99883 => json!({"enabled":code==99882}),
         99884 => json!({"locked":match value{
-            "lock"|""=>true,"unlock"=>false,"toggle"=>!settings(e).locked,_=>return Err(tr("floating.invalid").into())
+            "lock"|""=>true,"unlock"=>false,"toggle"=>!settings(e).locked,_=>return Err(tr("windows.lock_choice").into())
         }}),
         99885 => json!({"look":value}),
-        _ => return Err(tr("floating.invalid").into()),
+        _ => return Err(tr("windows.operation").into()),
     };
     // A change made by an action must never run that action again.
     apply(e, &settings(e), &patch, false).map(|_| ())

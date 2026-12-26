@@ -1214,7 +1214,25 @@ impl Render for Form {
             );
             wanted += wrapped(hint, LINE_CAPTION, note_width) + SPACE_SM;
         }
-        if let Some(err) = &self.error {
+        // Field errors start with the same localized label as the editor. If the
+        // field is hidden or folded the message belongs above the form instead.
+        let near = self
+            .error
+            .as_ref()
+            .filter(|err| err.refusal() && self.json_editor.is_none())
+            .and_then(|err| {
+                let (label, _) = err.description.split_once(':')?;
+                (0..self.fields.len()).find(|&i| {
+                    self.model["fields"][i]["label"] == label
+                        && self.shown(i, cx)
+                        && !matches!(self.fields[i], Field::Bool(_))
+                        && !(0..=i)
+                            .rev()
+                            .find(|&at| self.model["fields"][at]["section"].is_string())
+                            .is_some_and(|at| self.section_collapsed(at))
+                })
+            });
+        if let Some(err) = self.error.as_ref().filter(|_| near.is_none()) {
             body = body.child(super::notice::error(err, cx));
             wanted += super::notice::estimated_error_height(err, note_width) + 8.;
         }
@@ -1484,6 +1502,10 @@ impl Render for Form {
                         .child(div().flex_1().min_w_0().child(editor)),
                 );
                 wanted += height + SPACE_SM;
+                if let Some(err) = self.error.as_ref().filter(|_| near == Some(index)) {
+                    body = body.child(super::notice::error(err, cx));
+                    wanted += super::notice::estimated_error_height(err, note_width) + SPACE_SM;
+                }
                 index += 1;
             }
         }
