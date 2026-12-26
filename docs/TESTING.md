@@ -297,6 +297,8 @@ request, and the next version starts this section again.
 | `dev/floating-test.py` on X11 without and with a compositor, Wayland, Wayland at 150% | Passed |
 | `dev/floating-app.py`, and with `--locale pt_BR` | Passed |
 | `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed |
+| `dev/journeys.py run command windows windows-kinds overlay face`, with nothing else running | Passed, first response under 200 ms, pictures judged |
+| `dev/floating-web.py` on Hyprland, Sway and X11 | Passed: clicks, typing, wheel, and a page that keeps its place when locked |
 | 195 scenarios on the release build | Passed |
 | `dev/hidden.py`, floating chat off, against the build without it | 6.4 and 6.6 MB alone, 13.1 and 13.0 MB with OBS, 0.00% idle. The program is 1.0 MB larger |
 | The Windows program under Wine | Draws, drags, and says when captures can't be kept out. Wine is not Windows |

@@ -277,6 +277,9 @@ A web page (`python3 -P dev/floating-web.py --costs`), with the engine's own pro
 | Moving, X11 | not measured | 5.5 to 5.8% |
 | Moving, Hyprland at 125% | not measured | 7.1% |
 
+On the Windows laptop (WebView2) a still page takes 132 MB in 7 processes and 0.00%, a moving one 9.7% of a core, all of
+it the engine's. There a still chat takes 4 MB and 0.00%, 20 messages a second 1.6 to 2.5%.
+
 Most of the memory is the engine's own files, shared with other programs that use it: about 66 MB is the page's.
 Drawing in software saves 28 MB and costs 3 points of processor time more, so it isn't used. At 125% GTK draws the page
 at twice its size, which is where the difference on Hyprland comes from.
