@@ -1,0 +1,615 @@
+//! Wayland: a surface on the overlay layer (Hyprland, Sway, KDE Plasma and others). It never takes the keyboard, and
+//! nor the pointer while locked. With no line to show there is no surface at all, so a fullscreen game goes back to
+//! the screen by itself.
+use crate::paint::{pixels, Button, Frame};
+use crate::pixels::{Area, Canvas};
+use crate::{say, wait, Chat, Hold, Result};
+use serde_json::json;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use wayland_client::backend::WaylandError;
+use wayland_client::{
+    delegate_noop,
+    protocol::{
+        wl_buffer::{self, WlBuffer},
+        wl_compositor::WlCompositor,
+        wl_output::{self, WlOutput},
+        wl_pointer::{self, WlPointer},
+        wl_region::WlRegion,
+        wl_registry::{self, WlRegistry},
+        wl_seat::{self, WlSeat},
+        wl_shm::{self, WlShm},
+        wl_shm_pool::WlShmPool,
+        wl_surface::WlSurface,
+    },
+    Connection, Dispatch, Proxy, QueueHandle, WEnum,
+};
+use wayland_protocols::wp::{
+    cursor_shape::v1::client::{
+        wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
+        wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+    },
+    fractional_scale::v1::client::{
+        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+    },
+    relative_pointer::zv1::client::{
+        zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
+        zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
+    },
+    viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+};
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    zxdg_output_v1::{self, ZxdgOutputV1},
+};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self as layer, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+};
+
+struct Output {
+    id: u32,
+    name: String,
+    proxy: WlOutput,
+    /// In the desktop's own points, turned and scaled. Zero until told.
+    size: (i32, i32),
+    mode: (i32, i32),
+    scale: i32,
+}
+impl Output {
+    fn bounds(&self) -> (i32, i32) {
+        if self.size.0 > 0 {
+            self.size
+        } else {
+            (self.mode.0 / self.scale, self.mode.1 / self.scale)
+        }
+    }
+}
+enum Move {
+    At((i32, i32), Option<bool>),
+    Left,
+}
+#[derive(Default)]
+struct State {
+    outputs: Vec<Output>,
+    shell: Option<ZwlrLayerShellV1>,
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
+    fractions: Option<WpFractionalScaleManagerV1>,
+    viewports: Option<WpViewporter>,
+    shapes: Option<WpCursorShapeManagerV1>,
+    relatives: Option<ZwpRelativePointerManagerV1>,
+    descriptions: Option<ZxdgOutputManagerV1>,
+    pointer: Option<(WlPointer, Option<WpCursorShapeDeviceV1>, Option<ZwpRelativePointerV1>)>,
+    entered: u32,
+    at: (i32, i32),
+    /// How far the pointer went in all: it isn't measured from the window, which moves under it.
+    went: (f64, f64),
+    moves: Vec<Move>,
+    /// The compositor said how large the surface may be: it can be drawn.
+    configured: bool,
+    closed: bool,
+    screens_changed: bool,
+    scale: Option<f32>,
+    /// Buffers the compositor has finished with.
+    free: Vec<u32>,
+}
+
+delegate_noop!(State: ignore WlCompositor);
+delegate_noop!(State: ignore WlSurface);
+delegate_noop!(State: ignore WlShm);
+delegate_noop!(State: ignore WlShmPool);
+delegate_noop!(State: ignore WlRegion);
+delegate_noop!(State: ignore ZwlrLayerShellV1);
+delegate_noop!(State: ignore WpFractionalScaleManagerV1);
+delegate_noop!(State: ignore WpViewporter);
+delegate_noop!(State: ignore WpViewport);
+delegate_noop!(State: ignore WpCursorShapeManagerV1);
+delegate_noop!(State: ignore WpCursorShapeDeviceV1);
+delegate_noop!(State: ignore ZwpRelativePointerManagerV1);
+delegate_noop!(State: ignore ZxdgOutputManagerV1);
+
+macro_rules! dispatch {
+    ($proxy:ty, $data:ty, |$state:ident, $from:ident, $event:ident, $with:ident, $q:ident| $body:block) => {
+        impl Dispatch<$proxy, $data> for State {
+            fn event(
+                $state: &mut Self,
+                $from: &$proxy,
+                $event: <$proxy as Proxy>::Event,
+                $with: &$data,
+                _: &Connection,
+                $q: &QueueHandle<Self>,
+            ) $body
+        }
+    };
+}
+dispatch!(WlRegistry, (), |state, registry, event, _data, q| {
+    match event {
+        wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } => match interface.as_str() {
+            "wl_compositor" => state.compositor = Some(registry.bind(name, version.min(4), q, ())),
+            "wl_shm" => state.shm = Some(registry.bind(name, 1, q, ())),
+            "wl_seat" => {
+                registry.bind::<WlSeat, _, _>(name, version.min(5), q, ());
+            }
+            "wl_output" => {
+                let proxy: WlOutput = registry.bind(name, version.min(4), q, ());
+                if let Some(manager) = &state.descriptions {
+                    manager.get_xdg_output(&proxy, q, name);
+                }
+                state.outputs.push(Output {
+                    id: name,
+                    name: String::new(),
+                    proxy,
+                    size: (0, 0),
+                    mode: (0, 0),
+                    scale: 1,
+                });
+            }
+            "zxdg_output_manager_v1" => {
+                let manager: ZxdgOutputManagerV1 = registry.bind(name, version.min(3), q, ());
+                for output in &state.outputs {
+                    manager.get_xdg_output(&output.proxy, q, output.id);
+                }
+                state.descriptions = Some(manager);
+            }
+            "zwlr_layer_shell_v1" => state.shell = Some(registry.bind(name, version.min(4), q, ())),
+            "wp_fractional_scale_manager_v1" => state.fractions = Some(registry.bind(name, 1, q, ())),
+            "wp_viewporter" => state.viewports = Some(registry.bind(name, 1, q, ())),
+            "wp_cursor_shape_manager_v1" => state.shapes = Some(registry.bind(name, 1, q, ())),
+            "zwp_relative_pointer_manager_v1" => state.relatives = Some(registry.bind(name, 1, q, ())),
+            _ => (),
+        },
+        wl_registry::Event::GlobalRemove { name } => {
+            let had = state.outputs.len();
+            state.outputs.retain(|output| output.id != name);
+            state.screens_changed |= had != state.outputs.len();
+        }
+        _ => (),
+    }
+});
+dispatch!(WlOutput, (), |state, proxy, event, _data, _q| {
+    let Some(output) = state.outputs.iter_mut().find(|output| &output.proxy == proxy) else {
+        return;
+    };
+    match event {
+        wl_output::Event::Name { name } => output.name = name,
+        wl_output::Event::Mode {
+            flags: WEnum::Value(flags),
+            width,
+            height,
+            ..
+        } if flags.contains(wl_output::Mode::Current) => output.mode = (width, height),
+        wl_output::Event::Scale { factor } => output.scale = factor.max(1),
+        wl_output::Event::Done => state.screens_changed = true,
+        _ => (),
+    }
+});
+dispatch!(ZxdgOutputV1, u32, |state, _proxy, event, id, _q| {
+    let Some(output) = state.outputs.iter_mut().find(|output| output.id == *id) else {
+        return;
+    };
+    match event {
+        zxdg_output_v1::Event::LogicalSize { width, height } => {
+            output.size = (width, height);
+            state.screens_changed = true;
+        }
+        zxdg_output_v1::Event::Name { name } if output.name.is_empty() => output.name = name,
+        _ => (),
+    }
+});
+dispatch!(WlSeat, (), |state, seat, event, _data, q| {
+    if let wl_seat::Event::Capabilities {
+        capabilities: WEnum::Value(has),
+    } = event
+    {
+        if !has.contains(wl_seat::Capability::Pointer) {
+            state.pointer = None;
+        } else if state.pointer.is_none() {
+            let pointer = seat.get_pointer(q, ());
+            let shape = state.shapes.as_ref().map(|shapes| shapes.get_pointer(&pointer, q, ()));
+            let relative = state
+                .relatives
+                .as_ref()
+                .map(|all| all.get_relative_pointer(&pointer, q, ()));
+            state.pointer = Some((pointer, shape, relative));
+        }
+    }
+});
+dispatch!(ZwpRelativePointerV1, (), |state, _proxy, event, _data, _q| {
+    if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event {
+        state.went.0 += dx;
+        state.went.1 += dy;
+    }
+});
+dispatch!(WlPointer, (), |state, _proxy, event, _data, _q| {
+    let press = match event {
+        wl_pointer::Event::Enter {
+            serial,
+            surface_x,
+            surface_y,
+            ..
+        } => {
+            state.entered = serial;
+            state.at = (surface_x as i32, surface_y as i32);
+            None
+        }
+        wl_pointer::Event::Motion {
+            surface_x, surface_y, ..
+        } => {
+            state.at = (surface_x as i32, surface_y as i32);
+            None
+        }
+        // The left button.
+        wl_pointer::Event::Button {
+            button: 272,
+            state: WEnum::Value(press),
+            ..
+        } => Some(press == wl_pointer::ButtonState::Pressed),
+        wl_pointer::Event::Leave { .. } => return state.moves.push(Move::Left),
+        _ => return,
+    };
+    state.moves.push(Move::At(state.at, press));
+});
+dispatch!(ZwlrLayerSurfaceV1, (), |state, surface, event, _data, _q| {
+    match event {
+        layer::Event::Configure { serial, .. } => {
+            surface.ack_configure(serial);
+            state.configured = true;
+        }
+        layer::Event::Closed => state.closed = true,
+        _ => (),
+    }
+});
+dispatch!(WpFractionalScaleV1, (), |state, _proxy, event, _data, _q| {
+    if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+        state.scale = Some(scale as f32 / 120.);
+    }
+});
+dispatch!(WlBuffer, u32, |state, _proxy, event, id, _q| {
+    if let wl_buffer::Event::Release = event {
+        state.free.push(*id);
+    }
+});
+
+/// Memory the compositor reads too.
+struct Memory {
+    at: *mut u8,
+    long: usize,
+    fd: OwnedFd,
+}
+impl Memory {
+    fn new(long: usize) -> Result<Self> {
+        // SAFETY: a new descriptor, owned here, of the size that is mapped and nothing else has.
+        unsafe {
+            let fd = libc::memfd_create(c"streamerz-chat".as_ptr(), libc::MFD_CLOEXEC);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let fd = OwnedFd::from_raw_fd(fd);
+            if libc::ftruncate(fd.as_raw_fd(), long as i64) < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let access = libc::PROT_READ | libc::PROT_WRITE;
+            let at = libc::mmap(std::ptr::null_mut(), long, access, libc::MAP_SHARED, fd.as_raw_fd(), 0);
+            if at == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(Self {
+                at: at.cast(),
+                long,
+                fd,
+            })
+        }
+    }
+    fn part(&mut self, from: usize, long: usize) -> &mut [u8] {
+        assert!(from + long <= self.long);
+        // SAFETY: inside the mapping, which lives as long as `self`, borrowed for as long as the slice.
+        unsafe { std::slice::from_raw_parts_mut(self.at.add(from), long) }
+    }
+}
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // SAFETY: mapped in `new` with this length.
+        unsafe { libc::munmap(self.at.cast(), self.long) };
+    }
+}
+
+struct Buffer {
+    id: u32,
+    proxy: WlBuffer,
+    busy: bool,
+    /// What changed since this one was last written.
+    old: Area,
+}
+/// Pictures of the window that take turns: one is never written while the compositor may read it.
+struct Buffers {
+    memory: Memory,
+    size: (i32, i32),
+    turns: Vec<Buffer>,
+}
+const TURNS: usize = 3;
+impl Buffers {
+    fn new(shm: &WlShm, q: &QueueHandle<State>, (w, h): (i32, i32), ids: &mut u32) -> Result<Self> {
+        let one = w * h * 4;
+        let memory = Memory::new(one as usize * TURNS)?;
+        let pool = shm.create_pool(memory.fd.as_fd(), one * TURNS as i32, q, ());
+        let turns = (0..TURNS as i32).map(|turn| {
+            *ids += 1;
+            Buffer {
+                id: *ids,
+                proxy: pool.create_buffer(one * turn, w, h, w * 4, wl_shm::Format::Argb8888, q, *ids),
+                busy: false,
+                old: Area::new(0, 0, w, h),
+            }
+        });
+        let turns = turns.collect();
+        pool.destroy();
+        Ok(Self {
+            memory,
+            size: (w, h),
+            turns,
+        })
+    }
+    /// The next free one, with all of `canvas` in it.
+    fn next(&mut self, canvas: &Canvas, damage: &[Area]) -> Option<&WlBuffer> {
+        for part in damage {
+            self.turns.iter_mut().for_each(|turn| turn.old = turn.old.join(*part));
+        }
+        let at = self.turns.iter().position(|turn| !turn.busy)?;
+        let (w, h) = self.size;
+        let one = (w * h * 4) as usize;
+        let turn = &mut self.turns[at];
+        canvas.copy(turn.old, self.memory.part(one * at, one), w as usize * 4);
+        (turn.busy, turn.old) = (true, Area::new(0, 0, 0, 0));
+        Some(&turn.proxy)
+    }
+}
+impl Drop for Buffers {
+    fn drop(&mut self) {
+        self.turns.iter().for_each(|turn| turn.proxy.destroy());
+    }
+}
+
+struct Surface {
+    surface: WlSurface,
+    layer: ZwlrLayerSurfaceV1,
+    viewport: Option<WpViewport>,
+    fraction: Option<WpFractionalScaleV1>,
+    /// What the compositor was told last.
+    placed: Option<(crate::Place, bool)>,
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        if let Some(fraction) = &self.fraction {
+            fraction.destroy();
+        }
+        if let Some(viewport) = &self.viewport {
+            viewport.destroy();
+        }
+        self.layer.destroy();
+        self.surface.destroy();
+    }
+}
+
+fn shape(chat: &Chat, at: (i32, i32)) -> Shape {
+    match chat
+        .drag
+        .as_ref()
+        .map_or_else(|| chat.hold(at.0, at.1), |drag| drag.hold)
+    {
+        Hold::Button(Button::Lock | Button::Hide) => Shape::Pointer,
+        Hold::Move => Shape::Move,
+        Hold::Pull(0, _) => Shape::NsResize,
+        Hold::Pull(_, 0) => Shape::EwResize,
+        Hold::Pull(a, b) if a == b => Shape::NwseResize,
+        Hold::Pull(..) => Shape::NeswResize,
+    }
+}
+
+/// False: this desktop has no overlay layer (GNOME).
+pub(crate) fn run(chat: &mut Chat) -> Result<bool> {
+    let connection = Connection::connect_to_env()?;
+    let mut queue = connection.new_event_queue();
+    let q = queue.handle();
+    connection.display().get_registry(&q, ());
+    let mut state = State::default();
+    queue.roundtrip(&mut state)?;
+    let Some(shell) = state.shell.take() else {
+        return Ok(false);
+    };
+    // The names, sizes and pointers of what was found.
+    queue.roundtrip(&mut state)?;
+    queue.roundtrip(&mut state)?;
+    let compositor = state.compositor.take().ok_or("No compositor")?;
+    let shm = state.shm.take().ok_or("No shared memory")?;
+    state.screens_changed = true;
+    let mut ids = 0;
+    let mut surface: Option<Surface> = None;
+    let mut buffers: Option<Buffers> = None;
+    // The screen it is on: which, and how large.
+    let mut on: Option<(u32, (i32, i32))> = None;
+    let mut wanted = None;
+    let mut pointer = None;
+    loop {
+        queue.dispatch_pending(&mut state)?;
+        if std::mem::take(&mut state.screens_changed) {
+            let names: Vec<&String> = state.outputs.iter().map(|output| &output.name).collect();
+            say(json!({"backend": "wayland", "screens": names}));
+            wanted = None;
+        }
+        if wanted.as_ref() != Some(&chat.screen) || state.closed {
+            wanted = Some(chat.screen.clone());
+            let mut outputs = state.outputs.iter();
+            let output = outputs.find(|o| o.name == chat.screen).or(state.outputs.first());
+            let now = output.map(|output| (output.id, output.bounds()));
+            if now.map(|now| now.0) != on.map(|on| on.0) || state.closed {
+                (surface, state.scale) = (None, None);
+                state.closed = false;
+            }
+            if now != on {
+                on = now;
+                chat.again();
+            }
+        }
+        for id in state.free.drain(..) {
+            for turn in buffers.iter_mut().flat_map(|all| &mut all.turns) {
+                turn.busy &= turn.id != id;
+            }
+        }
+        for moved in state.moves.drain(..) {
+            match moved {
+                Move::Left => {
+                    pointer = None;
+                    chat.hover(None);
+                }
+                Move::At(at, press) => {
+                    let global = if state.relatives.is_some() {
+                        (state.went.0 as f32, state.went.1 as f32)
+                    } else {
+                        ((at.0 + chat.place.x) as f32, (at.1 + chat.place.y) as f32)
+                    };
+                    chat.pointer(at, global, press);
+                    let now = shape(chat, at);
+                    if let Some((_, Some(device), _)) = &state.pointer {
+                        if pointer != Some((state.entered, now)) && !chat.locked {
+                            device.set_shape(state.entered, now);
+                            pointer = Some((state.entered, now));
+                        }
+                    }
+                }
+            }
+        }
+        let output = on.and_then(|on| state.outputs.iter().find(|output| output.id == on.0));
+        if let Some(output) = output {
+            chat.bounds = output.bounds();
+            let scale = state.scale.unwrap_or(output.scale as f32);
+            if chat.scale != scale {
+                chat.scale = scale;
+                chat.again();
+            }
+        }
+        if std::mem::take(&mut state.configured) {
+            if let Some(surface) = surface.as_mut().filter(|surface| surface.placed.is_none()) {
+                // Not as it is, so that the first picture says it all.
+                surface.placed = Some((chat.place, !chat.locked));
+                chat.again();
+            }
+        }
+        // It can't be drawn while the compositor holds every picture of it, or before it said the surface is there.
+        let can = output.is_some()
+            && surface.as_ref().is_none_or(|surface| surface.placed.is_some())
+            && buffers
+                .as_ref()
+                .is_none_or(|all| all.turns.iter().any(|turn| !turn.busy));
+        if can && chat.ready() {
+            let frame = chat.frame();
+            if frame.empty {
+                (surface, buffers) = (None, None);
+            } else if let Some(surface) = &mut surface {
+                show(chat, surface, &mut buffers, &frame, (&shm, &compositor, &q, &mut ids))?;
+            } else if let Some(output) = output {
+                surface = Some(open(chat, &state, output, &shell, &compositor, &q));
+            }
+        }
+        later(queue.flush())?;
+        if let Some(guard) = queue.prepare_read() {
+            // Nothing is due while it can't be drawn: only the compositor can change that.
+            let held = (!can).then(|| chat.until.take()).flatten();
+            let answered = wait(chat, connection.as_fd().as_raw_fd())?;
+            chat.until = chat.until.or(held);
+            if answered {
+                later(guard.read().map(|_| ()))?;
+            }
+        }
+    }
+}
+
+/// Nothing to read or no room to write yet is not a lost connection. What the compositor says of things already gone is
+/// read as nothing.
+fn later(done: std::result::Result<(), WaylandError>) -> Result {
+    match done {
+        Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        done => Ok(done?),
+    }
+}
+
+fn open(
+    chat: &Chat,
+    state: &State,
+    output: &Output,
+    shell: &ZwlrLayerShellV1,
+    compositor: &WlCompositor,
+    q: &QueueHandle<State>,
+) -> Surface {
+    let surface = compositor.create_surface(q, ());
+    let name = "streamerz-chat".to_owned();
+    let layer = shell.get_layer_surface(&surface, Some(&output.proxy), Layer::Overlay, name, q, ());
+    layer.set_anchor(Anchor::Top | Anchor::Left);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    // Its place is the screen's, panels or not.
+    layer.set_exclusive_zone(-1);
+    layer.set_size(chat.place.w as u32, chat.place.h as u32);
+    layer.set_margin(chat.place.y, 0, 0, chat.place.x);
+    // Both, or whole scales: a picture in pixels has to be told its size in points.
+    let viewport = (state.viewports.as_ref().filter(|_| state.fractions.is_some()))
+        .map(|viewports| viewports.get_viewport(&surface, q, ()));
+    let fraction = (state.fractions.as_ref().filter(|_| viewport.is_some()))
+        .map(|fractions| fractions.get_fractional_scale(&surface, q, ()));
+    surface.commit();
+    Surface {
+        surface,
+        layer,
+        viewport,
+        fraction,
+        placed: None,
+    }
+}
+
+fn show(
+    chat: &Chat,
+    surface: &mut Surface,
+    buffers: &mut Option<Buffers>,
+    frame: &Frame,
+    (shm, compositor, q, ids): (&WlShm, &WlCompositor, &QueueHandle<State>, &mut u32),
+) -> Result {
+    let area = pixels(chat.place, chat.scale);
+    let mut damage = frame.damage.clone();
+    if buffers.as_ref().is_none_or(|all| all.size != (area.w, area.h)) {
+        *buffers = Some(Buffers::new(shm, q, (area.w, area.h), ids)?);
+        damage = vec![Area::new(0, 0, area.w, area.h)];
+    }
+    let place = chat.place;
+    let moved = surface.placed != Some((place, chat.locked));
+    if moved {
+        surface.placed = Some((place, chat.locked));
+        surface.layer.set_size(place.w as u32, place.h as u32);
+        surface.layer.set_margin(place.y, 0, 0, place.x);
+        if chat.locked {
+            let nowhere = compositor.create_region(q, ());
+            surface.surface.set_input_region(Some(&nowhere));
+            nowhere.destroy();
+        } else {
+            surface.surface.set_input_region(None);
+        }
+        match &surface.viewport {
+            Some(viewport) => viewport.set_destination(place.w, place.h),
+            None => surface.surface.set_buffer_scale(chat.scale as i32),
+        }
+    }
+    if !damage.is_empty() {
+        if let Some(buffer) = buffers.as_mut().and_then(|all| all.next(&chat.paint.canvas, &damage)) {
+            surface.surface.attach(Some(buffer), 0, 0);
+            for part in &damage {
+                surface.surface.damage_buffer(part.x, part.y, part.w, part.h);
+            }
+        }
+    }
+    if moved || !damage.is_empty() {
+        surface.surface.commit();
+    }
+    Ok(())
+}

@@ -7,6 +7,7 @@ mod controls;
 mod dev;
 mod diag;
 pub mod error;
+#[cfg(feature = "test-support")]
 pub mod floating;
 mod i18n;
 mod sidebar;

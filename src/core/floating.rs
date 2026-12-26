@@ -115,6 +115,14 @@ impl Settings {
         }
         Ok(next)
     }
+    /// What decides which lines come and with which pictures: once it changes, the ones on the screen come again.
+    fn feed(&self) -> impl PartialEq + '_ {
+        (
+            [self.twitch, self.youtube, self.kick, self.tiktok, self.events],
+            [self.hide_commands, self.hide_bots, self.badges, self.avatars],
+            self.hidden.as_str(),
+        )
+    }
     fn accepts(&self, line: &Value) -> bool {
         let shown = match line["platform"].as_str() {
             Some("twitch") => self.twitch,
@@ -303,6 +311,8 @@ async fn write(pipe: &mut tokio::process::ChildStdin, msg: Value) -> Result<(), 
     Ok(())
 }
 pub static IMAGES: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// The desktop has other colours.
+pub static LOOK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 fn bot(e: &Engine, line: &Value) -> bool {
     let c = e.config();
@@ -348,14 +358,55 @@ fn pictures(line: &mut Value, opts: &Settings, missing: &mut std::collections::H
         }
     }
     for part in line["parts"].as_array().into_iter().flatten() {
-        add(&part["u"])
+        add(&part["u"]);
+        for over in part["over"].as_array().into_iter().flatten() {
+            add(&over["u"])
+        }
+    }
+    for picture in ["picture", "gif", "costIcon"] {
+        add(&line[picture])
     }
     if !files.is_empty() {
         line["files"] = Value::Object(files)
     }
 }
-fn config(e: &Engine, s: &Settings) -> Value {
-    json!({"appearance":crate::host::appearance(&e.config()),"settings":s,"lockLabel":tr("floating.lock"),"title":tr("floating.title")})
+/// How the app itself looks, and who "me" is: a line that says that name stands out, like on the Chat page.
+fn style(e: &Engine) -> Value {
+    let config = e.config();
+    json!({
+        "appearance": crate::host::appearance(&config),
+        "still": config.window.chat_still_emotes || crate::memory_saver(),
+        "me": super::chat::my_names(&config),
+    })
+}
+fn config(s: &Settings, style: &Value) -> Value {
+    let mut all = style.clone();
+    all["settings"] = json!(s);
+    all["title"] = tr("floating.title").into();
+    all["lockLabel"] = tr("floating.lock").into();
+    // Shown while it is unlocked and nobody wrote yet: how it will look, and what to do.
+    if !s.locked {
+        let shown = crate::engine::PLATFORMS.into_iter().zip([
+            tr("floating.hint_chat"),
+            tr("floating.hint_move"),
+            tr("floating.hint_lock"),
+        ]);
+        all["samples"] = shown
+            .map(|(platform, text)| json!({"platform": platform, "user": "Streamerz", "text": text}))
+            .collect();
+    }
+    all
+}
+/// A line as the window gets it, or nothing when it is hidden there.
+fn ready(e: &Engine, s: &Settings, mut line: Value, missing: &mut std::collections::HashSet<String>) -> Option<Value> {
+    if !s.accepts(&line) || (s.hide_bots && bot(e, &line)) {
+        return None;
+    }
+    pictures(&mut line, s, missing);
+    if let Some(line) = line.as_object_mut() {
+        line.remove("args");
+    }
+    Some(line)
 }
 async fn session(
     e: &Rc<Engine>,
@@ -374,15 +425,27 @@ async fn session(
     let mut pipe = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut opts = changes.borrow_and_update().clone();
-    write(&mut pipe, config(e, &opts)).await?;
+    let mut look = style(e);
+    write(&mut pipe, config(&opts, &look)).await?;
     let queue = Rc::new(EventQueue::default());
     let mut subs = events::Subs::new();
     events::update(&mut subs, &json!({"Chat":["Line","Alert","Removed"]}), true);
     e.listen_external(LISTENER, &subs, &queue);
     let mut missing = std::collections::HashSet::<String>::new();
+    let mut other = e.subscribe_config();
+    // What was said before it started, or while it was gone, is still worth its seconds.
+    let mut again = true;
     let mut pending: Option<oneshot::Sender<Value>> = None;
     let mut deadline = Some(tokio::time::Instant::now() + Duration::from_secs(8));
     loop {
+        if std::mem::take(&mut again) {
+            write(&mut pipe, json!({"clear":true})).await?;
+            for (age, line) in e.chat_since(u64::from(opts.seconds) * 1000) {
+                if let Some(line) = ready(e, &opts, line, &mut missing) {
+                    write(&mut pipe, json!({"line":line,"age":age})).await?;
+                }
+            }
+        }
         tokio::select! {
             _=async {if let Some(end)=deadline{tokio::time::sleep_until(end).await}},if deadline.is_some()=>return Err("Floating chat did not answer".into()),
             _=queue.overloaded()=>return Err("Floating chat fell behind".into()),
@@ -399,14 +462,25 @@ async fn session(
                     crate::host::changed();
                 }else if v["move"].is_object(){update(e,&v["move"])?;}
                 else if v["lock"]==true{update(e,&json!({"locked":true}))?;}
+                else if v["hide"]==true{update(e,&json!({"enabled":false}))?;}
                 else if let Some(shot)=v.get("shot"){
                     if let Some(tx)=pending.take(){let _=tx.send(shot.clone());deadline=None;}
                 }
             }
             change=changes.changed()=>{
                 change?;
-                opts=changes.borrow_and_update().clone();
-                write(&mut pipe,config(e,&opts)).await?;
+                let next=changes.borrow_and_update().clone();
+                again=next.feed()!=opts.feed();
+                opts=next;
+                write(&mut pipe,config(&opts,&look)).await?;
+            }
+            // The app's own look, accounts or moving emotes.
+            _=async{tokio::select!{_=other.changed()=>(),_=LOOK.notified()=>()}}=>{
+                let now=style(e);
+                if now!=look{
+                    look=now;
+                    write(&mut pipe,config(&opts,&look)).await?;
+                }
             }
             Some(tx)=shots.recv(),if pending.is_none()&&deadline.is_none()=>{
                 pending=Some(tx);
@@ -426,11 +500,9 @@ async fn session(
             event=queue.front()=>{
                 let mut v:Value=serde_json::from_str(&event)?;
                 queue.sent();
-                let mut line=v["data"].take();
+                let line=v["data"].take();
                 if v["event"]["type"]=="Removed"{write(&mut pipe,json!({"remove":line})).await?;}
-                else if opts.accepts(&line)&&!(opts.hide_bots&&bot(e,&line)){
-                    pictures(&mut line,&opts,&mut missing);
-                    if let Some(obj)=line.as_object_mut(){obj.remove("args");}
+                else if let Some(line)=ready(e,&opts,line,&mut missing){
                     write(&mut pipe,json!({"line":line})).await?;
                 }
             }
@@ -503,6 +575,34 @@ mod tests {
                 assert!(!s.accepts(&hidden));
             }
         }
+    }
+
+    #[test]
+    fn floating_chat_asks_for_every_picture_of_a_line() {
+        let s = Settings::default().patch(&json!({"avatars":true})).unwrap();
+        let mut line = json!({"avatar":"a","badges":[{"url":"b"},{"url":""}],"picture":"p","gif":"g","costIcon":"c",
+            "parts":[{"t":"hi"},{"e":"One","u":"u","over":[{"e":"Two","u":"o"}]}]});
+        let mut missing = Default::default();
+        pictures(&mut line, &s, &mut missing);
+        let mut names: Vec<&str> = missing.iter().map(String::as_str).collect();
+        names.sort();
+        assert_eq!(names, ["a", "b", "c", "g", "o", "p", "u"]);
+    }
+
+    #[test]
+    fn floating_chat_sends_lines_again_only_when_others_would_come() {
+        let s = Settings::default();
+        for (patch, again) in [
+            (json!({"kick":false}), true),
+            (json!({"hidden":"sam"}), true),
+            (json!({"badges":false}), true),
+            (json!({"x":300,"locked":true,"look":"bubble","opacity":20}), false),
+        ] {
+            assert_eq!(s.patch(&patch).unwrap().feed() != s.feed(), again, "{patch}");
+        }
+        assert_eq!(config(&s, &json!({}))["samples"].as_array().unwrap().len(), 3);
+        let locked = s.patch(&json!({"locked":true})).unwrap();
+        assert!(config(&locked, &json!({}))["samples"].is_null());
     }
 
     #[test]

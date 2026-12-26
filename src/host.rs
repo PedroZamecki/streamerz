@@ -325,6 +325,7 @@ pub fn set_look(change: impl FnOnce(&mut Look)) {
     if changed {
         emit(Event::Theme);
         LOOK_CHANGED.notify_one();
+        crate::core::floating::LOOK.notify_waiters();
     }
 }
 

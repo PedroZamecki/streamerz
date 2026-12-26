@@ -1065,6 +1065,11 @@ impl Engine {
         self.cfg.borrow().twitch.broadcaster.clone()
     }
 
+    /// Says when any setting changed.
+    pub fn subscribe_config(&self) -> watch::Receiver<Config> {
+        self.cfg.subscribe()
+    }
+
     /// Run `f` on the config, and save it soon (once for a burst of changes).
     pub fn change(self: &Rc<Self>, f: impl FnOnce(&mut Config)) {
         // Overlay pages follow their group's settings: only looked at while one listens.

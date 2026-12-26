@@ -29,7 +29,7 @@ fn backend_modules_do_not_import_a_frontend_toolkit() {
     // which the window shares with GPUI's renderers and the program never sees.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     check(&root.join("src"));
-    for leaf in ["streamerz-common", "streamerz-schema"] {
+    for leaf in ["streamerz-common", "streamerz-floating", "streamerz-schema"] {
         check(&root.join("crates").join(leaf));
     }
     let program = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();

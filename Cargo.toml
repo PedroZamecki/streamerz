@@ -10,10 +10,11 @@ path = "src/main.rs"
 
 [features]
 # Development instrumentation for the frontend (window captures, synthetic input, the MCP `ui` tool).
-dev-ui = ["streamerz-frontend/test-support"]
+dev-ui = ["streamerz-frontend/test-support", "streamerz-floating/test-support"]
 
 [dependencies]
 streamerz-frontend = { path = "frontend" }
+streamerz-floating = { path = "crates/streamerz-floating" }
 streamerz-common = { path = "crates/streamerz-common" }
 streamerz-schema = { path = "crates/streamerz-schema" }
 tokio = { version = "1.53.3", features = [
@@ -64,6 +65,10 @@ opt-level = 2
 [profile.dev.package.streamerz-live]
 opt-level = 2
 
+# And the lines of the floating chat, which it draws itself.
+[profile.dev.package.streamerz-floating]
+opt-level = 2
+
 # Fast local builds (`cargo fbuild` / `cargo frun`): incremental, no fat LTO, optimized dependencies.
 # Our own code isn't optimized: at opt-level 1 the main crate alone took 1700 s of processor time.
 # Without it all of our crates build in under 2 minutes, and what is heavy at work is a dependency.
@@ -94,6 +99,9 @@ opt-level = 3
 
 # Pixels again: fitting an emote took four times as long in small code.
 [profile.release.package.streamerz-live]
+opt-level = 3
+
+[profile.release.package.streamerz-floating]
 opt-level = 3
 
 # Every web page and list comes gzipped: small code takes a third more instructions to unzip one, and isn't
