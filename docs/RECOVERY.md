@@ -65,9 +65,16 @@ happens twice?
 | an overlay page made a film (Make OBS lighter) | Streamerz or OBS ends halfway, or OBS refuses a step | what is done is on disk before OBS hears of it: a swap that fails is put back at once, or later with "Put it back". A film that was never finished is deleted |
 | | its overlay changes | OBS shows the older look, and the Stream page says so with a button that makes it again |
 | the OBS module, in a development build | a build stops halfway, or is still being written | it is taken once nothing changed for 3 seconds, checked after it is copied, and put in place in one step. The one before stays as a backup |
-| optional OBS camera filter | OBS disconnects, an answer is lost, or an effect is timed | do not repeat a mutation. Read status after reconnect. The deadline is in OBS and a restart clears the choice |
-| tracking and rendering | hidden or resized camera, stalled device, slow worker or missing runner | bypass when unavailable, dispose on hide and resize, skip busy samples, expire stale points and retry device or worker failures with increasing waits. A missing runner needs a compatible build |
-| face add-on installation | OBS is open, the reviewed path changes, the signature fails or the disk fills | require private approval with OBS closed, verify the signed file, recheck before replacement and keep the earlier binary |
+| face filters: what is on | OBS closes, crashes or changes its scene collection | Streamerz remembers it, and puts it on again once OBS is back, asking up to six times over a minute while OBS starts. What goes by itself after some seconds isn't put on again. A camera that is added later gets it then |
+| | the connection drops, and OBS stays | OBS goes on by itself. Streamerz asks what is on before it says anything, so nothing is put on twice |
+| | an answer is lost | nothing is sent again by itself. The page asks for what is on |
+| | Streamerz closes or crashes | what is on stays, and what has a time ends in OBS. The page reads it when it opens |
+| face filters: in OBS | the camera is hidden, off, or changes its size | the thread ends and its memory goes back, and starts anew when the camera shows |
+| | the tracker is slow or the computer busy | OBS never waits: it looks less often, and an old answer is dropped after 0.3 seconds |
+| | the tracker or the graphics card fails, or the card is reset | the camera shows as it is, and it is tried again after 1 second, then 2, up to a minute. The page says so |
+| | a look or a picture is wrong or gone | a wrong one is refused with the reason and what was on stays. A picture source that goes away takes only itself off |
+| face filters: the add-on | OBS is open, the reviewed place changes, the signature is wrong or the disk is full | nothing is put in place, and the page says what to do. The earlier file is kept as a backup |
+| a look of your own | the disk is full or Streamerz closes halfway | it is written whole or not at all. A file that isn't right is refused when it is put on, and stays as it is |
 | a film the OBS module plays | its file is missing, cut short or damaged | the last picture stays, and the file is tried again after 2 seconds, then 4, up to a minute |
 | Own servers (WebSocket, HTTP, UDP, Stream Deck, custom) | another program holds the port | shown as an error, taken as soon as it is free, the error goes away |
 | Browser extension | the browser, a tab or Streamerz restarts | connects again and follows the same live |

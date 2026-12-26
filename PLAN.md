@@ -390,16 +390,16 @@ For every item:
 
 ## Open items
 
-### Optional OBS face filters (1.17.0)
+### Face filters (1.17.0)
 
-- [ ] Finish the separate, opt-in camera filter on Windows and Linux. Keep inference inside OBS,
-  off when hidden and separate from the normal module. Use only a local camera input already
-  configured in OBS. No identity, age or gender inference. Never retain or export camera samples,
-  landmark positions or scores.
-- [ ] Validate the detector and cropped landmark runner on synthetic heads. Compare CPU and integrated
-  graphics at 720p30, including OBS frame times, memory, lag, reacquisition and false positives.
-- [ ] Verify installation, the gallery and controls, actions 99770 to 99773, triggers 99774 to 99779,
-  MCP and synthetic pictures on both platforms before distributing the add-on.
+- [x] A plugin of its own in OBS for Windows and Linux: finds and follows up to three faces on the processor, draws 38
+  looks (solids, paint, effects, bends, colours) and own pictures. Nothing runs while nothing is on or the camera is hidden.
+- [x] The Face filters page, sub-actions 99770 to 99773, triggers 99774 to 99779 and 99791 to 99793, `obs_face` in MCP,
+  own looks, both languages.
+- [x] Measured and tested on drawn heads on Linux, with software and integrated graphics.
+- [ ] By hand on Windows: Direct3D 11, the real compiler's build, the cost on that laptop (docs/TESTING.md).
+- [ ] With a real camera and real people: glasses, beards, darker rooms, moving fast.
+- No recognising of who someone is, no age and no gender, now or later.
 
 ### Releases and measurements
 

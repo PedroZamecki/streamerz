@@ -321,18 +321,20 @@ form on the current sections page, allowing offline layout checks without connec
   on domain `integrations` exposes `streamlabs.test_alert`, `streamlabs.test_result`,
   `streamlabs.recent_activity` and `streamelements.loyalty_lookup`.
 
-## Optional OBS face filters
+## Face filters
 
-`obs_face` works on an already connected, local OBS. `gallery` lists preset IDs without
-contacting OBS. `list` reads input names and kinds, including cameras and images.
-`install` opens a private review. The caller cannot supply a binary, destination or approval.
-`status`, `set`, `next` and `off` take a camera `source` and optional `connectionId`.
-`set` requires a `preset`, for example `royal,midnight`, or `picture` with the `picture`
-name from the image list and `point` from 0 to 477. Options include size, x, y, angle,
-opacity, tint (#rrggbb), faces (1 to 3) and seconds (0 to 3600). A timed effect ends in
-OBS. If a reply goes missing, use status before deciding what to do. Never replay next blindly.
+`obs_face` does everything the Face filters page does, on the OBS of this computer. See [Face filters](FACE-FILTERS.md).
 
-Sub-actions 99770 to 99773 set, remove, cycle or time an effect. Triggers 99774 to 99779
-are mouth open, eyebrows raised, smile, blink, found and lost. The module requests no
-events by default. There is no camera screenshot, score or face coordinate in this tool.
-For a picture, pass a single built-in preset to `gallery`. It returns a synthetic example, even offline.
+| op | what it does |
+| --- | --- |
+| `gallery` | The looks (id, name, group, whether they take a colour), your own ones and the places. With `look`, a picture of it. Needs no OBS. |
+| `list` | The cameras and image sources in OBS, and whether the add-on is `ready`, `missing` or waits for a `restart`. |
+| `install` | Asks in the window, then puts the add-on in place. The caller can't answer for the person or choose the file. |
+| `status` | What is on a camera, the faces seen, and the cost. |
+| `set`, `add` | Puts looks on: in place of all others, or besides them. `look` (or several with commas), `file` or `picture` with its options, or `layers`. `seconds` makes it go by itself. |
+| `remove`, `next`, `off` | Takes one off by its `key` or `look`, goes on to the next one (of a `group`), takes all off. |
+| `picture` | Any of these on a drawn head, with `turn`, `tilt` and an expression (`doing`). Look at it before putting something on. |
+| `art`, `save_look`, `delete_look` | The text a look is made of, and [looks of your own](FACE-LOOKS.md). |
+
+Pictures are always of a drawn head: no answer has a picture, a point or a score of a real face. When an answer is lost,
+ask for `status` before asking again, as `next` would go on twice.

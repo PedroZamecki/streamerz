@@ -168,21 +168,9 @@ stops sampling on the first OBS video tick after four seconds.
 
 ## Face filters (1.17.0)
 
-The camera filter lives in its own optional OBS plugin, `streamerz-face`. Its inference
-backend runs locally. A build without one says so before reading any camera. The ordinary
-module never loads it. Choosing **Install** in **Settings > Add-ons > Face filters** asks
-in the window before downloading the filter. It uses the OBS release signature and its
-own plugin folder. Close OBS before approving the file change. Restart OBS when ready.
+They are a plugin of their own, `streamerz-face`, in the same signed release: this module never loads it or knows of it,
+and Streamerz downloads it only after a yes. How to use it is in [Face filters](FACE-FILTERS.md).
 
-Connect to OBS on this computer. **Find cameras** reads input names and kinds. Pick an
-existing camera and a preset. The effect follows this camera in all scenes where it is used.
-Choose a picture already in OBS as an image source to pin it to a landmark. Adjust size,
-offset, angle, tint, opacity, number of faces and time. **Measure** reads the last worker
-time and target sample rate. This excludes the GPU and other OBS work. Use OBS's Virtual
-Camera if another program needs the result.
-
-Camera frames, landmark positions and expression scores stay in OBS memory. OBS can still
-stream or record the filtered picture as usual. Enabled action triggers request only the
-corresponding edges and camera name when applying a preset. Apply again after changing
-triggers. The selection lasts for this OBS session, or until its time ends or it is removed.
-Previews use only the synthetic test head, including in MCP.
+Streamerz speaks to it through obs-websocket (vendor `streamerz-face`, request `filter`): it says which looks go on which
+camera, and which words it waits to hear. What the answers hold is in the module's own `docs/PROTOCOL.md`. What is on
+isn't in the scene collection: Streamerz keeps it in memory, and puts it on again when OBS or a scene collection comes back.
