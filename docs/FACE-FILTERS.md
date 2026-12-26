@@ -1,7 +1,7 @@
 # Face filters
 
 Looks that follow your face on a camera in OBS: hats, glasses, make-up, face paint, animals, effects, funny shapes,
-colours, and your own pictures. They work on Windows and Linux, with the graphics chip that is in the processor.
+colours, your own pictures, and no more room behind you: blurred, dark, grey or gone, with no green screen. They work on Windows and Linux, with the graphics chip that is in the processor.
 
 It all happens inside OBS on your computer. Nothing about a face is saved or sent, and nothing works out who it is, how
 old they are or anything else about them. Streamerz only hears one word, such as `smile`, and only when one of your
@@ -24,6 +24,9 @@ delete that file from OBS's plugin folder.
 - **Your own picture** puts a picture file, or an image source of OBS, on any place of the face. A transparent PNG looks
   best, and an animated GIF plays.
 - **Faces** is how many people can wear it at once, up to three.
+- **Behind you** has the room blurred, dimmed, grey or gone. Gone means whatever is under the camera in the scene shows
+  there. If the graphics card ever fails, the whole picture is hidden or blurred until it is back, never your room shown.
+  Hands and loose hair can flicker a little, more so in the dark.
 - Some looks wait for you: open your mouth for the rainbow, smile for the hearts, wink for the stars, send a kiss.
 - Everything stays on until you take it off or OBS closes. While Streamerz is open it puts it on again when OBS returns.
 
@@ -41,19 +44,21 @@ An assistant can do all of it through [MCP](MCP.md) with `obs_face`.
 
 ## What it costs
 
-Nothing while nothing is on, while the camera isn't shown, or without the add-on. With something on, one quiet thread of
-OBS looks at the camera up to 20 times a second, less often on a slow or busy computer, and less again while nobody is
-there. OBS never waits for it: a late answer is only used later.
+Nothing while nothing is on, while the camera isn't shown, or without the add-on. With something on, the graphics card
+does nearly all of it: it looks for the face (up to 30 times a second, 15 while you hold still) and draws. Pictures
+never leave it. OBS never waits: a late answer is only used later. A card without OpenGL 4.3 or Direct3D 11 leaves the
+search to one quiet thread of the processor, which looks less often on a slow or busy computer.
 
-Measured on a laptop with an Intel i7-1355U and its own graphics (Iris Xe), a drawn head moving, other programs open:
+Measured on two laptops with the graphics inside their processors, a drawn head moving. Each is on top of the camera
+alone, the processor's of all of its 12 threads:
 
-| Camera | On | Processor | Graphics, each picture | Memory |
-| --- | --- | --- | --- | --- |
-| 720p, 30 a second | make-up | 1.7% | 0.36 ms | 40 MB more |
-| | sunglasses | 1.6% | 0.60 ms | 43 MB more |
-| | crown, make-up and hearts | 1.9% | 0.88 ms | 64 MB more |
-| 1080p, 60 a second | make-up | 1.4% | 0.86 ms | 46 MB more |
-| | crown, make-up and hearts | 1.3% | 1.33 ms | 88 MB more |
+| Camera | On | Processor | Graphics, each picture |
+| --- | --- | --- | --- |
+| Linux, i7-1355U, 720p, 30 a second | sunglasses | 0.14% | 2.5 to 5.7 ms |
+| | the room blurred or taken away | 0.08% | 3.5 ms |
+| Linux, 1080p, 60 a second | sunglasses, crown or make-up | 0.6% | 4 ms |
+| | the room blurred or taken away | 0.1% | 1.5 to 3.7 ms |
+| Windows, Ryzen 5 5500U, 720p, 30 a second | sunglasses | 0.09% | 4 ms |
 
 No picture came late. **Measure** on the page shows what it takes on your computer.
 
@@ -64,5 +69,6 @@ No picture came late. **Measure** on the page shows what it takes on your comput
 | Nothing shows | Is the camera in the scene that is on? Is there light on the face? A face far away or turned to the side is harder to find. |
 | It says OBS runs without the add-on | Install it, then restart OBS. |
 | The camera isn't in the list | It has to be a camera source in OBS (Video Capture Device, or PipeWire on Linux), not a window or a capture card shown as media. |
-| It trembles or lags | More light helps the most. Close what keeps the processor busy: the looks a second go down before OBS slows down. |
+| It trembles or lags | More light helps the most. Close what keeps the graphics card busy. |
+| "This graphics card can't tell people from the room" | **Behind you** needs OpenGL 4.3 or Direct3D 11. |
 | The mark lags behind when moving fast | That is normal: a look takes some milliseconds, and the movement between is guessed. |

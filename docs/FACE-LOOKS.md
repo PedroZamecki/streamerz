@@ -41,7 +41,7 @@ person), `kiss`. Colours are `#rrggbb`. `dye: true` marks what takes the colour 
 
 | | |
 | --- | --- |
-| id, group | its name, and one of animals, glasses, hats, makeup, paint, shape, magic, season, colour |
+| id, group | its name, and one of animals, glasses, hats, makeup, paint, shape, magic, season, colour, room |
 | when | the whole look only during an expression |
 | on | the place the parts hang on (`eyes`) |
 | fit | true: grows with the width of the head |
@@ -87,6 +87,19 @@ of an outline. `closed: false` with `width` makes a line, and `taper` thins its 
 
 `gray` and `edge` (darker corners) from 0 to 1. `warm`, `contrast` and `bright` from -1 to 1. A look with only a tone
 doesn't look for a face at all.
+
+## behind: the room
+
+What happens to all that isn't a person, each from 0 to 1: `clear` (1 takes it away, and whatever is under the camera in
+the scene shows), `blur`, `dim` and `gray`. A look with only this doesn't look for a face. Together with parts or paint
+those are drawn over it, so a hat is never cut.
+
+```json
+{"id": "stage", "group": "room", "behind": {"dim": 0.8, "blur": 0.4}}
+```
+
+While the model isn't ready, or after the graphics card failed, everything counts as room: it never shows by accident.
+It needs a card with OpenGL 4.3 or Direct3D 11. On another one it's refused with the reason.
 
 ## Limits
 
