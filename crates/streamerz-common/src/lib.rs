@@ -2,6 +2,7 @@
 //! file writes, zip archives, files packed into the program, the colours, and enough of pictures to read theirs.
 
 pub mod color;
+pub mod faces;
 pub mod fileio;
 pub mod film;
 pub mod fmt;

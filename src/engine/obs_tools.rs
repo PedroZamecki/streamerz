@@ -94,6 +94,53 @@ impl Engine {
     pub(super) async fn obs_tool(self: &Rc<Self>, ctx: &mut Ctx, o: &Obj, kind: u64) -> Result<(), String> {
         let text = |ctx: &Ctx, key: &str| self.expand(ctx, s(o, key)).trim().to_string();
         match kind {
+            99770..=99773 => {
+                let op = match kind {
+                    99770 if o.get("alone") == Some(&json!(true)) => "set",
+                    99770 | 99773 => "add",
+                    99771 if text(ctx, "look").is_empty() => "off",
+                    99771 => "remove",
+                    _ => "next",
+                };
+                let mut req = json!({"op": op, "connectionId": s(o, "connectionId"), "camera": text(ctx, "sourceName"),
+                    "look": text(ctx, "look"), "group": text(ctx, "group")});
+                if matches!(kind, 99770 | 99773) {
+                    for (key, field) in [
+                        ("file", "file"),
+                        ("on", "place"),
+                        ("size", "size"),
+                        ("x", "x"),
+                        ("y", "y"),
+                        ("angle", "angle"),
+                        ("opacity", "opacity"),
+                        ("color", "color"),
+                    ] {
+                        req[key] = text(ctx, field).into();
+                    }
+                }
+                if kind == 99773 {
+                    let seconds = text(ctx, "seconds");
+                    // Without a good time it would stay on.
+                    if !seconds
+                        .parse::<u32>()
+                        .is_ok_and(|seconds| (1..=3600).contains(&seconds))
+                    {
+                        return Err(crate::i18n::trf(
+                            "face.bounds",
+                            &[("name", "seconds"), ("low", "1"), ("high", "3600")],
+                        ));
+                    }
+                    req["seconds"] = seconds.into();
+                }
+                let done = crate::core::face::request(self, &req).await?;
+                let names: Vec<&str> = done["layers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|l| l["name"].as_str())
+                    .collect();
+                ctx.args.insert("faceFilters".into(), names.join(", ").into());
+            }
             // Move, size, rotate or crop a source: what is filled in changes, the rest stays.
             99750 => {
                 let (scene, id) = self.obs_item(ctx, o).await?;

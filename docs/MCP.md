@@ -343,3 +343,21 @@ It never reads the desktop. For example, to place chat on the first screen, send
 | look | default, compact or bubble |
 | keyCode, modifierMask | same codes as Hotkeys. The key is 120 (F9) unless set. Zero turns off the lock shortcut |
 | excludeCapture | boolean, available when `canExcludeCapture` is true on Windows |
+
+## Face filters
+
+`obs_face` does everything the Face filters page does, on the OBS of this computer. See [Face filters](FACE-FILTERS.md).
+
+| op | what it does |
+| --- | --- |
+| `gallery` | The looks (id, name, group, whether they take a colour), your own ones and the places. With `look`, a picture of it. Needs no OBS. |
+| `list` | The cameras and image sources in OBS, and whether the add-on is `ready`, `missing` or waits for a `restart`. |
+| `install` | Asks in the window, then puts the add-on in place. The caller can't answer for the person or choose the file. |
+| `status` | What is on a camera, the faces seen, and the cost. |
+| `set`, `add` | Puts looks on: in place of all others, or besides them. `look` (or several with commas), `file` or `picture` with its options, or `layers`. `seconds` makes it go by itself. |
+| `remove`, `next`, `off` | Takes one off by its `key` or `look`, goes on to the next one (of a `group`), takes all off. |
+| `picture` | Any of these on a drawn head, with `turn`, `tilt` and an expression (`doing`). Look at it before putting something on. |
+| `art`, `save_look`, `delete_look` | The text a look is made of, and [looks of your own](FACE-LOOKS.md). |
+
+Pictures are always of a drawn head: no answer has a picture, a point or a score of a real face. When an answer is lost,
+ask for `status` before asking again, as `next` would go on twice.

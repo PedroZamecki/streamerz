@@ -236,6 +236,8 @@ module otherwise. "Display" needs a hidden X display.
 | `torture.py` | Everything at once in cycles, to see leaks | Display |
 | `stress.py` | The busiest public chats against two independent readers | Network |
 | `crash.py` | Crashes a release build and sees it come back | Display |
+| `face-page.py` | The Face filters page beside a stand-in OBS: looks on and off, their options, OBS closing and coming back | Display, `dev-ui` build |
+| `test-face-module.py` | The face filters end to end: Streamerz, a private OBS and the real add-on on a camera with a drawn head, and OBS crashing in the middle | OBS, a streamerz-obs test build |
 | `stream-cost.py` | What the Stream page costs beside a live OBS | Real graphics card, OBS |
 | `test-lighter.py` | Overlay pages made into films and put back, and what OBS saves | OBS |
 | `test-obs-module.py` | The OBS module inside a private OBS | Display, OBS |
@@ -346,3 +348,19 @@ Disconnect the selected display, reconnect, change resolution and sleep past a m
 lifetime. Verify that chat remains reachable and old messages go away. Close the main
 window to the tray and use the shortcut and tray controls. Check that hiding floating chat
 removes its child process.
+
+### Face filters (1.17.0), on Linux with an i7-1355U and Iris Xe
+
+| Command | Result |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked` | clean; 2175 passed, 21 ignored |
+| `cargo xwin check --features dev-ui` | clean |
+| `ui-smoke.py`, and with `--locale pt_BR` | passed |
+| `face-page.py`: English, Portuguese, light theme | passed |
+| `mcp_smoke.py` | 132 tools passed |
+| `test-face-module.py` | passed: a face found, a smile, a face lost, one for 2 seconds, OBS killed and back, off again with no thread left |
+| `hidden.py` (release build) | 6.7 MB alone, 13.7 MB with OBS, 0.00% idle |
+| `crash.py` (release build) | passed |
+| `ctest -R "face\|tracking\|inference"` in streamerz-obs | 9 of 9 passed |
+
+Not run: the add-on on Windows with Direct3D 11 and built by Visual Studio, GitHub's own jobs, and a real camera with a person.

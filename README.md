@@ -367,7 +367,7 @@ word in your language, a fix, a feature.
   [DEVELOPING.md](DEVELOPING.md) has how it works inside; [PLAN.md](PLAN.md) has the decisions and what comes next.
 - **Found a security problem?** Please don't post it: [SECURITY.md](SECURITY.md).
 
-More guides: [Chat](docs/CHAT.md), [Built-in chat commands](docs/COMMANDS.md), [Overlays](docs/OVERLAYS.md),
+More guides: [Chat](docs/CHAT.md), [Built-in chat commands](docs/COMMANDS.md), [Overlays](docs/OVERLAYS.md), [Face filters](docs/FACE-FILTERS.md),
 [Integrations](docs/INTEGRATIONS.md) (Streamlabs Desktop, donations, webhooks, hotkeys, files),
 [MCP](docs/MCP.md), [Plugins](PLUGINS.md), [what each chat effect does](CHAT.md).
 

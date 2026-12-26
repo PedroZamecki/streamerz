@@ -150,7 +150,9 @@ pub fn trigger_categorize(name: &str) -> String {
     }
     // OBS Studio
     else if let Some(rest) = name.strip_prefix("Obs") {
-        if rest.contains("Scene") {
+        if crate::core::face::TRIGGERS.iter().any(|t| t.3 == name) {
+            "OBS Studio/Face Filters".into()
+        } else if rest.contains("Scene") {
             "OBS Studio/Scenes & Sources".into()
         } else if rest.contains("Streaming") || rest.contains("Recording") {
             "OBS Studio/Streaming & Recording".into()

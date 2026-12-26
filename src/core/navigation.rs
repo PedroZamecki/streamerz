@@ -28,6 +28,7 @@ pub const NAV: &[Section] = &[
             ("Timers", "nav.page.timers", "timer"),
             ("Files", "nav.page.files", "file-text"),
             ("Overlays", "nav.page.overlays", "layers"),
+            ("Faces", "nav.page.faces", "scan-face"),
             ("Sounds", "nav.page.sounds", "volume-2"),
             ("Queues", "nav.page.queues", "list-ordered"),
             ("Groups", "nav.page.groups", "folder"),

@@ -30,5 +30,6 @@ pub mod rows;
 pub mod sections;
 pub mod slot;
 pub mod tabs;
+pub mod tiles;
 pub mod tip;
 pub mod tree;

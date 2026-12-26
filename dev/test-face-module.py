@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""The face filters end to end: Streamerz, a real OBS and the real add-on, on a camera that shows a drawn head.
+
+    DISPLAY=:99 python3 -P dev/test-face-module.py FOLDER [target/fast/Streamerz] [--out FOLDER]
+
+FOLDER is a build of streamerz-obs with STREAMERZ_FACE and STREAMERZ_OBS_TEST (streamerz-face.so and drawn-camera.so).
+OBS and Streamerz are private ones, with settings of their own in a temporary folder. No device is opened, and no
+picture of a person is made or needed. It takes about a minute.
+"""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "dev"))
+import harness  # noqa: E402
+
+CONNECTION = "c0000000-0000-4000-8000-000000000001"
+SMILE, FOUND, LOST = 99776, 99778, 99779
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value if isinstance(value, str) else json.dumps(value))
+
+
+def client(port, name=None):
+    harness.PORT = port
+    return harness.Ws(expected_name=name)
+
+
+def obs_settings(config, build, port):
+    # The version of the camera is one only the test's plugin has: without it, no source and no device.
+    camera, scene = str(uuid.uuid4()), str(uuid.uuid4())
+    write(config / "global.ini", "[General]\nBrowserHWAccel=false\n")
+    write(config / "user.ini", "[General]\nFirstRun=true\n[Basic]\nProfile=Untitled\nProfileDir=Untitled\nSceneCollection=Untitled\n"
+          "SceneCollectionFile=Untitled\n")
+    write(config / "basic/profiles/Untitled/basic.ini", "[General]\nName=Untitled\n[Video]\nBaseCX=640\nBaseCY=360\nOutputCX=640\nOutputCY=360\n"
+          "FPSType=0\nFPSCommon=30\n")
+    write(config / "basic/scenes/Untitled.json", {
+        "name": "Untitled", "current_scene": "Scene", "current_program_scene": "Scene", "scene_order": [{"name": "Scene"}], "sources": [
+            {"name": "Lens", "uuid": camera, "id": "v4l2_input", "versioned_id": "v4l2_input_v9", "settings": {}, "enabled": True},
+            {"name": "Scene", "uuid": scene, "id": "scene", "versioned_id": "scene", "enabled": True, "settings": {"id_counter": 1, "items": [
+                {"name": "Lens", "source_uuid": camera, "visible": True, "id": 1, "pos": {"x": 0, "y": 0}, "scale": {"x": 1, "y": 1}, "align": 5}]}}],
+        "groups": [], "transitions": [], "modules": {}, "version": 2})
+    write(config / "plugin_config/obs-websocket/config.json", {"server_enabled": True, "server_port": port, "auth_required": False,
+                                                               "first_load": False, "alerts_enabled": False})
+    for name in ("streamerz-face", "drawn-camera"):
+        target = config / f"plugins/{name}/bin/64bit"
+        target.mkdir(parents=True)
+        shutil.copy(build / f"{name}.so", target)
+
+
+class Obs:
+    def __init__(self, folder, port):
+        self.port = port
+        env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":99"), QT_QPA_PLATFORM="xcb", HOME=str(folder), XDG_CONFIG_HOME=str(folder),
+                   XDG_CACHE_HOME=f"{folder}/cache", XDG_DATA_HOME=f"{folder}/data")
+        for key in ("WAYLAND_DISPLAY", "OBS_PLUGINS_PATH", "OBS_PLUGINS_DATA_PATH"):
+            env.pop(key, None)
+        self.log = (folder / "obs.log").open("a")
+        self.process = subprocess.Popen(["obs", "--multi", "--disable-missing-files-check", "--disable-shutdown-check", "--disable-updater"],
+                                        env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 40
+        while True:
+            try:
+                self.ws = client(port)
+                break
+            except OSError:
+                if time.monotonic() > deadline or self.process.poll() is not None:
+                    self.process.kill()
+                    raise SystemExit("FAILED: the private OBS did not start")
+                time.sleep(.2)
+        self.ws.ask({"op": 1, "d": {"rpcVersion": 1, "eventSubscriptions": 0}})
+
+    def request(self, kind, **data):
+        while True:
+            answer = self.ws.ask({"op": 6, "d": {"requestId": "x", "requestType": kind, "requestData": data}})["d"]
+            if answer["requestStatus"].get("code") != 207:
+                break
+            time.sleep(.2)
+        assert answer["requestStatus"]["result"], (kind, answer["requestStatus"])
+        return answer.get("responseData") or {}
+
+    def picture(self):
+        return base64.b64decode(self.request("GetSourceScreenshot", sourceName="Scene", imageFormat="png")["imageData"].split(",")[1])
+
+    def threads(self):
+        return len(os.listdir(f"/proc/{self.process.pid}/task"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("binary", nargs="?", type=Path, default=ROOT / "target/fast/Streamerz")
+    parser.add_argument("--out", type=Path, default=ROOT / "target/face-module")
+    args = parser.parse_args()
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    port, obs_port = free_port(), free_port()
+    name = "Streamerz face test " + uuid.uuid4().hex
+    with tempfile.TemporaryDirectory(prefix="streamerz-face-") as scratch:
+        folder = Path(scratch)
+        obs_settings(folder / "obs-studio", args.build.resolve(), obs_port)
+        write(folder / "app/fixture.json", {
+            "setup_completed": True, "start_hidden": True, "updates": "ignore", "instance_name": name, "websockets": {"port": port},
+            "obs": {"connections": [{"id": CONNECTION, "name": "Test", "host": "127.0.0.1", "port": obs_port, "password": "", "version": 5,
+                                     "autoConnect": True, "reconnect": True, "retryInterval": 1}]}})
+        binary = Path(shutil.copy2(args.binary, folder / "Streamerz"))
+        env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":99"), HOME=scratch, XDG_CONFIG_HOME=scratch, XDG_CACHE_HOME=f"{scratch}/cache",
+                   XDG_DATA_HOME=f"{scratch}/data", STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(port))
+        env.pop("WAYLAND_DISPLAY", None)
+        obs = Obs(folder, obs_port)
+        with (out / "streamerz.log").open("w") as log:
+            app = subprocess.Popen([str(binary), "--hidden", "--config", str(folder / "app/fixture.json")], env=env, stdout=log, stderr=log)
+
+        def until(what, check, seconds=15):
+            began = time.monotonic()
+            while not (found := check()):
+                if time.monotonic() - began > seconds or app.poll() is not None:
+                    raise SystemExit(f"FAILED: {what}")
+                time.sleep(.1)
+            print(f"ok   {what} ({time.monotonic() - began:.1f} s)", flush=True)
+            return found
+
+        try:
+            ws = None
+            for _ in range(200):
+                try:
+                    ws = client(port, name)
+                    break
+                except OSError:
+                    time.sleep(.1)
+            assert ws, "no Streamerz"
+
+            def ask(request, **more):
+                return ws.ask({"request": request, "id": "t", **more})
+
+            def face(op, **more):
+                return ask("StreamerzObsFace", op=op, **more)
+
+            def runs(action):
+                said = ask("StreamerzActionHistory", actionId=action, limit=50)
+                return len(next(value for value in said.values() if isinstance(value, list)))
+
+            def keys():
+                return [layer["key"] for layer in face("status", camera="Lens").get("layers", [])]
+
+            for number, code in enumerate((SMILE, FOUND, LOST), 1):
+                saved = ask("StreamerzSave", what="action", item={
+                    "id": f"a{number}", "name": f"Face {code}", "enabled": True, "subActions": [{"type": 1002, "value": "10", "enabled": True}],
+                    "triggers": [{"id": f"t{number}", "type": code, "enabled": True}]})
+                assert saved["status"] == "ok", saved
+            ask("StreamerzConnection", kind="obs_connection", itemId=CONNECTION, action="connect")
+            found = until("OBS is connected and has the add-on", lambda: (said := face("list")).get("addon") == "ready" and said, 30)
+            assert found["cameras"] == ["Lens"], found
+            time.sleep(1)
+            idle, plain = obs.threads(), obs.picture()
+            (out / "off.png").write_bytes(plain)
+            assert sum(runs(f"a{n}") for n in (1, 2, 3)) == 0, "with nothing on, nothing is heard"
+
+            on = face("set", look="crown,shades", camera="Lens")
+            assert on["status"] == "ok" and [layer["key"] for layer in on["layers"]] == ["crown", "shades"], on
+            until("a face is found", lambda: face("status").get("facesSeen") == 1)
+            until("the action for a face found runs", lambda: runs("a2"))
+            (out / "on.png").write_bytes(obs.picture())
+            until("the action for a smile runs", lambda: runs("a1"))
+            until("the action for a face lost runs, and it is found again", lambda: runs("a3") and runs("a2") > 1, 20)
+            cost = face("status")
+            assert obs.threads() > idle, (idle, obs.threads())
+            print(f"     {cost['looksPerSecond']} looks a second, {cost['lookMicroseconds'] / 1000:.1f} ms each, {cost['processorPercent']}% of the processor")
+
+            face("add", look="love", seconds=2)
+            assert keys() == ["crown", "shades", "love+"], keys()
+            until("one for 2 seconds goes by itself", lambda: keys() == ["crown", "shades"], 5)
+
+            # OBS crashes with looks on, and comes back without them.
+            obs.process.send_signal(signal.SIGKILL)
+            obs.process.wait()
+            until("Streamerz notices", lambda: face("status")["status"] == "error")
+            obs = Obs(folder, obs_port)
+            until("the looks are on again after OBS crashed", lambda: keys() == ["crown", "shades"], 60)
+            until("and the face is found", lambda: face("status").get("facesSeen") == 1)
+
+            assert face("off")["status"] == "ok"
+            time.sleep(1.5)
+            count = obs.threads()
+            face("status")
+            assert count <= idle + 1, f"{idle} threads before, {count} after"
+            heard = [runs(f"a{n}") for n in (1, 2, 3)]
+            time.sleep(8.5)
+            assert heard == [runs(f"a{n}") for n in (1, 2, 3)], "off, and still heard"
+            print("ok   off: no thread, and no word in a whole round of the head")
+            assert not face("status")["layers"]
+
+            scene = (folder / "obs-studio/basic/scenes/Untitled.json").read_text()
+            assert "streamerz" not in scene.lower(), "it is in the scene collection"
+            obs.process.terminate()
+            code = obs.process.wait(20)
+            assert code == 0, f"OBS ended with {code}"
+            print("ok   OBS closes cleanly, with nothing of it in the scene collection")
+            print(f"ok: pictures in {out}")
+        except BaseException:
+            shutil.copy(folder / "obs.log", out / "obs.log")
+            raise
+        finally:
+            for process in (app, obs.process):
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+
+
+if __name__ == "__main__":
+    main()

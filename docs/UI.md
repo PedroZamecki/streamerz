@@ -131,6 +131,7 @@ new that others could use, add it to the right module (or a new one) first, then
 | A form | `form.rs` (schema fields, placeholders, Browse, secrets with an eye), validated by the core | fields placed by hand, checks in the window |
 | Picking one item of a tree with its description | `picker.rs` (`Picker`) | a list with a separate description |
 | Picking one item by its picture | `gallery.rs` (`Gallery`) | a dropdown of names |
+| Things turned on and off by their picture on a page (face filters) | `tiles` in a section (`controls/tiles.rs`: real buttons with the picture over the name, `on` for the ones in use, a right-click menu) | cards or a grid drawn by hand |
 | A dialog | `dialog.rs` (`shell`, `body`, `footer`: header, body, buttons in the footer) | a window of its own |
 | A message or a question from the core | `prompt.rs` (`Prompt`), asked through `src/core/prompts.rs` | a dialog the window owns |
 | Why something is empty or can't be done | `notice::info`; a validation error inside a form or dialog: `notice::error` | a coloured label |
@@ -671,6 +672,14 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   (transitions, performance, lighter, plugins) is in the menu at its end, with words. A new tool goes there.
 - **Add-ons** (`core/addons.rs`): every download in one sections page. A row says its state; one on its way has a
   bar and Cancel, one that failed says why and has Try again. Anything new that Streamerz downloads goes here.
+
+## Face filters (1.17.0)
+
+Automation has **Face filters**, a page of sections from `src/core/face_page.rs`. From the top: one line on what it does
+and that nothing about a face is saved or sent; the add-on while it isn't ready, the camera and what it costs; what is on
+now, each with Adjust and Take off; then the gallery, one section of tiles for each group. A press puts a look on or takes
+it off, and one that is on has the accent border. The pictures are of a drawn head, never of the camera. Options are a
+form of sliders with the usual value in the middle. Without the add-on, a press on a look offers to install it.
 
 ## Check before finishing
 

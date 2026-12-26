@@ -1,0 +1,912 @@
+//! Face filters: looks that follow a face on a camera already in OBS. All the work is in an OBS module of its
+//! own (`streamerz-face`), put in place only when asked for. Streamerz tells it which looks to put on which camera
+//! and hears one word when an action waits for it: it never gets a picture, a point or a score of a face.
+//!
+//! What is on is kept in memory only, to put it back when OBS returns. Nothing here runs, listens or reads a file
+//! until the page is opened, a request comes or an action has one of the triggers.
+
+use crate::{
+    engine::Engine,
+    fileio,
+    i18n::{lookup, tr, trf},
+    model::Obj,
+    ports::ObsPort,
+};
+use serde_json::{json, Value};
+use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc, time::Duration};
+pub use streamerz_common::faces::{COLOURED, GROUPS, IDS, LOOKS};
+
+pub const VENDOR: &str = "streamerz-face";
+/// Places on the face a picture can be put on.
+pub const PLACES: &[&str] = &[
+    "forehead", "brows", "eyes", "eye", "nose", "lip", "mouth", "chin", "cheek", "ear", "temple", "brow", "corner",
+    "jaw",
+];
+/// The word the module says, its bit when asking for it, and the trigger it is.
+pub const TRIGGERS: &[(&str, u64, u32, &str)] = &[
+    ("mouth", 1, 99774, "ObsMouthOpen"),
+    ("brows", 2, 99775, "ObsBrowsRaised"),
+    ("smile", 4, 99776, "ObsSmile"),
+    ("blink", 8, 99777, "ObsBlink"),
+    ("wink_left", 16, 99791, "ObsWinkLeft"),
+    ("wink_right", 32, 99792, "ObsWinkRight"),
+    ("kiss", 64, 99793, "ObsKiss"),
+    ("found", 128, 99778, "ObsFaceFound"),
+    ("lost", 256, 99779, "ObsFaceLost"),
+];
+/// What a layer may say besides what it is: the key, its bounds and what it is without it.
+const NUMBERS: &[(&str, i64, i64, i64)] = &[
+    ("size", 10, 300, 100),
+    ("x", -200, 200, 0),
+    ("y", -200, 200, 0),
+    ("angle", -180, 180, 0),
+    ("opacity", 0, 100, 100),
+    ("seconds", 0, 3600, 0),
+];
+/// How long to wait before asking OBS again for what it could not do yet.
+const WAITS: &[u64] = if cfg!(test) { &[0, 0, 0] } else { &[1, 2, 4, 8, 16, 30] };
+
+type Camera = (String, String);
+
+/// What was last asked of a camera, as the module says it back.
+#[derive(Clone, Default, Debug)]
+pub(super) struct On {
+    pub layers: Vec<Value>,
+    pub faces: u64,
+    pub events: u64,
+    /// The module knows of it.
+    told: bool,
+}
+
+/// The add-on, as far as OBS showed it.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub(super) enum Addon {
+    #[default]
+    Unknown,
+    Missing,
+    /// It is in place, and OBS has yet to load it.
+    Restart,
+    Ready,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pub on: BTreeMap<Camera, On>,
+    /// The connection last looked at, and what was found there.
+    pub connection: String,
+    pub looking: bool,
+    pub installing: bool,
+    pub addon: Addon,
+    pub cameras: Vec<String>,
+    pub images: Vec<String>,
+    /// The one the page shows.
+    pub camera: String,
+    pub cost: Value,
+    pub trouble: String,
+}
+
+thread_local! {
+    pub(super) static STATE: RefCell<State> = RefCell::default();
+}
+
+pub(super) fn state<T>(read: impl FnOnce(&mut State) -> T) -> T {
+    STATE.with_borrow_mut(read)
+}
+
+fn s<'a>(object: &'a Obj, key: &str) -> &'a str {
+    object.get(key).and_then(Value::as_str).unwrap_or_default().trim()
+}
+
+fn is_local(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+/// The connection to OBS on this computer: the asked one, or the first that is up.
+pub(super) fn local(engine: &Engine, wanted: &str) -> Result<(Rc<dyn ObsPort>, String), String> {
+    let port = engine.obs().filter(|_| engine.uses("obs")).ok_or(tr("face.connect"))?;
+    let id = engine
+        .config()
+        .obs
+        .connections
+        .iter()
+        .map(crate::obs::ObsConnInfo::from_obj)
+        .find(|c| (wanted.is_empty() || wanted == c.id) && is_local(&c.host) && port.is_connected(Some(&c.id)))
+        .ok_or(tr("face.connect"))?
+        .id;
+    Ok((port, id))
+}
+
+/// Whether the module's file is there for OBS to load.
+pub(super) fn installed() -> bool {
+    crate::obs_setup::module::face_target().is_ok_and(|file| file.is_file())
+}
+
+// Triggers
+
+/// The module said a word about a camera. It goes straight to the actions that wait for it: never to the log of
+/// events, the chat, a plugin or a WebSocket client.
+pub fn event(engine: &Rc<Engine>, connection: &str, name: &str, data: &Value) {
+    let Some(&(_, _, code, title)) = TRIGGERS.iter().find(|t| t.0 == name) else {
+        return;
+    };
+    let Some(source) = data["source"].as_str() else { return };
+    if !engine.uses_trigger(code) || local(engine, connection).is_err() {
+        return;
+    }
+    let args = Obj::from_iter([
+        ("connectionId".into(), connection.into()),
+        ("sourceName".into(), source.into()),
+    ]);
+    engine.fire_actions(code, title, "OBS Studio", "obs", &args, |t| {
+        [("connectionId", connection), ("sourceName", source)]
+            .into_iter()
+            .all(|(key, value)| s(t, key).is_empty() || s(t, key) == value)
+    });
+}
+
+/// What the actions wait to hear of each camera. A trigger that names no camera hears those with a look on.
+fn heard(engine: &Engine, connection: &str) -> (u64, BTreeMap<String, u64>) {
+    let (mut any, mut named) = (0, BTreeMap::new());
+    let config = engine.config();
+    for action in config.actions.actions.iter() {
+        if !action.enabled || crate::groups::template_off(&config, &action.group) {
+            continue;
+        }
+        for trigger in &action.triggers {
+            let kind = trigger.get("type").and_then(Value::as_u64).unwrap_or(0);
+            let Some(bit) = TRIGGERS.iter().find(|t| u64::from(t.2) == kind).map(|t| t.1) else {
+                continue;
+            };
+            let on = s(trigger, "connectionId");
+            if trigger.get("enabled") == Some(&Value::Bool(false)) || !(on.is_empty() || on == connection) {
+                continue;
+            }
+            match s(trigger, "sourceName") {
+                "" => any |= bit,
+                camera => *named.entry(camera.to_owned()).or_insert(0) |= bit,
+            }
+        }
+    }
+    (any, named)
+}
+
+fn wanted(engine: &Engine, (connection, camera): &Camera) -> u64 {
+    let (any, named) = heard(engine, connection);
+    let worn = state(|state| {
+        let on = state.on.get(&(connection.clone(), camera.clone()));
+        on.is_some_and(|on| !on.layers.is_empty())
+    });
+    named.get(camera).copied().unwrap_or(0) | if worn { any } else { 0 }
+}
+
+/// Keeps what the module listens for in step with the actions. Called when the settings change.
+pub fn follow(engine: &Rc<Engine>) {
+    if state(|state| state.on.is_empty()) && !TRIGGERS.iter().any(|t| engine.uses_trigger(t.2)) {
+        return;
+    }
+    let Ok((_, connection)) = local(engine, "") else { return };
+    let mut cameras: Vec<Camera> = heard(engine, &connection)
+        .1
+        .into_keys()
+        .map(|camera| (connection.clone(), camera))
+        .collect();
+    cameras.extend(state(|state| {
+        let known: Vec<Camera> = state.on.keys().filter(|key| key.0 == connection).cloned().collect();
+        known
+    }));
+    cameras.sort();
+    cameras.dedup();
+    for camera in cameras {
+        let events = wanted(engine, &camera);
+        let same = state(|state| {
+            let on = state.on.entry(camera.clone()).or_default();
+            std::mem::replace(&mut on.events, events) == events && on.told
+        });
+        if !same {
+            tokio::task::spawn_local(settle(engine.clone(), camera));
+        }
+    }
+}
+
+/// OBS is back, or has other scenes now: what was on goes on again.
+pub fn returned(engine: &Rc<Engine>, connection: &str) {
+    state(|state| {
+        for (key, on) in state.on.iter_mut() {
+            if key.0 == connection {
+                on.told = false;
+            }
+        }
+        if state.connection == connection {
+            // Looked at again when the page shows.
+            state.connection.clear();
+            state.addon = Addon::Unknown;
+        }
+    });
+    follow(engine);
+}
+
+/// Brings one camera to what was last asked of it. OBS may still be starting, or the camera come later.
+async fn settle(engine: Rc<Engine>, key: Camera) {
+    for wait in std::iter::once(&0).chain(WAITS) {
+        tokio::time::sleep(Duration::from_secs(*wait)).await;
+        let Ok((port, _)) = local(&engine, &key.0) else { return };
+        let Some(on) = state(|state| state.on.get(&key).cloned()) else {
+            return;
+        };
+        let events = wanted(&engine, &key);
+        let mut request = json!({"op": "add", "layers": [], "events": events});
+        let mut empty = on.layers.is_empty();
+        if !on.told {
+            let there = match ask(&*port, &key, json!({"op": "status"})).await {
+                Ok(there) => there,
+                Err(Refused::Missing) => return,
+                Err(_) => continue,
+            };
+            if state(|state| state.on.get(&key).is_some_and(|on| on.told)) {
+                // Someone asked for something else meanwhile.
+                continue;
+            }
+            // A look that is there already (OBS never closed) stays as it is.
+            if there["layers"].as_array().is_none_or(Vec::is_empty) {
+                request["layers"] = json!(on.layers);
+            } else {
+                empty = false;
+            }
+            if on.faces > 0 {
+                request["faces"] = on.faces.into();
+            }
+        }
+        if empty && events == 0 {
+            request = json!({"op": "off"});
+        }
+        match ask(&*port, &key, request).await {
+            Ok(_) => break,
+            Err(Refused::Missing) => return,
+            Err(_) => {}
+        }
+    }
+    crate::host::changed();
+}
+
+// The module
+
+#[derive(Debug, PartialEq)]
+enum Refused {
+    /// OBS runs without the add-on.
+    Missing,
+    Said(String),
+}
+
+impl From<Refused> for String {
+    fn from(refused: Refused) -> String {
+        match refused {
+            Refused::Missing => tr("face.missing").into(),
+            Refused::Said(why) => why,
+        }
+    }
+}
+
+async fn vendor(port: &dyn ObsPort, connection: &str, data: Value) -> Result<Value, Refused> {
+    let response = port
+        .send_request(
+            Some(connection),
+            "CallVendorRequest",
+            json!({"vendorName": VENDOR, "requestType": "filter", "requestData": data}),
+        )
+        .await
+        .map_err(|why| {
+            if why.contains("No vendor") {
+                Refused::Missing
+            } else {
+                Refused::Said(why)
+            }
+        })?;
+    let out = &response["responseData"];
+    let why = out["why"].as_str().unwrap_or_default();
+    match out["state"].as_str() {
+        Some("ready" | "retrying") => Ok(out.clone()),
+        Some("no_input") => Err(Refused::Said(tr("face.no_camera").into())),
+        Some("conflict") => Err(Refused::Said(tr("face.conflict").into())),
+        Some("failed") => Err(Refused::Said(tr("face.failed").into())),
+        _ => Err(Refused::Said(trf("face.refused", &[("why", why)]))),
+    }
+}
+
+/// Asks the module about one camera, and keeps what it says is on.
+async fn ask(port: &dyn ObsPort, key: &Camera, mut data: Value) -> Result<Value, Refused> {
+    data["source"] = key.1.clone().into();
+    let said = vendor(port, &key.0, data.clone()).await?;
+    state(|state| {
+        state.addon = Addon::Ready;
+        if data["op"] == "off" {
+            state.on.remove(key);
+            return;
+        }
+        let status = data["op"] == "status";
+        // What goes by itself isn't put on again later.
+        let layers: Vec<Value> = said["layers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|layer| layer["left"].as_u64().unwrap_or(0) == 0)
+            .cloned()
+            .collect();
+        let on = state.on.entry(key.clone()).or_default();
+        // An OBS that just came back has nothing on yet: what was there before is still to be put on again.
+        if !status || on.told || !layers.is_empty() {
+            on.layers = layers;
+        }
+        if let Some(faces) = data["faces"].as_u64() {
+            on.faces = faces;
+        }
+        if let Some(events) = data["events"].as_u64() {
+            on.events = events;
+        }
+        on.told |= !status;
+        if status && on.layers.is_empty() && on.events == 0 {
+            state.on.remove(key);
+        }
+        if state.connection == key.0 && state.camera == key.1 {
+            state.cost = json!({"rate": said["rate"], "workerUs": said["workerUs"], "faces": said["faces"],
+                "retrying": said["state"] == "retrying"});
+        }
+    });
+    Ok(said)
+}
+
+/// What an answer may say of a camera: what is on it and what that costs.
+fn told(key: &Camera, said: &Value) -> Value {
+    let layers: Vec<Value> = said["layers"].as_array().into_iter().flatten().map(view).collect();
+    json!({"connectionId": key.0, "camera": key.1, "layers": layers, "facesSeen": said["faces"].as_u64(),
+        "looksPerSecond": said["rate"].as_u64(), "lookMicroseconds": said["workerUs"].as_u64(),
+        "processorPercent": percent(&said["rate"], &said["workerUs"]), "retrying": said["state"] == "retrying"})
+}
+
+/// How much of the whole processor the looking takes, in hundredths of a percent rounded to a tenth.
+pub(super) fn percent(rate: &Value, us: &Value) -> Option<f64> {
+    let (rate, us) = (rate.as_f64()?, us.as_f64()?);
+    let threads = std::thread::available_parallelism().map_or(1, usize::from) as f64;
+    Some((rate * us / 10_000. / threads * 10.).round() / 10.)
+}
+
+// Looks of one's own
+
+fn folder() -> PathBuf {
+    crate::config_path().with_file_name("faces")
+}
+
+fn named(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    let good = !name.is_empty()
+        && name.len() <= 48
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'));
+    good.then_some(name).ok_or_else(|| tr("face.own_name").into())
+}
+
+pub(super) fn own_file(name: &str, ext: &str) -> PathBuf {
+    folder().join(format!("{name}.{ext}"))
+}
+
+/// The names of the person's own looks.
+pub(super) fn own() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
+        .filter(|name| named(name).is_ok_and(|good| good == name))
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names
+}
+
+fn own_art(name: &str) -> Result<String, String> {
+    let file = own_file(named(name)?, "json");
+    let art = std::fs::read_to_string(file).map_err(|_| trf("face.no_look", &[("name", name)]))?;
+    if art.len() > 65536 {
+        return Err(tr("face.art").into());
+    }
+    Ok(art)
+}
+
+/// A look as a person or a viewer may write it: its id, its name on screen, or a look of one's own.
+fn find_look(text: &str) -> Result<String, String> {
+    let text = text.trim();
+    let plain = text.to_lowercase().replace([' ', '-'], "_");
+    if let Some(id) = IDS.iter().find(|id| **id == plain) {
+        return Ok((*id).into());
+    }
+    if let Some(id) = IDS
+        .iter()
+        .find(|id| look_name(id).to_lowercase() == text.to_lowercase())
+    {
+        return Ok((*id).into());
+    }
+    let name = text.strip_prefix("own:").unwrap_or(text).to_lowercase();
+    own()
+        .into_iter()
+        .find(|own| own.to_lowercase() == name)
+        .map(|own| format!("own:{own}"))
+        .ok_or_else(|| trf("face.no_look", &[("name", text)]))
+}
+
+pub(super) fn look_name(id: &str) -> String {
+    lookup(&format!("face.look.{id}")).unwrap_or(id).to_owned()
+}
+
+/// What a layer is called on screen.
+pub(super) fn layer_name(layer: &Value) -> String {
+    let id = key_of(layer);
+    let id = id.strip_suffix('+').unwrap_or(&id);
+    if let Some(name) = id.strip_prefix("own:") {
+        return name.into();
+    }
+    if let Some(file) = layer["file"].as_str() {
+        return std::path::Path::new(file)
+            .file_name()
+            .map_or_else(|| file.into(), |name| name.to_string_lossy().into_owned());
+    }
+    layer["picture"].as_str().map_or_else(|| look_name(id), str::to_owned)
+}
+
+pub(super) fn key_of(layer: &Value) -> String {
+    layer["key"].as_str().unwrap_or_default().to_owned()
+}
+
+/// Two pictures are two layers, and the same one again takes its own place. The module keeps 64 bytes of a key.
+fn picture_key(of: &str) -> String {
+    let mut name = of.rsplit(['/', '\\']).next().unwrap_or(of).to_owned();
+    while name.len() > 48 {
+        name.pop();
+    }
+    format!("picture:{name}")
+}
+
+/// A layer as asked for here, made into what the module takes.
+pub(super) fn layer(ask: &Value) -> Result<Value, String> {
+    let text = |key: &str| ask[key].as_str().map(str::trim).filter(|text| !text.is_empty());
+    let mut out = json!({});
+    let key = match (text("look"), text("file"), text("picture")) {
+        (Some(look), None, None) => {
+            let id = find_look(look)?;
+            match id.strip_prefix("own:") {
+                Some(name) => out["art"] = own_art(name)?.into(),
+                None => out["look"] = id.clone().into(),
+            }
+            id
+        }
+        (None, Some(file), None) => {
+            if !std::path::Path::new(file).is_absolute() {
+                return Err(tr("face.file_path").into());
+            }
+            out["file"] = file.into();
+            picture_key(file)
+        }
+        (None, None, Some(name)) => {
+            out["picture"] = name.into();
+            picture_key(name)
+        }
+        _ => match ask.get("art") {
+            Some(art) if text("look").is_none() => {
+                out["art"] = art.as_str().map_or_else(|| art.to_string(), str::to_owned).into();
+                "art".into()
+            }
+            _ => return Err(tr("face.what").into()),
+        },
+    };
+    if out["file"].is_string() || out["picture"].is_string() {
+        let on = text("on").unwrap_or("nose");
+        if !PLACES.contains(&on) {
+            return Err(trf("face.places", &[("places", &PLACES.join(", "))]));
+        }
+        out["on"] = on.into();
+    }
+    for &(name, low, high, usual) in NUMBERS {
+        let value = &ask[name];
+        if value.is_null() || value == "" {
+            continue;
+        }
+        let number = value
+            .as_i64()
+            .or_else(|| value.as_f64().map(|n| n.round() as i64))
+            .or_else(|| value.as_str()?.trim().parse().ok())
+            .filter(|n| (low..=high).contains(n))
+            .ok_or_else(|| {
+                trf(
+                    "face.bounds",
+                    &[("name", name), ("low", &low.to_string()), ("high", &high.to_string())],
+                )
+            })?;
+        if number != usual {
+            out[name] = number.into();
+        }
+    }
+    if let Some(color) = text("color") {
+        let hex = color.strip_prefix('#').unwrap_or(color);
+        let number = (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten();
+        out["color"] = number.ok_or(tr("face.color_bad"))?.into();
+    }
+    // One that goes by itself never takes the place of one that stays.
+    let timed = if out["seconds"].is_number() { "+" } else { "" };
+    out["key"] = text("key")
+        .map_or_else(|| format!("{key}{timed}"), str::to_owned)
+        .into();
+    Ok(out)
+}
+
+/// A layer of the module as it is shown here. The text of an own look stays out: it is in its file.
+pub(super) fn view(layer: &Value) -> Value {
+    let mut out = json!({"key": layer["key"], "name": layer_name(layer)});
+    let key = key_of(layer);
+    let id = key.strip_suffix('+').unwrap_or(&key);
+    if id.starts_with("own:") {
+        out["look"] = id.into();
+    }
+    for name in ["look", "file", "picture", "on"] {
+        if layer[name].is_string() {
+            out[name] = layer[name].clone();
+        }
+    }
+    for &(name, ..) in NUMBERS {
+        if layer[name].is_number() && name != "seconds" {
+            out[name] = layer[name].clone();
+        }
+    }
+    if let Some(color) = layer["color"].as_u64() {
+        out["color"] = format!("#{color:06x}").into();
+    }
+    if let Some(left) = layer["left"].as_u64().filter(|left| *left > 0) {
+        out["secondsLeft"] = left.into();
+    }
+    out
+}
+
+/// The layers of a request: `layers`, or one look, picture or file with its options beside it. `look` may name
+/// several, with commas between them.
+fn layers(req: &Value) -> Result<Vec<Value>, String> {
+    if let Some(list) = req["layers"].as_array() {
+        return list.iter().map(layer).collect();
+    }
+    let looks = req["look"].as_str().unwrap_or_default();
+    if !looks.contains(',') {
+        return Ok(vec![layer(req)?]);
+    }
+    looks
+        .split(',')
+        .filter(|look| !look.trim().is_empty())
+        .map(|look| {
+            let mut one = req.clone();
+            one["look"] = look.into();
+            one.as_object_mut().unwrap().remove("key");
+            layer(&one)
+        })
+        .collect()
+}
+
+fn group_of(layer: &Value) -> Option<&'static str> {
+    streamerz_common::faces::look(layer["look"].as_str()?).map(|look| look.group)
+}
+
+/// `new` over what is on: a hat takes the place of a hat, and all else stays. One for a while covers nothing up.
+fn over(mut on: Vec<Value>, new: Vec<Value>) -> Vec<Value> {
+    for layer in new {
+        let lasting = !layer["seconds"].is_number();
+        on.retain(|old| {
+            key_of(old) != key_of(&layer) && !(lasting && group_of(old).is_some() && group_of(old) == group_of(&layer))
+        });
+        on.push(layer);
+    }
+    on
+}
+
+// Requests
+
+/// What is in OBS: the cameras, the pictures and the add-on. Only names and kinds are asked for.
+pub(super) async fn look_around(engine: &Rc<Engine>, wanted: &str) -> Result<Value, String> {
+    let (port, id) = local(engine, wanted)?;
+    let got = port.send_request(Some(&id), "GetInputList", json!({})).await?;
+    let (mut cameras, mut images) = (Vec::new(), Vec::new());
+    for item in got["inputs"].as_array().into_iter().flatten() {
+        let Some(name) = item["inputName"].as_str() else {
+            continue;
+        };
+        let kind = item["unversionedInputKind"]
+            .as_str()
+            .or_else(|| item["inputKind"].as_str());
+        match kind {
+            Some("dshow_input" | "v4l2_input" | "pipewire-camera-source") => cameras.push(name.to_owned()),
+            Some("image_source") => images.push(name.to_owned()),
+            _ => (),
+        }
+    }
+    let addon = match vendor(&*port, &id, json!({"op": "looks"})).await {
+        Ok(_) => Addon::Ready,
+        Err(Refused::Missing) if installed() => Addon::Restart,
+        Err(Refused::Missing) => Addon::Missing,
+        Err(Refused::Said(why)) => return Err(why),
+    };
+    state(|state| {
+        if !cameras.contains(&state.camera) {
+            // The one with something on, else the first.
+            let worn = state.on.keys().find(|key| key.0 == id && cameras.contains(&key.1));
+            state.camera = worn
+                .map(|key| key.1.clone())
+                .or_else(|| cameras.first().cloned())
+                .unwrap_or_default();
+            state.cost = Value::Null;
+        }
+        state.connection.clone_from(&id);
+        state.addon = addon;
+        state.cameras.clone_from(&cameras);
+        state.images.clone_from(&images);
+    });
+    Ok(json!({"connectionId": id, "cameras": cameras, "pictures": images, "addon": addon_word(addon)}))
+}
+
+fn addon_word(addon: Addon) -> &'static str {
+    match addon {
+        Addon::Unknown => "unknown",
+        Addon::Missing => "missing",
+        Addon::Restart => "restart",
+        Addon::Ready => "ready",
+    }
+}
+
+/// The camera a request is for: the one it names, else the only one, else the one the page shows.
+async fn camera(engine: &Rc<Engine>, req: &Value) -> Result<(Rc<dyn ObsPort>, Camera), String> {
+    let (port, id) = local(engine, req["connectionId"].as_str().unwrap_or(""))?;
+    let named = ["camera", "sourceName"]
+        .iter()
+        .find_map(|key| req[*key].as_str().map(str::trim).filter(|name| !name.is_empty()));
+    if let Some(name) = named {
+        return Ok((port, (id, name.to_owned())));
+    }
+    if state(|state| state.connection != id) {
+        look_around(engine, &id).await?;
+    }
+    let (cameras, shown) = state(|state| (state.cameras.clone(), state.camera.clone()));
+    let worn = state(|state| {
+        let mut keys = state.on.iter().filter(|(key, on)| key.0 == id && !on.layers.is_empty());
+        keys.next()
+            .filter(|_| keys.next().is_none())
+            .map(|(key, _)| key.1.clone())
+    });
+    match (cameras.len(), worn) {
+        (0, _) => Err(tr("face.none").into()),
+        (_, Some(worn)) => Ok((port, (id, worn))),
+        _ if !shown.is_empty() => Ok((port, (id, shown))),
+        _ => Ok((port, (id, cameras[0].clone()))),
+    }
+}
+
+fn picture_of(id: &str) -> Result<Value, String> {
+    use base64::Engine as _;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let id = find_look(id)?;
+    let (mime, side, data) = match id.strip_prefix("own:") {
+        Some(name) => match std::fs::read(own_file(name, "png")) {
+            Ok(bytes) => ("image/png", 360, encode(&bytes)),
+            Err(_) => return Ok(json!({"look": id, "name": look_name(name)})),
+        },
+        None => {
+            let look = streamerz_common::faces::look(&id).ok_or(tr("face.what"))?;
+            ("image/webp", 176, encode(look.picture))
+        }
+    };
+    let name = id.strip_prefix("own:").map_or_else(|| look_name(&id), str::to_owned);
+    Ok(json!({"look": id, "name": name, "drawnHead": true,
+        "inlineImage": {"mimeType": mime, "width": side, "height": side, "data": data}}))
+}
+
+/// The looks on a drawn head, made by the module: never a picture of the camera. The bytes of a PNG and its side.
+async fn drawn(port: &dyn ObsPort, id: &str, req: &Value, layers: Vec<Value>) -> Result<(Vec<u8>, u64), String> {
+    use base64::Engine as _;
+    let mut data = json!({"op": "preview", "layers": layers});
+    for key in ["turn", "tilt", "doing"] {
+        if !req[key].is_null() {
+            data[key] = req[key].clone();
+        }
+    }
+    let said = vendor(port, id, data).await?;
+    let side = said["size"]
+        .as_u64()
+        .filter(|side| (1..=1024).contains(side))
+        .unwrap_or(0);
+    let rgb = base64::engine::general_purpose::STANDARD
+        .decode(said["rgb"].as_str().unwrap_or_default())
+        .unwrap_or_default();
+    if side == 0 || rgb.len() as u64 != side * side * 3 {
+        return Err(tr("face.failed").into());
+    }
+    let rgba: Vec<u8> = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b]| [r, g, b, 255])
+        .collect();
+    Ok((super::obs_masks::encode_png(side as u32, side as u32, &rgba), side))
+}
+
+/// Every operation of the MCP tool, the page and the sub-actions.
+pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    use base64::Engine as _;
+    let op = req["op"].as_str().unwrap_or_default();
+    match op {
+        // These need no OBS.
+        "gallery" => {
+            if let Some(look) = req["look"].as_str().filter(|look| !look.is_empty()) {
+                return picture_of(look);
+            }
+            let looks: Vec<Value> = LOOKS
+                .iter()
+                .map(|look| {
+                    json!({"id": look.id, "name": look_name(look.id), "group": look.group,
+                    "color": COLOURED.contains(&look.id)})
+                })
+                .collect();
+            let own: Vec<String> = own().iter().map(|name| format!("own:{name}")).collect();
+            return Ok(json!({"looks": looks, "own": own, "places": PLACES}));
+        }
+        "install" => {
+            super::face_page::install(engine);
+            return Ok(json!({"accepted": true}));
+        }
+        "delete_look" => {
+            let id = find_look(req["look"].as_str().unwrap_or_default())?;
+            let name = id.strip_prefix("own:").ok_or(tr("face.own_only"))?;
+            std::fs::remove_file(own_file(name, "json")).map_err(|error| error.to_string())?;
+            let _ = std::fs::remove_file(own_file(name, "png"));
+            crate::host::changed();
+            return Ok(json!({"deleted": id}));
+        }
+        _ => {}
+    }
+    let (port, connection) = local(engine, req["connectionId"].as_str().unwrap_or(""))?;
+    match op {
+        "list" => return look_around(engine, &connection).await,
+        "picture" => {
+            let bare = ["layers", "look", "file", "picture", "art"]
+                .iter()
+                .all(|key| req[*key].is_null());
+            let layers = if bare { vec![] } else { layers(req)? };
+            let (png, side) = drawn(&*port, &connection, req, layers).await?;
+            return Ok(
+                json!({"drawnHead": true, "inlineImage": {"mimeType": "image/png", "width": side, "height": side,
+                "data": base64::engine::general_purpose::STANDARD.encode(png)}}),
+            );
+        }
+        "art" => {
+            let id = find_look(req["look"].as_str().unwrap_or_default())?;
+            let art = match id.strip_prefix("own:") {
+                Some(name) => own_art(name)?,
+                None => vendor(&*port, &connection, json!({"op": "looks", "look": id})).await?["looks"][0]["art"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            };
+            let art = serde_json::from_str::<Value>(&art).unwrap_or(Value::String(art));
+            return Ok(json!({"look": id, "art": art}));
+        }
+        "save_look" => {
+            let name = named(req["name"].as_str().unwrap_or_default())?;
+            if IDS.contains(&name.to_lowercase().replace([' ', '-'], "_").as_str()) {
+                return Err(tr("face.own_name").into());
+            }
+            let layer = layer(&json!({"art": req["art"]}))?;
+            let art = layer["art"].as_str().unwrap_or_default().to_owned();
+            // The module reads it first: what it refuses is never kept.
+            let (png, _) = drawn(&*port, &connection, req, vec![layer]).await?;
+            let write = |ext: &str, bytes: &[u8]| {
+                std::fs::create_dir_all(folder())?;
+                fileio::replace(&own_file(name, ext), None, |file| {
+                    std::io::Write::write_all(file, bytes)
+                })
+            };
+            write("json", art.as_bytes())
+                .and_then(|()| write("png", &png))
+                .map_err(|error| error.to_string())?;
+            crate::host::changed();
+            return Ok(json!({"saved": format!("own:{name}")}));
+        }
+        _ => {}
+    }
+    let (port, key) = camera(engine, req).await?;
+    let now = |on: &Value| -> Vec<Value> { on["layers"].as_array().cloned().unwrap_or_default() };
+    let faces = match &req["faces"] {
+        Value::Null => None,
+        faces => Some(
+            faces
+                .as_u64()
+                .filter(|n| (1..=3).contains(n))
+                .ok_or_else(|| trf("face.bounds", &[("name", "faces"), ("low", "1"), ("high", "3")]))?,
+        ),
+    };
+    let mut data = match op {
+        "status" => json!({"op": "status"}),
+        "set" => json!({"op": "set", "layers": layers(req)?}),
+        "add" | "next" => {
+            let mut on = now(&ask(&*port, &key, json!({"op": "status"})).await?);
+            if on.is_empty() {
+                on = state(|state| state.on.get(&key).map_or_else(Vec::new, |on| on.layers.clone()));
+            }
+            let new = if op == "add" {
+                layers(req)?
+            } else {
+                vec![layer(&json!({"look": following(&on, req)?}))?]
+            };
+            if new.iter().all(|layer| layer["seconds"].is_number()) {
+                json!({"op": "add", "layers": new})
+            } else {
+                // What goes by itself is left to do so: only the rest is said again.
+                let (timed, stay): (Vec<Value>, Vec<Value>) =
+                    on.into_iter().partition(|l| l["left"].as_u64().unwrap_or(0) > 0);
+                let mut all = over(if op == "next" { vec![] } else { stay }, new);
+                all.extend(timed.into_iter().map(|mut layer| {
+                    layer["seconds"] = layer["left"].clone();
+                    layer
+                }));
+                json!({"op": "set", "layers": all})
+            }
+        }
+        "remove" => {
+            let gone = req["key"].as_str().or_else(|| req["look"].as_str()).unwrap_or_default();
+            let gone = find_look(gone).unwrap_or_else(|_| gone.to_owned());
+            for key_gone in [format!("{gone}+"), gone.clone()] {
+                ask(&*port, &key, json!({"op": "remove", "key": key_gone})).await?;
+            }
+            ask(&*port, &key, json!({"op": "status"})).await?;
+            let bare = state(|state| state.on.get(&key).is_none_or(|on| on.layers.is_empty()));
+            if bare && wanted(engine, &key) == 0 {
+                json!({"op": "off"})
+            } else {
+                json!({"op": "status"})
+            }
+        }
+        "off" => json!({"op": "off"}),
+        _ => return Err(tr("face.what").into()),
+    };
+    if let (Some(faces), true) = (faces, data["op"] != "off") {
+        if data["op"] == "status" {
+            data = json!({"op": "add", "layers": []});
+        }
+        data["faces"] = faces.into();
+    }
+    if data["op"] == "set" || data["op"] == "add" {
+        // A trigger that names no camera hears this one from now on.
+        let (any, named) = heard(engine, &key.0);
+        data["events"] = (any | named.get(&key.1).copied().unwrap_or(0)).into();
+    }
+    let said = ask(&*port, &key, data).await?;
+    // With nothing left on, a camera is followed only for the triggers that name it.
+    follow(engine);
+    crate::host::changed();
+    Ok(told(&key, &said))
+}
+
+/// The look after the one that is on, in its order in the gallery, within `group` when one is given.
+fn following(on: &[Value], req: &Value) -> Result<&'static str, String> {
+    let group = req["group"].as_str().unwrap_or_default();
+    let looks: Vec<&'static str> = LOOKS
+        .iter()
+        .filter(|look| group.is_empty() || look.group == group)
+        .map(|look| look.id)
+        .collect();
+    let at = on
+        .iter()
+        .rev()
+        .find_map(|layer| looks.iter().position(|id| layer["look"] == **id));
+    let first = looks
+        .first()
+        .copied()
+        .ok_or_else(|| trf("face.no_group", &[("groups", &GROUPS.join(", "))]))?;
+    Ok(at.map_or(first, |at| looks[(at + 1) % looks.len()]))
+}
+
+#[cfg(test)]
+#[path = "face_tests.rs"]
+mod tests;

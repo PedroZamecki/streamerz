@@ -392,6 +392,11 @@ impl AssetSource for Assets {
         if let Some((_, bytes)) = BUNDLED.iter().find(|(name, _)| *name == path) {
             return Ok(Some(fitted(bytes)));
         }
+        if let Some(id) = path.strip_prefix("faces/").and_then(|name| name.strip_suffix(".webp")) {
+            if let Some(look) = streamerz_common::faces::look(id) {
+                return Ok(Some(Cow::Borrowed(look.picture)));
+            }
+        }
         if path.is_empty() {
             return Ok(None);
         }

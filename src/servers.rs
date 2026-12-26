@@ -259,6 +259,8 @@ pub async fn run(e: Rc<Engine>) {
         // Opt-in: the process list is watched only while Process Started or Stopped is used.
         e.processes_sync();
         e.midi_sync();
+        // Opt-in: a camera is followed only for looks that are on and the triggers that name it.
+        crate::core::face::follow(&e);
         // Opt-in: chat is kept for Get Recent Chat only while an action has it.
         e.recent_chat_sync();
         tokio::select! {
@@ -2581,6 +2583,10 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
             Err(message) => error(&id, &message),
         },
         "StreamerzSetupBackup" => match crate::core::obs_setup::request(e, req).await {
+            Ok(fields) => ok(&id, fields),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzObsFace" => match crate::core::face::request(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },

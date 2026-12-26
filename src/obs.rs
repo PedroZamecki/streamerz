@@ -665,6 +665,7 @@ async fn run_conn_loop(
                                             });
                                             engine.emit("Obs", "Connected", || &args);
                                             crate::core::preflight::on_obs_connected(&engine, &info.id);
+                                            crate::core::face::returned(&engine, &info.id);
                                             schedule_catalog(&engine, &info.id, CATALOG_ALL);
                                             break;
                                         }
@@ -1067,6 +1068,21 @@ pub(crate) fn handle_obs_message(
         OP_EVENT => {
             let event_type = d.get("eventType").and_then(Value::as_str).unwrap_or("");
             let event_data = d.get("eventData").and_then(Value::as_object);
+            // These are local, opt-in signals. Keep them out of generic OBS
+            // events, WebSocket broadcasts and their raw argument history.
+            if event_type == "VendorEvent" && d["eventData"]["vendorName"] == crate::core::face::VENDOR {
+                let event = &d["eventData"];
+                crate::core::face::event(
+                    engine,
+                    &info.id,
+                    event["eventType"].as_str().unwrap_or(""),
+                    &event["eventData"],
+                );
+                return;
+            }
+            if matches!(event_type, "CurrentSceneCollectionChanged" | "InputCreated") {
+                crate::core::face::returned(engine, &info.id);
+            }
             crate::core::outputs::observe(&info.id, event_type, &d["eventData"]);
             crate::core::obs_studio::observe(&info.id, event_type, &d["eventData"]);
             // A multistream or vertical output that started or stopped changes what is streamed.
