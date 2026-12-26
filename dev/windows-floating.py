@@ -539,7 +539,7 @@ def web(binary, env, folder, out):
 
     def send(**changes):
         opts.update(changes)
-        app.send(settings=opts, page=shows, title="Page", lockLabel="Lock", hint="Locked, clicks go to the game")
+        app.send(settings=opts, page=shows, title="Page", lockLabel="Lock", hint="Lock it and clicks go to the game")
 
     def until(what, check, seconds=5):
         end = time.monotonic() + seconds

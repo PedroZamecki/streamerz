@@ -50,7 +50,7 @@
   "windows.height": "Height",
   "windows.textSize": "Text size",
   "windows.seconds": "Fades after",
-  "windows.hint_page": "Locked, clicks go to the game",
+  "windows.hint_page": "Lock it and clicks go to the game",
   "floating.page_heavy": "The page used too much memory and was closed.",
   "floating.page_heavy_do": "Choose Reload on the Floating page to open it again.",
   "windows.pick_overlay": "Pick an overlay. The Overlays page has examples to add.",

@@ -104,7 +104,7 @@ def run(args, kind):
 
         def send(**changes):
             settings.update(changes)
-            app.send(settings=settings, page=web, title="Page", lockLabel="Lock", hint="Locked, clicks go to the game")
+            app.send(settings=settings, page=web, title="Page", lockLabel="Lock", hint="Lock it and clicks go to the game")
 
         def shot(name):
             time.sleep(1 if kind == "hyprland" else .5)  # Hyprland fades windows in.
