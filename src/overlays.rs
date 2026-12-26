@@ -1249,6 +1249,9 @@ pub fn bundled_picture(url: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
 /// The folder of what every page can use, in place of a group's name: `/overlays/-/...`.
 pub const BUILT_IN: &str = "-";
 
+/// The fonts' style sheet, written once: it never changes while Streamerz runs.
+static FONTS_CSS: OnceLock<Box<[u8]>> = OnceLock::new();
+
 /// What Streamerz itself has for a page: the pictures the window is drawn with, and the cover of the
 /// song when the player gave it as a picture.
 ///
@@ -1261,8 +1264,6 @@ pub const BUILT_IN: &str = "-";
 /// | `cover` | the cover of the song playing (the `song` topic gives its address) |
 /// | `guide` | the guide to making overlays, as a page |
 /// | `streamerz.d.ts` | `window.streamerz` as TypeScript types, for an editor |
-static FONTS_CSS: OnceLock<Box<[u8]>> = OnceLock::new();
-
 fn built_in(name: &str) -> Option<Served> {
     // The guide (docs/OVERLAYS.md, as the MCP tool `guide` gives it), drawn as a page.
     if name == "guide" {
