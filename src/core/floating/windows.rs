@@ -198,6 +198,27 @@ pub(super) fn apply(e: &Rc<Engine>, before: &Settings, patch: &Value, notify: bo
     let next = before.patch(patch)?;
     if &next != before {
         store(e, &next)?;
+        if notify {
+            let args = crate::model::Obj::from_iter([
+                ("floatingWindowId".into(), next.id.clone().into()),
+                ("floatingWindowName".into(), next.title().into()),
+                ("floatingWindowVisible".into(), next.enabled.into()),
+                ("floatingWindowLocked".into(), next.locked.into()),
+                ("floatingWindowContent".into(), next.content.clone().into()),
+            ]);
+            e.fire(
+                99886,
+                "Floating Window Changed",
+                "Core/Overlays",
+                "overlays",
+                &args,
+                |t| {
+                    t.get("window")
+                        .and_then(Value::as_str)
+                        .is_none_or(|w| w.is_empty() || w == next.id || w.eq_ignore_ascii_case(next.title()))
+                },
+            );
+        }
         if notify
             && next.id == CHAT
             && (before.enabled != next.enabled || before.locked != next.locked || before.look != next.look)
@@ -220,7 +241,26 @@ pub(super) fn apply(e: &Rc<Engine>, before: &Settings, patch: &Value, notify: bo
     Ok(report(e, &next))
 }
 
+pub fn control(e: &Rc<Engine>, window: &str, op: &str, value: &str) -> Result<(), String> {
+    if !matches!(
+        op,
+        "show" | "hide" | "toggle" | "lock" | "unlock" | "toggleLock" | "center" | "set" | "load" | "reload"
+    ) {
+        return Err(tr("floating.invalid").into());
+    }
+    let patch: Value = if op == "set" {
+        serde_json::from_str(value).map_err(|err| err.to_string())?
+    } else {
+        Value::Null
+    };
+    dispatch(e, &json!({"window":window,"op":op,"url":value,"settings":patch}), false).map(|_| ())
+}
+
 pub fn request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    dispatch(e, req, true)
+}
+
+fn dispatch(e: &Rc<Engine>, req: &Value, notify: bool) -> Result<Value, String> {
     let op = req["op"].as_str().unwrap_or("read");
     if op == "list" {
         let rows = e
@@ -291,7 +331,7 @@ pub fn request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         "set" | "move" => req["settings"].clone(),
         _ => return Err(tr("floating.invalid").into()),
     };
-    apply(e, &s, &patch, true)
+    apply(e, &s, &patch, notify)
 }
 
 #[cfg(test)]
@@ -315,7 +355,11 @@ mod tests {
                 json!({"op":"new","name":"Gifts","settings":{"content":"events","kinds":"gift","twitch":false,"rules":{"gift":{"seconds":6,"template":"%user% x%repeatCount%"}}}}),
             );
             let id = &gift["settings"]["id"];
+            control(&e, "Gifts", "set", r#"{"x":73}"#).unwrap();
+            control(&e, "Gifts", "lock", "").unwrap();
             let s = selected(&e, "gifts").unwrap();
+            assert!(s.x == 73 && s.locked);
+            crate::mcp::validate_arguments("floating_chat", &json!({"op":"list"})).unwrap();
             let mut line = json!({"platform":"tiktok","kind":"gift","user":"Kim","args":{"repeatCount":7}});
             assert!(s.accepts(&line));
             assert!(!s.accepts(&json!({"platform":"tiktok","kind":"follow"})));

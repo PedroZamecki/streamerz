@@ -56,6 +56,7 @@ pub fn sub_title(k: u64) -> String {
         99882 => tr("floating.show").into(),
         99883 => tr("floating.hide").into(),
         99884 => tr("floating.action_lock").into(),
+        99886 => tr("windows.action").into(),
         99885 => tr("floating.action_look").into(),
         _ => SUB_ACTION_INFO.binary_search_by_key(&(k as u32), |x| x.0).map_or_else(
             |_| {

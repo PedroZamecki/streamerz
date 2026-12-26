@@ -311,7 +311,7 @@ fn op(args: &Value) -> &str {
 /// asked for the operation: a list stays a read, a play is external, a delete is always asked.
 pub fn classify(name: &str, args: &Value) -> Class {
     match name {
-        "floating_chat" if matches!(op(args), "" | "read" | "shot") => return Class::Allow,
+        "floating_chat" if matches!(op(args), "" | "read" | "list" | "shot") => return Class::Allow,
         "request" => return Class::Refuse("raw requests are not available to the assistant"),
         "ui" => return Class::Refuse("the window's test tools are not available to the assistant"),
         "answer_prompt" => return Class::Refuse("only you can answer a question Streamerz asks"),

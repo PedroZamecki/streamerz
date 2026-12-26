@@ -615,6 +615,7 @@ pub const SUB_ACTIONS: &[(u32, &str)] = &[
     (99883, "StreamerzHideFloatingChat"),
     (99884, "StreamerzLockFloatingChat"),
     (99885, "StreamerzFloatingChatLook"),
+    (99886, "StreamerzFloatingWindow"),
     (99900, "Group"),
     (99901, "IfTrueGroup"),
     (99902, "IfFalseGroup"),
@@ -1175,6 +1176,7 @@ pub const TRIGGERS: &[(u32, &str)] = &[
     (99842, "SpotifyPlaylistChanged"),
     (99881, "OverlayControlChanged"),
     (99882, "FloatingChatChanged"),
+    (99886, "FloatingWindowChanged"),
     (99940, "PearConnected"),
     (99941, "PearDisconnected"),
     (99942, "PearError"),
@@ -3425,6 +3427,12 @@ pub const SUB_ACTION_INFO: &[(u32, &str, &str, &[&str])] = &[
     (99883, "Hide Floating Chat", "Core/Overlays", &[]),
     (99884, "Lock Floating Chat", "Core/Overlays", &["operation"]),
     (99885, "Floating Chat Look", "Core/Overlays", &["look"]),
+    (
+        99886,
+        "Control Floating Window",
+        "Core/Overlays",
+        &["window", "operation", "value"],
+    ),
     (99900, "Group", "", &["subActions", "random", "name", "color"]),
     (
         99903,

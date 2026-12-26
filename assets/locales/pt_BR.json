@@ -1,4 +1,7 @@
 {
+  "windows.action": "Controlar janela flutuante",
+  "windows.changed": "Janela flutuante alterada",
+  "windows.value": "Configurações (JSON) ou URL da página",
   "windows.web": "Página web",
   "windows.overlay": "Sobreposição do Streamerz",
   "windows.reload": "Recarregar",

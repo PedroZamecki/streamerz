@@ -1,4 +1,7 @@
 {
+  "windows.action": "Control floating window",
+  "windows.changed": "Floating window changed",
+  "windows.value": "Settings (JSON) or page URL",
   "windows.web": "Web page",
   "windows.overlay": "Streamerz overlay",
   "windows.reload": "Reload",

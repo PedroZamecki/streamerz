@@ -598,6 +598,9 @@ fn sub_action_summary(code: u32, name: &str, category: &str) -> String {
 }
 
 pub(crate) fn trigger_item_title(code: u32, raw_name: &str) -> String {
+    if code == 99886 {
+        return crate::i18n::tr("windows.changed").into();
+    }
     if code == 99882 {
         return crate::i18n::tr("floating.changed").into();
     }
@@ -735,7 +738,7 @@ pub fn sub_action_pick_items() -> Vec<PickItem> {
             };
             PickItem {
                 id: code as usize,
-                title: if (99882..=99885).contains(&code) {
+                title: if (99882..=99886).contains(&code) {
                     super::labels::sub_title(code.into())
                 } else if let Some(title) = player_title(code) {
                     title.to_string()
