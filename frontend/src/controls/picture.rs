@@ -31,58 +31,7 @@ const RECOUNT: u32 = 64;
 const FASTEST: Duration = Duration::from_millis(20);
 const DEFAULT_DELAY: Duration = Duration::from_millis(100);
 
-/// Visual modifiers applied to an emote picture (FFZ modifier flags).
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
-pub struct Mods(u8);
-
-impl Mods {
-    pub const FLIP_X: u8 = 1 << 0;
-    pub const FLIP_Y: u8 = 1 << 1;
-    pub const WIDE: u8 = 1 << 2;
-    pub const GREY: u8 = 1 << 3;
-    pub const SEPIA: u8 = 1 << 4;
-    pub const HYPER_RED: u8 = 1 << 5;
-    pub const CURSED: u8 = 1 << 6;
-    const PIXEL_MASK: u8 = Self::FLIP_X | Self::FLIP_Y | Self::SEPIA | Self::HYPER_RED | Self::CURSED;
-
-    pub fn from_json(value: &serde_json::Value) -> Self {
-        let mut bits = 0u8;
-        for name in value
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-        {
-            bits |= match name {
-                "flipX" => Self::FLIP_X,
-                "flipY" => Self::FLIP_Y,
-                "wide" => Self::WIDE,
-                "grey" => Self::GREY,
-                "sepia" => Self::SEPIA,
-                "hyperRed" => Self::HYPER_RED,
-                "cursed" => Self::CURSED,
-                _ => 0,
-            };
-        }
-        Self(bits)
-    }
-
-    pub fn is_wide(self) -> bool {
-        self.0 & Self::WIDE != 0
-    }
-
-    pub fn is_grey(self) -> bool {
-        self.0 & Self::GREY != 0
-    }
-
-    pub fn pixel_bits(self) -> u8 {
-        self.0 & Self::PIXEL_MASK
-    }
-
-    pub fn without_wide(self) -> Self {
-        Self(self.0 & !Self::WIDE)
-    }
-}
+pub use streamerz_common::line::Mods;
 
 struct Entry {
     item: ImageCacheItem,
@@ -556,64 +505,17 @@ fn wake_at(due: Instant, window: &mut Window, cx: &mut App) {
 
 /// Applies pixel-level FFZ modifiers to every frame of a BGRA `RenderImage`, keeping frame delays.
 fn transform_image(src: &RenderImage, bits: u8) -> Arc<RenderImage> {
-    let flip_x = bits & Mods::FLIP_X != 0;
-    let flip_y = bits & Mods::FLIP_Y != 0;
-    let sepia = bits & Mods::SEPIA != 0;
-    let hyper_red = bits & Mods::HYPER_RED != 0;
-    let cursed = bits & Mods::CURSED != 0;
-    let mut frames = Vec::with_capacity(src.frame_count());
-    for frame in 0..src.frame_count() {
+    let frames = (0..src.frame_count()).filter_map(|frame| {
         let size = src.size(frame);
-        let w = size.width.0.max(0) as u32;
-        let h = size.height.0.max(0) as u32;
-        let Some(raw) = src.as_bytes(frame) else {
-            continue;
-        };
-        if w == 0 || h == 0 || raw.len() < (w as usize) * (h as usize) * 4 {
-            continue;
-        }
-        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-        for y in 0..h {
-            let sy = if flip_y { h - 1 - y } else { y };
-            for x in 0..w {
-                let sx = if flip_x { w - 1 - x } else { x };
-                let s = ((sy * w + sx) * 4) as usize;
-                let d = ((y * w + x) * 4) as usize;
-                let (mut b, mut g, mut r, a) = (raw[s] as f32, raw[s + 1] as f32, raw[s + 2] as f32, raw[s + 3]);
-                if a > 0 {
-                    if cursed {
-                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                        let v = ((lum * 0.7 - 127.5) * 2.5 + 127.5).clamp(0.0, 255.0);
-                        r = v;
-                        g = v;
-                        b = v;
-                    }
-                    if sepia {
-                        let nr = (0.393 * r + 0.769 * g + 0.189 * b).clamp(0.0, 255.0);
-                        let ng = (0.349 * r + 0.686 * g + 0.168 * b).clamp(0.0, 255.0);
-                        let nb = (0.272 * r + 0.534 * g + 0.131 * b).clamp(0.0, 255.0);
-                        r = nr;
-                        g = ng;
-                        b = nb;
-                    }
-                    if hyper_red {
-                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                        r = (lum * 1.4 + 60.0).clamp(0.0, 255.0);
-                        g = (g * 0.25).clamp(0.0, 255.0);
-                        b = (b * 0.25).clamp(0.0, 255.0);
-                    }
-                }
-                buf[d] = b.round() as u8;
-                buf[d + 1] = g.round() as u8;
-                buf[d + 2] = r.round() as u8;
-                buf[d + 3] = a;
-            }
-        }
-        if let Some(rgba) = image::RgbaImage::from_raw(w, h, buf) {
-            frames.push(image::Frame::from_parts(rgba, 0, 0, src.delay(frame)));
-        }
-    }
-    Arc::new(RenderImage::new(frames))
+        let (w, h) = (size.width.0.max(0) as usize, size.height.0.max(0) as usize);
+        let raw = src
+            .as_bytes(frame)
+            .filter(|raw| w > 0 && h > 0 && raw.len() >= w * h * 4)?;
+        let pixels = streamerz_common::line::modify(raw, w, h, bits);
+        let picture = image::RgbaImage::from_raw(w as u32, h as u32, pixels)?;
+        Some(image::Frame::from_parts(picture, 0, 0, src.delay(frame)))
+    });
+    Arc::new(RenderImage::new(frames.collect::<Vec<_>>()))
 }
 
 /// A downloaded picture `height` tall (its width follows its shape), played if it moves and `still`

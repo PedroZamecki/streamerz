@@ -868,7 +868,7 @@ pub fn suggest(users: &[String], platform: &str, text: &str, cursor: usize, comm
 }
 
 /// The names of the accounts logged in, lower case: what an `@name` is checked against to be a mention of us.
-fn my_names(config: &crate::Config) -> Vec<String> {
+pub fn my_names(config: &crate::Config) -> Vec<String> {
     let mut names: Vec<String> = [
         config
             .twitch

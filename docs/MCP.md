@@ -320,3 +320,26 @@ form on the current sections page, allowing offline layout checks without connec
 - `kick_follows` adds `test_relay` and `forget_relay_secret` for the Custom VPS relay, and `core_action`
   on domain `integrations` exposes `streamlabs.test_alert`, `streamlabs.test_result`,
   `streamlabs.recent_activity` and `streamelements.loyalty_lookup`.
+
+## Floating chat
+
+Call `floating_chat` (request `StreamerzFloatingChat`) with no arguments to read the settings.
+`window` is null while closed or starting. Once ready it reports the backend and available screens.
+The operations `show`, `hide`, `lock`, `unlock` and `center` take no other arguments.
+`shot` returns the chat surface alone as a transparent PNG, including while locked.
+It never reads the desktop. For example, to place chat on the first screen, send
+`{"op":"move","settings":{"screen":"","x":24,"y":80,"width":360,"height":420}}`.
+
+`set` and `move` accept a partial `settings` object. A rejected change leaves the old settings intact.
+
+| Keys | Values |
+| --- | --- |
+| enabled, locked, newestFirst, events, badges, avatars, timestamps | booleans |
+| twitch, youtube, kick, tiktok, hideCommands, hideBots | booleans |
+| hidden | names separated by commas |
+| screen, x, y | screen name, offsets from its top left. Both offsets at 65535 center the window |
+| width, height | 160 to 1600 and 80 to 1600 |
+| opacity, textSize, seconds | 0 to 100, 10 to 40 and 1 to 300 |
+| look | default, compact or bubble |
+| keyCode, modifierMask | same codes as Hotkeys. Zero key turns off the lock shortcut |
+| excludeCapture | boolean, available when `canExcludeCapture` is true on Windows |

@@ -1,0 +1,763 @@
+//! The floating view is another consumer of the bounded Chat feed. It owns no accounts.
+//! The only long-lived state when hidden is the user's saved choices.
+pub mod options;
+use crate::{
+    engine::{
+        events::{self, EventQueue},
+        Engine,
+    },
+    i18n::tr,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{process::Stdio, rc::Rc, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    sync::{mpsc, oneshot, watch},
+    time::timeout,
+};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Settings {
+    pub enabled: bool,
+    pub locked: bool,
+    screen: String,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    opacity: u32,
+    text_size: u32,
+    seconds: u32,
+    look: String,
+    timestamps: bool,
+    badges: bool,
+    avatars: bool,
+    events: bool,
+    newest_first: bool,
+    twitch: bool,
+    youtube: bool,
+    kick: bool,
+    tiktok: bool,
+    hide_commands: bool,
+    hide_bots: bool,
+    hidden: String,
+    exclude_capture: bool,
+    pub key_code: i64,
+    pub modifier_mask: i64,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            locked: false,
+            screen: String::new(),
+            x: 32,
+            y: 32,
+            width: 400,
+            height: 480,
+            opacity: 78,
+            text_size: 16,
+            seconds: 30,
+            look: "default".into(),
+            timestamps: false,
+            badges: true,
+            avatars: false,
+            events: true,
+            newest_first: false,
+            twitch: true,
+            youtube: true,
+            kick: true,
+            tiktok: true,
+            hide_commands: false,
+            hide_bots: false,
+            hidden: String::new(),
+            exclude_capture: false,
+            key_code: 0,
+            modifier_mask: crate::hotkeys::CTRL | crate::hotkeys::SHIFT,
+        }
+    }
+}
+impl Settings {
+    fn patch(&self, patch: &Value) -> Result<Self, String> {
+        let mut merged = json!(self);
+        for (k, v) in patch.as_object().ok_or("settings: object")? {
+            if merged.get(k).is_none() {
+                return Err(format!("Unknown floating chat setting: {k}"));
+            }
+            merged[k] = v.clone();
+        }
+        let next: Self = serde_json::from_value(merged).map_err(|e| e.to_string())?;
+        for (key, value, min, max) in [
+            ("width", next.width, 160, 1600),
+            ("height", next.height, 80, 1600),
+            ("x", next.x, 0, 65535),
+            ("y", next.y, 0, 65535),
+            ("seconds", next.seconds, 1, 300),
+            ("textSize", next.text_size, 10, 40),
+            ("opacity", next.opacity, 0, 100),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(format!("{key}: {min}..{max}"));
+            }
+        }
+        if !matches!(next.look.as_str(), "default" | "compact" | "bubble")
+            || next.screen.len() > 256
+            || next.hidden.len() > 4096
+            || (next.key_code != 0 && crate::hotkeys::by_code(next.key_code).is_none())
+            || !(0..=15).contains(&next.modifier_mask)
+        {
+            return Err(tr("floating.invalid").into());
+        }
+        if !cfg!(windows) && next.exclude_capture && patch.get("excludeCapture").is_some() {
+            return Err(tr("floating.linux").into());
+        }
+        Ok(next)
+    }
+    /// What decides which lines come and with which pictures: once it changes, the ones on the screen come again.
+    fn feed(&self) -> impl PartialEq + '_ {
+        (
+            [self.twitch, self.youtube, self.kick, self.tiktok, self.events],
+            [self.hide_commands, self.hide_bots, self.badges, self.avatars],
+            self.hidden.as_str(),
+        )
+    }
+    fn accepts(&self, line: &Value) -> bool {
+        let shown = match line["platform"].as_str() {
+            Some("twitch") => self.twitch,
+            Some("youtube") => self.youtube,
+            Some("kick") => self.kick,
+            Some("tiktok") => self.tiktok,
+            _ => false,
+        };
+        let name = line["user"].as_str().unwrap_or_default().trim_start_matches('@');
+        let is = |s: &str| name.eq_ignore_ascii_case(s.trim().trim_start_matches('@'));
+        shown
+            && line["deleted"] != true
+            && (self.events || (!line["event"].is_string() && !line["kind"].is_string()))
+            && !(self.hide_commands
+                && line["text"]
+                    .as_str()
+                    .is_some_and(|s| s.trim_start().starts_with(['!', '/'])))
+            && !(self.hide_bots
+                && (line["isBot"] == true
+                    || [
+                        "nightbot",
+                        "streamelements",
+                        "streamlabs",
+                        "moobot",
+                        "fossabot",
+                        "botrix",
+                        "sery_bot",
+                    ]
+                    .into_iter()
+                    .any(is)))
+            && !self.hidden.split(',').filter(|s| !s.trim().is_empty()).any(is)
+    }
+}
+
+pub struct Live {
+    _task: crate::emote_events::Abort,
+    settings: watch::Sender<Settings>,
+    shot: mpsc::Sender<oneshot::Sender<Value>>,
+    info: Value,
+}
+pub fn settings(e: &Engine) -> Settings {
+    e.config().window.floating_chat.as_deref().cloned().unwrap_or_default()
+}
+fn report(e: &Engine) -> Value {
+    json!({"settings":settings(e),"window":e.floating.borrow().as_ref().map(|l|&l.info),"canExcludeCapture":cfg!(windows)})
+}
+pub fn update(e: &Rc<Engine>, patch: &Value) -> Result<Value, String> {
+    apply(e, patch, true)
+}
+pub fn action(e: &Rc<Engine>, code: u64, value: &str) -> Result<(), String> {
+    let patch = match code {
+        99882 | 99883 => json!({"enabled":code==99882}),
+        99884 => json!({"locked":match value{
+            "lock"|""=>true,"unlock"=>false,"toggle"=>!settings(e).locked,_=>return Err(tr("floating.invalid").into())
+        }}),
+        99885 => json!({"look":value}),
+        _ => return Err(tr("floating.invalid").into()),
+    };
+    // A change made by an action must never run that action again.
+    apply(e, &patch, false).map(|_| ())
+}
+fn apply(e: &Rc<Engine>, patch: &Value, notify: bool) -> Result<Value, String> {
+    let before = settings(e);
+    let next = before.patch(patch)?;
+    if before != next {
+        e.change_window(|w| {
+            w.floating_chat = Some(Box::new(next.clone()));
+            true
+        });
+        sync(e);
+        if notify && (before.enabled != next.enabled || before.locked != next.locked || before.look != next.look) {
+            let args = crate::model::Obj::from_iter([
+                ("floatingChatVisible".into(), next.enabled.into()),
+                ("floatingChatLocked".into(), next.locked.into()),
+                ("floatingChatLook".into(), next.look.into()),
+            ]);
+            e.fire(
+                99882,
+                "Floating Chat Changed",
+                "Core/Overlays",
+                "overlays",
+                &args,
+                |_| true,
+            );
+        }
+        crate::host::changed();
+    }
+    Ok(report(e))
+}
+pub fn toggle(e: &Rc<Engine>, lock: bool) {
+    let s = settings(e);
+    let patch = if lock {
+        json!({"locked":!s.locked})
+    } else {
+        json!({"enabled":!s.enabled})
+    };
+    if let Err(err) = update(e, &patch) {
+        crate::warn(err)
+    }
+}
+pub fn request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    match req["op"].as_str().unwrap_or("read") {
+        "read" => Ok(report(e)),
+        "show" | "hide" => update(e, &json!({"enabled":req["op"]=="show"})),
+        "lock" | "unlock" => update(e, &json!({"locked":req["op"]=="lock"})),
+        "center" => update(e, &json!({"x":65535,"y":65535})),
+        "set" | "move" => update(e, &req["settings"]),
+        _ => Err("Unknown floating chat operation".into()),
+    }
+}
+
+const LISTENER: u64 = u64::MAX - 123;
+const ERROR: &str = "chat.floating";
+
+/// Why there is no window although it is on.
+#[derive(Clone, Copy, PartialEq)]
+enum Trouble {
+    /// It is started again by itself.
+    Closed,
+    /// Windows doesn't keep it out of captures.
+    Denied,
+    /// Nothing here can put it above the others.
+    Display,
+}
+impl Trouble {
+    fn tell(self) {
+        let (about, then) = match self {
+            Self::Closed => (tr("floating.retry"), tr("floating.retry_do")),
+            Self::Denied => (tr("floating.denied"), tr("floating.denied_do")),
+            Self::Display => (tr("floating.display"), tr("floating.display_do")),
+        };
+        let error = crate::error::StreamerzError::new("floating_chat", tr("floating.title"), about, then);
+        crate::error::record_active(ERROR, error);
+    }
+}
+pub fn sync(e: &Rc<Engine>) {
+    // Only the running application owns a desktop. Scenarios exercise settings and actions in memory.
+    if !e.floating_allowed.get() {
+        return;
+    }
+    let enabled = e.config().window.floating_chat.as_ref().is_some_and(|s| s.enabled);
+    if !enabled {
+        if e.floating.borrow_mut().take().is_some() {
+            e.unlisten(LISTENER);
+            crate::error::clear_active(ERROR);
+            e.hotkeys_sync();
+        }
+        return;
+    }
+    e.hotkeys_sync();
+    let options = settings(e);
+    let mut live = e.floating.borrow_mut();
+    if let Some(running) = live.as_ref() {
+        running.settings.send_replace(options);
+        return;
+    }
+    let (settings, mut changes) = watch::channel(options);
+    let (shot, mut shots) = mpsc::channel(1);
+    let engine = e.clone();
+    let task = tokio::task::spawn_local(async move {
+        let mut retries = 0;
+        let mut recent = Recent::default();
+        for (age, line) in engine.chat_since(u64::from(changes.borrow().seconds) * 1000) {
+            recent.add(crate::fmt::now_ms().saturating_sub(age), line);
+        }
+        loop {
+            let start = std::time::Instant::now();
+            let result = session(&engine, &mut changes, &mut shots, &mut recent).await;
+            engine.unlisten(LISTENER);
+            if let Some(live) = engine.floating.borrow_mut().as_mut() {
+                live.info = Value::Null
+            }
+            let reason = match result {
+                Err(reason) => reason,
+                Ok(trouble) => {
+                    trouble.tell();
+                    // Starting the same window again cannot fix a missing protocol or denied policy.
+                    while changes.changed().await.is_ok() {
+                        if trouble != Trouble::Denied || !changes.borrow().exclude_capture {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            };
+            if start.elapsed() > Duration::from_secs(60) {
+                retries = 0;
+            }
+            if retries == 0 {
+                crate::warn(format!("Streamerz: {reason}"));
+                Trouble::Closed.tell();
+            }
+            tokio::select! {
+                _=tokio::time::sleep(crate::http::reconnect_delay(&mut retries,60))=>(),
+                _=changes.changed()=>()
+            }
+        }
+    });
+    *live = Some(Box::new(Live {
+        _task: crate::emote_events::Abort(task),
+        settings,
+        shot,
+        info: Value::Null,
+    }));
+}
+
+/// The last lines, hidden ones too: a window that starts again, or now shows more, gets those still worth their
+/// seconds. Kept only while it is on, as the chat itself may keep no history.
+#[derive(Default)]
+struct Recent(std::collections::VecDeque<(u64, Value)>);
+impl Recent {
+    const MOST: usize = 40;
+    fn add(&mut self, at: u64, line: Value) {
+        if self.0.len() == Self::MOST {
+            self.0.pop_front();
+        }
+        self.0.push_back((at, line));
+    }
+    /// A message, all of a person's or all of a platform's, as the removal says.
+    fn remove(&mut self, gone: &Value) {
+        let ids = ["msgId", "userId"].map(|key| (key, gone[key].as_str().unwrap_or_default()));
+        let all = ids.iter().all(|(_, id)| id.is_empty());
+        self.0.retain(|(_, line)| {
+            line["platform"] != gone["platform"]
+                || !(all || ids.iter().any(|(key, id)| !id.is_empty() && line[*key] == *id))
+        });
+    }
+}
+
+type Failure = Box<dyn std::error::Error>;
+async fn write(pipe: &mut tokio::process::ChildStdin, msg: Value) -> Result<(), Failure> {
+    let mut bytes = serde_json::to_vec(&msg)?;
+    bytes.push(b'\n');
+    timeout(Duration::from_secs(4), pipe.write_all(&bytes)).await??;
+    Ok(())
+}
+pub static IMAGES: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// The desktop has other colours.
+pub static LOOK: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+fn bot(e: &Engine, line: &Value) -> bool {
+    let c = e.config();
+    let name = line["user"].as_str().unwrap_or_default().trim_start_matches('@');
+    let is = |s: &str| !s.is_empty() && name.eq_ignore_ascii_case(s.trim_start_matches('@'));
+    match line["platform"].as_str() {
+        Some("twitch") => c
+            .twitch
+            .bot
+            .as_ref()
+            .is_some_and(|b| is(&b.login) || is(&b.display_name)),
+        Some("youtube") => c.youtube.bot.as_ref().is_some_and(|b| is(&b.name)),
+        Some("kick") => c.kick.bot.as_ref().is_some_and(|b| is(&b.username)),
+        _ => false,
+    }
+}
+
+// File names never come from the message. Only the shared picture cache resolves URLs.
+fn pictures(line: &mut Value, opts: &Settings, missing: &mut std::collections::HashSet<String>) {
+    if crate::memory_saver() {
+        return;
+    }
+    let mut files = serde_json::Map::new();
+    let mut add = |url: &Value| {
+        let Some(url) = url.as_str().filter(|u| !u.is_empty() && u.len() <= 4096) else {
+            return;
+        };
+        if files.len() >= 32 || files.contains_key(url) {
+            return;
+        }
+        let path = super::images::lookup(url);
+        if path.is_none() && missing.len() < 128 {
+            missing.insert(url.into());
+        }
+        files.insert(url.into(), json!(path));
+    };
+    if opts.avatars {
+        add(&line["avatar"])
+    }
+    if opts.badges {
+        for badge in line["badges"].as_array().into_iter().flatten() {
+            add(&badge["url"])
+        }
+    }
+    for part in line["parts"].as_array().into_iter().flatten() {
+        add(&part["u"]);
+        for over in part["over"].as_array().into_iter().flatten() {
+            add(&over["u"])
+        }
+    }
+    for picture in ["picture", "gif", "costIcon"] {
+        add(&line[picture])
+    }
+    if !files.is_empty() {
+        line["files"] = Value::Object(files)
+    }
+}
+/// How the app itself looks, and who "me" is: a line that says that name stands out, like on the Chat page.
+fn style(e: &Engine) -> Value {
+    let config = e.config();
+    json!({
+        "appearance": crate::host::appearance(&config),
+        "still": config.window.chat_still_emotes || crate::memory_saver(),
+        "me": super::chat::my_names(&config),
+    })
+}
+fn config(s: &Settings, style: &Value) -> Value {
+    let mut all = style.clone();
+    all["settings"] = json!(s);
+    all["title"] = tr("floating.title").into();
+    all["lockLabel"] = tr("floating.lock").into();
+    // Shown while it is unlocked and nobody wrote yet: how it will look, and what to do.
+    if !s.locked {
+        let shown = crate::engine::PLATFORMS.into_iter().zip([
+            tr("floating.hint_chat"),
+            tr("floating.hint_move"),
+            tr("floating.hint_lock"),
+        ]);
+        all["samples"] = shown
+            .map(|(platform, text)| json!({"platform": platform, "user": "Streamerz", "text": text}))
+            .collect();
+    }
+    all
+}
+/// A line as the window gets it, or nothing when it is hidden there.
+fn ready(e: &Engine, s: &Settings, mut line: Value, missing: &mut std::collections::HashSet<String>) -> Option<Value> {
+    if !s.accepts(&line) || (s.hide_bots && bot(e, &line)) {
+        return None;
+    }
+    pictures(&mut line, s, missing);
+    if let Some(line) = line.as_object_mut() {
+        line.remove("args");
+    }
+    Some(line)
+}
+async fn session(
+    e: &Rc<Engine>,
+    changes: &mut watch::Receiver<Settings>,
+    shots: &mut mpsc::Receiver<oneshot::Sender<Value>>,
+    recent: &mut Recent,
+) -> Result<Trouble, Failure> {
+    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    let mut child = command
+        .arg("--floating-chat")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut pipe = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut opts = changes.borrow_and_update().clone();
+    let mut look = style(e);
+    write(&mut pipe, config(&opts, &look)).await?;
+    let queue = Rc::new(EventQueue::default());
+    let mut subs = events::Subs::new();
+    events::update(&mut subs, &json!({"Chat":["Line","Alert","Removed"]}), true);
+    e.listen_external(LISTENER, &subs, &queue);
+    let mut missing = std::collections::HashSet::<String>::new();
+    let mut other = e.subscribe_config();
+    // What was said before it started, or while it was gone, is still worth its seconds.
+    let mut again = true;
+    let mut pending: Option<oneshot::Sender<Value>> = None;
+    let mut deadline = Some(tokio::time::Instant::now() + Duration::from_secs(8));
+    loop {
+        if std::mem::take(&mut again) {
+            write(&mut pipe, json!({"clear":true})).await?;
+            let now = crate::fmt::now_ms();
+            for (at, line) in &recent.0 {
+                let age = now.saturating_sub(*at);
+                if age >= u64::from(opts.seconds) * 1000 {
+                    continue;
+                }
+                if let Some(line) = ready(e, &opts, line.clone(), &mut missing) {
+                    write(&mut pipe, json!({"line":line,"age":age})).await?;
+                }
+            }
+        }
+        tokio::select! {
+            _=async {if let Some(end)=deadline{tokio::time::sleep_until(end).await}},if deadline.is_some()=>return Err("Floating chat did not answer".into()),
+            _=queue.overloaded()=>return Err("Floating chat fell behind".into()),
+            line=output.next_line()=>{
+                let line=line?.ok_or("Floating chat closed")?;
+                let v:Value=serde_json::from_str(&line)?;
+                if let Some(why) = v["unavailable"].as_str() {
+                    return Ok(if why == "capture" {Trouble::Denied} else {Trouble::Display});
+                }
+                if v["backend"].is_string(){
+                    if pending.is_none(){deadline=None}
+                    if let Some(live)=e.floating.borrow_mut().as_mut(){live.info=v}
+                    crate::error::clear_active(ERROR);
+                    crate::host::changed();
+                }else if v["move"].is_object(){update(e,&v["move"])?;}
+                else if v["lock"]==true{update(e,&json!({"locked":true}))?;}
+                else if v["hide"]==true{update(e,&json!({"enabled":false}))?;}
+                else if let Some(shot)=v.get("shot"){
+                    if let Some(tx)=pending.take(){let _=tx.send(shot.clone());deadline=None;}
+                }
+            }
+            change=changes.changed()=>{
+                change?;
+                let next=changes.borrow_and_update().clone();
+                again=next.feed()!=opts.feed();
+                opts=next;
+                write(&mut pipe,config(&opts,&look)).await?;
+            }
+            // The app's own look, accounts or moving emotes.
+            _=async{tokio::select!{_=other.changed()=>(),_=LOOK.notified()=>()}}=>{
+                let now=style(e);
+                if now!=look{
+                    look=now;
+                    write(&mut pipe,config(&opts,&look)).await?;
+                }
+            }
+            Some(tx)=shots.recv(),if pending.is_none()&&deadline.is_none()=>{
+                pending=Some(tx);
+                deadline=Some(tokio::time::Instant::now()+Duration::from_secs(4));
+                write(&mut pipe,json!({"shot":true})).await?;
+            }
+            _=IMAGES.notified(),if !missing.is_empty()=>{
+                let mut files=serde_json::Map::new();
+                missing.retain(|url|{
+                    if let Some(path)=super::images::lookup_on_disk(url){
+                        files.insert(url.clone(),json!(path));
+                        false
+                    }else{true}
+                });
+                if !files.is_empty(){write(&mut pipe,json!({"files":files})).await?;}
+            }
+            event=queue.front()=>{
+                let mut v:Value=serde_json::from_str(&event)?;
+                queue.sent();
+                let line=v["data"].take();
+                if v["event"]["type"]=="Removed"{
+                    recent.remove(&line);
+                    write(&mut pipe,json!({"remove":line})).await?;
+                    continue;
+                }
+                recent.add(crate::fmt::now_ms(),line.clone());
+                if let Some(line)=ready(e,&opts,line,&mut missing){
+                    write(&mut pipe,json!({"line":line})).await?;
+                }
+            }
+        }
+    }
+}
+
+pub async fn shot(e: &Rc<Engine>) -> Result<Value, String> {
+    let (tx, rx) = oneshot::channel();
+    e.floating
+        .borrow()
+        .as_ref()
+        .ok_or("Floating chat is off")?
+        .shot
+        .try_send(tx)
+        .map_err(|_| "Floating chat is busy")?;
+    let image = timeout(Duration::from_secs(5), rx)
+        .await
+        .map_err(|_| "Floating chat timed out")?
+        .map_err(|_| "Floating chat closed")?;
+    if !image.is_string() {
+        return Err("Could not capture floating chat".into());
+    }
+    Ok(json!({"inlineImage":{"mimeType":"image/png","data":image}}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::tests::{engine, run};
+
+    #[test]
+    fn floating_chat_starts_off_without_a_listener_or_worker() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            e.floating_allowed.set(true);
+            sync(&e);
+            assert!(e.floating.borrow().is_none());
+            assert!(e.config().window.floating_chat.is_none());
+            for event in ["Line", "Alert", "Removed"] {
+                assert!(!e.listening("Chat", event))
+            }
+            assert!(shot(&e).await.is_err());
+            assert!(update(&e, &json!({"enabled":true,"seconds":301})).is_err());
+            assert!(e.floating.borrow().is_none());
+            assert!(e.config().window.floating_chat.is_none());
+        });
+    }
+
+    #[test]
+    fn floating_chat_filters_all_feeds_before_asking_for_pictures() {
+        let s = Settings::default()
+            .patch(&json!({"hideBots":true,"hidden":"Sam, @alex","hideCommands":true,"events":false}))
+            .unwrap();
+        for p in crate::engine::PLATFORMS {
+            let line = json!({"platform":p,"user":"Jane","text":"hello"});
+            assert!(s.accepts(&line));
+            assert!(!s.patch(&json!({(p):false})).unwrap().accepts(&line));
+            for (k, v) in [
+                ("user", "nightbot"),
+                ("user", "@sam"),
+                ("user", "Alex"),
+                ("text", " !song"),
+                ("event", "Raid"),
+                ("kind", "subscription"),
+            ] {
+                let mut hidden = line.clone();
+                hidden[k] = v.into();
+                assert!(!s.accepts(&hidden));
+            }
+        }
+    }
+
+    #[test]
+    fn floating_chat_asks_for_every_picture_of_a_line() {
+        let s = Settings::default().patch(&json!({"avatars":true})).unwrap();
+        let mut line = json!({"avatar":"a","badges":[{"url":"b"},{"url":""}],"picture":"p","gif":"g","costIcon":"c",
+            "parts":[{"t":"hi"},{"e":"One","u":"u","over":[{"e":"Two","u":"o"}]}]});
+        let mut missing = Default::default();
+        pictures(&mut line, &s, &mut missing);
+        let mut names: Vec<&str> = missing.iter().map(String::as_str).collect();
+        names.sort();
+        assert_eq!(names, ["a", "b", "c", "g", "o", "p", "u"]);
+    }
+
+    #[test]
+    fn floating_chat_says_what_to_do_and_forgets_it_once_off() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for trouble in [Trouble::Closed, Trouble::Denied, Trouble::Display] {
+            trouble.tell();
+            let told = crate::error::active_list();
+            let told = told
+                .iter()
+                .find(|active| active.key == ERROR)
+                .expect("nothing was told");
+            assert!(!told.error.unexpected && !told.error.recommendation.is_empty());
+        }
+        assert!(crate::error::clear_active(ERROR));
+    }
+
+    #[test]
+    fn floating_chat_keeps_few_lines_and_none_that_was_removed() {
+        let mut recent = Recent::default();
+        for n in 0..50 {
+            let platform = ["twitch", "kick"][n % 2];
+            recent.add(
+                n as u64,
+                json!({"platform":platform,"msgId":n.to_string(),"userId":(n % 5).to_string()}),
+            );
+        }
+        assert_eq!((recent.0.len(), recent.0[0].0), (40, 10));
+        recent.remove(&json!({"platform":"twitch","msgId":"12","userId":""}));
+        recent.remove(&json!({"platform":"twitch","msgId":"13","userId":""}));
+        assert_eq!(recent.0.len(), 39);
+        recent.remove(&json!({"platform":"kick","msgId":"","userId":"3"}));
+        assert_eq!(recent.0.len(), 35);
+        recent.remove(&json!({"platform":"twitch","msgId":"","userId":""}));
+        assert!(recent.0.iter().all(|(_, line)| line["platform"] == "kick") && !recent.0.is_empty());
+    }
+
+    #[test]
+    fn floating_chat_sends_lines_again_only_when_others_would_come() {
+        let s = Settings::default();
+        for (patch, again) in [
+            (json!({"kick":false}), true),
+            (json!({"hidden":"sam"}), true),
+            (json!({"badges":false}), true),
+            (json!({"x":300,"locked":true,"look":"bubble","opacity":20}), false),
+        ] {
+            assert_eq!(s.patch(&patch).unwrap().feed() != s.feed(), again, "{patch}");
+        }
+        assert_eq!(config(&s, &json!({}))["samples"].as_array().unwrap().len(), 3);
+        let locked = s.patch(&json!({"locked":true})).unwrap();
+        assert!(config(&locked, &json!({}))["samples"].is_null());
+    }
+
+    #[test]
+    fn floating_chat_tools_actions_and_hotkey_share_atomic_settings() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            let args = json!({"op":"set","settings":{"enabled":true,"locked":false,"keyCode":76,"modifierMask":3,"textSize":22}});
+            crate::mcp::validate_arguments("floating_chat", &args).unwrap();
+            assert!(crate::mcp::validate_arguments("floating_chat", &json!({"op":"bad"})).is_err());
+            let result = request(&e, &args).unwrap();
+            assert_eq!(result["settings"]["keyCode"], 76);
+            assert!(e.floating.borrow().is_none(), "an offline scenario created a window");
+            e.fire_hotkey(76, 3);
+            assert!(settings(&e).locked);
+            for patch in [
+                json!({"look":"other"}),
+                json!({"opacity":101,"locked":false}),
+                json!({"seconds":0}),
+                json!({"keyCode":-1}),
+                json!({"foo":true}),
+                json!({"width":30}),
+            ] {
+                assert!(update(&e, &patch).is_err(), "{patch}");
+                assert!(settings(&e).locked);
+            }
+            let saved = serde_json::to_vec(&e.config().window).unwrap();
+            let w: crate::WindowState = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(w.floating_chat.as_deref(), Some(&settings(&e)));
+            action(&e, 99884, "unlock").unwrap();
+            action(&e, 99885, "bubble").unwrap();
+            action(&e, 99883, "").unwrap();
+            let s = settings(&e);
+            assert!(!s.locked && !s.enabled);
+            assert_eq!(s.look, "bubble");
+            assert_eq!(s.text_size, 22);
+            assert!(request(&e, &json!({"op":"unknown"})).is_err());
+        });
+    }
+
+    #[test]
+    fn floating_chat_sections_validate_the_same_values() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            assert_eq!(options::sections(&e).len(), 1);
+            options::set(&e, "enabled", &json!(true)).unwrap();
+            assert_eq!(options::sections(&e).len(), 4);
+            for (k, v) in [
+                ("look", json!(1)),
+                ("seconds", json!("300")),
+                ("screen", json!(0)),
+                ("keyCode", json!(1)),
+            ] {
+                options::set(&e, k, &v).unwrap();
+            }
+            assert_eq!(settings(&e).look, "compact");
+            assert!(options::set(&e, "keyCode", &json!(99999)).is_err());
+            assert!(options::set(&e, "screen", &json!(99999)).is_err());
+            assert!(options::set(&e, "seconds", &json!("0")).is_err());
+        });
+    }
+}

@@ -35,3 +35,25 @@ Each time a control is set, even to the value it had.
 ### Notes
 
 - Set Overlay Control in an action this trigger runs doesn't fire it again.
+
+## Floating Chat Changed
+
+- Kind: trigger
+- Code: 99882
+- Type: FloatingChatChanged
+- Category: Core/Overlays
+
+### When
+
+Fires when the window, tray, shortcut or a request changes visibility, lock or look.
+An action can change these without starting another action.
+
+### Fields
+
+None.
+
+### Arguments
+
+- `floatingChatVisible` tells whether the user has turned floating chat on.
+- `floatingChatLocked` tells whether clicks pass through.
+- `floatingChatLook` is default, compact or bubble.

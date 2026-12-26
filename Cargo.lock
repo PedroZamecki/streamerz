@@ -6851,6 +6851,7 @@ dependencies = [
  "sha2 0.11.1",
  "socket2",
  "streamerz-common",
+ "streamerz-floating",
  "streamerz-frontend",
  "streamerz-schema",
  "symphonia",
@@ -6875,6 +6876,24 @@ dependencies = [
  "serde_json",
  "windows-core 0.62.2",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "streamerz-floating"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "cosmic-text",
+ "image",
+ "libc",
+ "resvg 0.46.0",
+ "serde_json",
+ "streamerz-common",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]

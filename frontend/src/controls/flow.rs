@@ -7,6 +7,8 @@ use gpui_kit::{
     Style, TextAlign, Window, WrappedLine,
 };
 
+use streamerz_common::line::{direction, visual_order};
+
 /// How a word is drawn, over the text style around it.
 #[derive(Clone, Copy)]
 pub struct Look {
@@ -49,12 +51,31 @@ impl IntoElement for Flow {
     }
 }
 
-/// Where each piece goes in `width` (none: all on one line), and the room they take together.
-fn places(sizes: &[Size<Pixels>], gap: Pixels, width: Option<Pixels>) -> (Vec<Point<Pixels>>, Size<Pixels>) {
+/// Where each piece goes in `width` (none: all on one line), and the room they take together. A run of words read
+/// from right to left is turned around within its line.
+fn places(
+    sizes: &[Size<Pixels>],
+    ways: &[Option<bool>],
+    gap: Pixels,
+    width: Option<Pixels>,
+) -> (Vec<Point<Pixels>>, Size<Pixels>) {
     let (mut at, mut tallest, mut whole) = (point(px(0.), px(0.)), px(0.), size(px(0.), px(0.)));
     let mut places = Vec::with_capacity(sizes.len());
+    let turns = ways.contains(&Some(true));
+    let turn = |places: &mut [Point<Pixels>], first: usize| {
+        if turns {
+            let mut x = px(0.);
+            for piece in visual_order(&ways[first..places.len()]) {
+                places[first + piece].x = x;
+                x += sizes[first + piece].width + gap;
+            }
+        }
+    };
+    let mut first = 0;
     for (index, piece) in sizes.iter().enumerate() {
         if index > 0 && width.is_some_and(|width| at.x + piece.width > width) {
+            turn(&mut places, first);
+            first = index;
             at = point(px(0.), at.y + tallest);
             tallest = px(0.);
         }
@@ -64,6 +85,7 @@ fn places(sizes: &[Size<Pixels>], gap: Pixels, width: Option<Pixels>) -> (Vec<Po
         whole.height = at.y + tallest;
         at.x += piece.width + gap;
     }
+    turn(&mut places, first);
     (places, whole)
 }
 
@@ -71,6 +93,8 @@ fn places(sizes: &[Size<Pixels>], gap: Pixels, width: Option<Pixels>) -> (Vec<Po
 pub struct Laid {
     /// Of each piece.
     sizes: std::rc::Rc<[Size<Pixels>]>,
+    /// Which way each is read.
+    ways: std::rc::Rc<[Option<bool>]>,
     /// The words, shaped: which piece each is, and how far under its top.
     words: Vec<(usize, Pixels, WrappedLine)>,
     /// The height of a line of text.
@@ -125,16 +149,28 @@ impl Element for Flow {
                 Piece::Part(part) => part.layout_as_root(natural, window, cx),
             })
             .collect();
-        let (measured, gap) = (sizes.clone(), self.gap);
+        let ways: std::rc::Rc<[Option<bool>]> = (self.pieces.iter())
+            .map(|piece| match piece {
+                Piece::Word(text, _) => direction(text),
+                Piece::Part(_) => None,
+            })
+            .collect();
+        let (measured, reads, gap) = (sizes.clone(), ways.clone(), self.gap);
         let id = window.request_measured_layout(Style::default(), move |known, available, _, _| {
             let width = known.width.or(match available.width {
                 AvailableSpace::Definite(width) => Some(width),
                 AvailableSpace::MinContent => Some(px(0.)),
                 AvailableSpace::MaxContent => None,
             });
-            places(&measured, gap, width).1
+            places(&measured, &reads, gap, width).1
         });
-        (id, Laid { sizes, words, line })
+        let laid = Laid {
+            sizes,
+            ways,
+            words,
+            line,
+        };
+        (id, laid)
     }
     fn prepaint(
         &mut self,
@@ -145,7 +181,7 @@ impl Element for Flow {
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<Point<Pixels>> {
-        let (mut places, _) = places(&laid.sizes, self.gap, Some(bounds.size.width));
+        let (mut places, _) = places(&laid.sizes, &laid.ways, self.gap, Some(bounds.size.width));
         for (piece, at) in self.pieces.iter_mut().zip(&mut places) {
             *at = window.pixel_snap_point(bounds.origin + *at);
             if let Piece::Part(part) = piece {
@@ -250,6 +286,22 @@ mod tests {
                 .child(boxed("old", old.into_any_element()))
                 .child(boxed("new", new.into_any_element()))
         }
+    }
+
+    // Hebrew and Arabic messages read word by word in the wrong order.
+    #[test]
+    fn words_read_from_right_to_left_go_from_right_to_left_on_each_line() {
+        let sizes = [gpui_kit::size(px(10.), px(18.)); 5];
+        let ways = [None, Some(true), Some(true), Some(true), Some(false)];
+        let xs = |width| {
+            let (places, whole) = super::places(&sizes, &ways, px(4.), width);
+            (
+                places.iter().map(|p| f32::from(p.x)).collect::<Vec<_>>(),
+                f32::from(whole.height),
+            )
+        };
+        assert_eq!(xs(None), (vec![0., 42., 28., 14., 56.], 18.));
+        assert_eq!(xs(Some(px(40.))), (vec![0., 28., 14., 0., 14.], 36.));
     }
 
     #[gpui_kit::test]

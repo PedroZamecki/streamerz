@@ -1,0 +1,34 @@
+[package]
+name = "streamerz-floating"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# The floating chat's window: a small program of its own, without GPUI. It draws the lines the core sends it over a
+# pipe and knows nothing else, so its tests and its Windows check build in seconds.
+[lib]
+doctest = false
+
+[features]
+# Says every frame it draws, for dev/floating.py and the window tests.
+test-support = []
+
+[dependencies]
+streamerz-common = { path = "../streamerz-common" }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+# GPUI's own font and SVG engines, same versions.
+cosmic-text = "0.19"
+resvg = { version = "0.46", default-features = false }
+image = { version = "0.25", default-features = false, features = ["gif", "webp", "png", "jpeg", "bmp"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# All in the build through GPUI, same versions.
+x11rb = { version = "0.13", features = ["shape", "randr", "xfixes", "cursor", "resource_manager"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_HiDpi", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }

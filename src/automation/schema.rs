@@ -955,6 +955,13 @@ pub fn sub_fields(kind: u64) -> Option<&'static [F]> {
             ("msgNoRemove", "spotify.msg_no_remove", Text),
             ("msgNoVolume", "spotify.msg_no_volume", Text),
         ],
+        99882 | 99883 => &[],
+        99884 => &[(
+            "operation",
+            "floating.operation",
+            Expression(&["lock", "unlock", "toggle"]),
+        )],
+        99885 => &[("look", "floating.look", Expression(&["default", "compact", "bubble"]))],
         99880 => &[("topic", "overlay.topic", Text), ("value", "overlay.value", Multi)],
         99881 => &[
             ("overlay", "overlay.control_overlay", Overlay),
@@ -2115,7 +2122,7 @@ pub fn trigger_fields(kind: u64) -> Option<&'static [F]> {
         401 | 402 => &[("commandId", "field.command", Command)],
         701 => &[("timerId", "field.timer", Timer)],
         99302 => &[("device", "field.sound_device_any", Suggest("sound.devices"))],
-        99320 | 99321 => &[],
+        99320 | 99321 | 99882 => &[],
         702 | 706 | 99300 | 99301 | 99700..=99703 | 99804..=99809 | 99825..=99826 | 99830..=99842 | 99940..=99955 => {
             &[]
         }

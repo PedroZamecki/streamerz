@@ -227,3 +227,36 @@ the window reads into (14.1 to 13.6 ms), fewer copies in the Community record of
   check again before building on it.
 - A long session that opens and works every user card with real pictures was never run.
 - OBS's own process took 4 to 5 points more with one 1.16 build than before. The cause was not looked into.
+
+## Floating chat
+
+Run `python3 -P dev/floating.py` after `cargo build --profile fast --features dev-ui` (about 50 seconds).
+It opens two windows in turn on a private headless Sway display, gives each 15 lines, then sends
+short messages at each rate for six seconds. The GPUI one is only for this comparison: a transparent
+layer with the same font and size, and plain words. The native one draws the real chat. The crate that
+draws it is optimized in this profile too, a little less than in a release.
+
+Intel laptop (Iris Xe), December 2026. CPU is percent of one core. Graphics is the memory its graphics
+context holds, outside the process's own. The last column goes from sending a line to drawing it.
+
+| Window | Messages a second | Memory (MiB) | Own (MiB) | Graphics (MiB) | CPU (%) | Compositor CPU (%) | GPU (ms a second) | Frames a second | To the screen (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GPUI | 0 | 61.5 | 15.4 | 44.0 | 0.00 | 0.00 | 0.0 | 0.0 | - |
+| GPUI | 2 | 61.7 | 15.6 | 44.0 | 0.33 | 0.00 | 0.6 | 2.0 | 0.3 |
+| GPUI | 20 | 61.7 | 15.6 | 44.0 | 3.00 | 0.67 | 5.7 | 20.0 | 0.4 |
+| native | 0 | 22.5 | 7.4 | 0.0 | 0.00 | 0.00 | 0.0 | 0.0 | - |
+| native | 2 | 22.6 | 7.5 | 0.0 | 0.17 | 0.17 | 0.0 | 2.0 | 1.0 |
+| native | 20 | 22.6 | 7.5 | 0.0 | 2.00 | 1.17 | 0.0 | 20.0 | 1.0 |
+| native, 3 moving emotes | 0 | 27.8 | 7.7 | 0.0 | 0.67 | 0.33 | 0.0 | 10.0 | - |
+
+In the release build the native window takes 13 MiB before its first line (3.6 its own) and 25.5 MiB with ten
+lines, badges and moving emotes (5.3 its own), at 0.2% CPU.
+
+Drawing GPUI in software (`--renderer pixman`) takes it to 170 MiB, native stays the same.
+
+So the settings are in GPUI and the chat is a small program of its own (`crates/streamerz-floating`).
+Keeping the main window alive for it would keep its graphics device, fonts and page state while the
+streamer uses only chat. The small one shapes text with cosmic-text, keeps each line drawn, and gives the
+desktop only the part that changed. It holds no graphics context. A line fades in six steps over
+270 ms. A moving emote draws its own few pixels, 30 times a second at most. Nothing else is on a clock:
+with nothing to show there is no window, so a fullscreen game goes straight to the screen again.

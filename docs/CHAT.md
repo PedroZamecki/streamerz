@@ -2,6 +2,8 @@
 
 How the chat page behaves. For what each trigger and sub-action does, see the reference.
 
+Use [Floating chat](FLOATING.md) to read messages above a game while the main window is closed.
+
 ## The chat box
 
 - One box per platform. It is off, with a plain user icon, when no account is logged in for that platform:

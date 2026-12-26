@@ -1432,6 +1432,26 @@ impl Engine {
             .collect()
     }
 
+    /// The lines of the last `ms` milliseconds, oldest first, with how old each is. For a floating chat that starts
+    /// late or again, or shows something else now.
+    pub fn chat_since(self: &Rc<Self>, ms: u64) -> Vec<(u64, Value)> {
+        let now = crate::fmt::now_ms();
+        let age = |line: &Line| now.saturating_sub(line.ts.max(0) as u64);
+        let lines: Vec<Line> = {
+            let state = self.st.borrow();
+            let recent = state.chat_log.lines.iter().rev().take(200);
+            recent
+                .filter(|l| !l.note && !l.welcome && !l.local && !l.deleted && age(l) < ms)
+                .cloned()
+                .collect()
+        };
+        lines
+            .iter()
+            .rev()
+            .map(|line| (age(line), crate::core::chat::overlay_line(self, line, "")))
+            .collect()
+    }
+
     /// The channels of a Shared Chat in the log, each once, with their platform.
     pub fn chat_sources(&self) -> Vec<(String, SourceChannel)> {
         let mut found: Vec<(String, SourceChannel)> = Vec::new();
@@ -3978,6 +3998,39 @@ mod tests {
                 assert_eq!(got[0].1["args"]["repeatEnd"], ended);
                 assert_eq!(e.chat_sync(u64::MAX, 0).2.len(), usize::from(ended));
             }
+        });
+    }
+
+    #[test]
+    fn floating_chat_shows_again_what_is_still_worth_its_seconds() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(serde_json::json!({"actions":[]}));
+            let now = crate::fmt::now_ms() as i64;
+            for (n, (ago, note, deleted)) in [
+                (90_000, false, false),
+                (20_000, false, false),
+                (9_000, true, false),
+                (8_000, false, true),
+                (5_000, false, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                e.chat_log_mut().lines.push_back(Line {
+                    platform: "twitch".into(),
+                    user: "Sam".into(),
+                    text: format!("line {n}"),
+                    ts: now - ago,
+                    note,
+                    deleted,
+                    ..Default::default()
+                });
+            }
+            let lines = e.chat_since(30_000);
+            let said: Vec<_> = lines.iter().map(|(_, line)| line["text"].as_str().unwrap()).collect();
+            assert_eq!(said, ["line 1", "line 4"]);
+            assert!((20_000..21_000).contains(&lines[0].0), "{}", lines[0].0);
         });
     }
 

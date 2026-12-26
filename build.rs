@@ -161,6 +161,7 @@ fn docs() {
         ("docs/CHAT.md", "docs/CHAT.md"),
         ("COMMANDS.md", "docs/COMMANDS.md"),
         ("ERRORS.md", "docs/ERRORS.md"),
+        ("FLOATING.md", "docs/FLOATING.md"),
         ("INTEGRATIONS.md", "docs/INTEGRATIONS.md"),
         ("MCP.md", "docs/MCP.md"),
         ("OVERLAYS.md", "docs/OVERLAYS.md"),

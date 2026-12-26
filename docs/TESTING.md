@@ -286,3 +286,63 @@ request, and the next version starts this section again.
 | Windows 11 laptop: unit tests, scenarios, `dev/ui-smoke.py` in both languages | Passed, 194 of 194 scenarios |
 | Windows 11 laptop: `dev/windows-crash.py`, `dev/windows-stream.py`, `dev/windows-cost.py` | Back in 0.4 s; the Stream page costs the same |
 | Not run yet | `--release` packaging, live accounts, signing, GitHub-only checks |
+
+### 1.17.0, the floating chat
+
+| What | Result |
+|---|---|
+| `python3 -P dev/check.py --windows` | 21 steps passed. The texts and errors changed after it were checked again by lint and their own tests |
+| `dev/floating-test.py` on X11 without and with a compositor, Wayland, Wayland at 150% | Passed |
+| `dev/floating-app.py`, and with `--locale pt_BR` | Passed |
+| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed |
+| 195 scenarios on the release build | Passed |
+| `dev/hidden.py`, floating chat off, against the build without it | 6.4 and 6.6 MB alone, 13.1 and 13.0 MB with OBS, 0.00% idle. The program is 1.0 MB larger |
+| The Windows program under Wine | Draws, drags, and says when captures can't be kept out. Wine is not Windows |
+| Not run yet | `dev/windows-floating.py` on Windows, two scales or graphics cards, sleep, GNOME, KDE, a real game, live accounts |
+
+## Floating chat
+
+Use an offline profile. The Linux scripts create private displays and temporary home folders.
+They never send input to the current desktop. Build with `cargo build --profile fast --features dev-ui`.
+
+- `cargo test --workspace --features dev-ui floating` covers starting off, settings, actions,
+  filters, bounded rows, deletion, expiry, screenshots and placement.
+- `cargo test -p streamerz-floating` covers how lines are laid out and drawn: right-to-left words, emoji,
+  long names, moving emotes, what is drawn again, fades, removals, dragging.
+- `python3 -P dev/floating-test.py` (40 seconds) runs the real window on four private displays at once: X11
+  without a compositor, X11 with one, Wayland, and Wayland at 150%. It reads pixels, uses a mouse
+  and counts frames: see-through, clicks, focus, fades, no window when quiet, floods, a moving
+  emote, locking, dragging, another window on top, a compositor that stops, a screen that goes away. With
+  `--out FOLDER` it saves each look locked and unlocked over three backgrounds. `--only wayland` runs one.
+  For quick work on the window use `--bin target/fast/examples/floating` after `cargo build --profile fast
+  -p streamerz-floating --example floating --features streamerz-floating/test-support` (seconds, not minutes).
+  Needs Python with Pillow, GTK 4, PyGObject and Cairo, ImageMagick, xdotool, Xvfb, Sway,
+  grim, a C compiler, wayland-scanner and headers for Wayland, X11, XComposite, XFixes and XRender.
+  The virtual pointer uses the protocol XML from Cargo's wayland-protocols-wlr sources.
+- `python3 -P dev/floating-app.py` and `python3 -P dev/floating-app.py --locale pt_BR` exercise
+  the running app, without the network. It starts with no child, checks filters, a transparent picture, the
+  lock shortcut, moving, and that killing only the window brings it back with its lines. It saves
+  `beside-LOCALE.png`, the same lines on the Chat page and in the floating chat, and the settings at both
+  widths. Then it hides the main window, sends more chat and closes the floating chat by its own button.
+- `python3 -P dev/floating.py` measures both renderers. See [Performance](PERFORMANCE.md#floating-chat).
+- The scenario runner includes `tests/scenarios/floating-chat.json`. It needs no display.
+
+### Windows check
+
+Build the small program here with `cargo xwin build --profile fast -p streamerz-floating --example floating
+--features streamerz-floating/test-support --target x86_64-pc-windows-msvc --target-dir target/xwin`. Put it in a folder
+with `dev/windows-floating.py`, `dev/floating.py` and `assets` (its `badges`, `fonts` and `icons`), and take that to
+Windows 10 version 2004 or later with Python 3. There, on a clear main screen, run `python windows-floating.py
+floating.exe` and leave the mouse and keyboard alone for 20 seconds. It opens a white window, clicks only on that and on
+the chat, and prints each step that passed: see-through, focus, clicks, fades, floods, a moving emote, locking, dragging,
+coming back above a topmost game, and whether this Windows keeps the chat out of captures.
+
+For the hardware check use a disposable profile. Set the two displays to different scales
+(for example 100% and 150%), with one attached to each GPU if available. Choose each display
+in Chat, drag and resize, center, and click behind locked chat. Check that the game keeps its
+keyboard focus and that Alt+Tab and the taskbar omit chat. Turn on Hide from captures and
+check an actual screen capture. Turn it off and check the chat returns in the recording.
+Disconnect the selected display, reconnect, change resolution and sleep past a message's
+lifetime. Verify that chat remains reachable and old messages go away. Close the main
+window to the tray and use the shortcut and tray controls. Check that hiding floating chat
+removes its child process.

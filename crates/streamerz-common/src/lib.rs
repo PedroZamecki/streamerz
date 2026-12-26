@@ -5,6 +5,7 @@ pub mod color;
 pub mod fileio;
 pub mod film;
 pub mod fmt;
+pub mod line;
 pub mod math;
 pub mod pack;
 pub mod picture;

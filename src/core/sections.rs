@@ -25,6 +25,7 @@ pub const DOMAINS: &[&str] = &[
     "integrations",
     "spotify",
     "chat_options",
+    "floating_chat",
     "obs_companion",
 ];
 
@@ -50,19 +51,19 @@ const UPDATES: [crate::update::Updates; 3] = [
     crate::update::Updates::Ignore,
 ];
 
-fn section(title: &str, icon: &str, rows: Vec<Value>) -> Value {
+pub(super) fn section(title: &str, icon: &str, rows: Vec<Value>) -> Value {
     json!({"title": title, "icon": icon, "rows": rows})
 }
-fn row(key: &str, label: &str, about: &str, control: Value) -> Value {
+pub(super) fn row(key: &str, label: &str, about: &str, control: Value) -> Value {
     json!({"key": key, "label": label, "about": about, "control": control})
 }
-fn switch(value: bool) -> Value {
+pub(super) fn switch(value: bool) -> Value {
     json!({"type": "switch", "value": value})
 }
-fn choice(value: usize, options: Vec<String>) -> Value {
+pub(super) fn choice(value: usize, options: Vec<String>) -> Value {
     json!({"type": "select", "value": value, "options": options})
 }
-fn button(id: &str, label: &str, icon: &str) -> Value {
+pub(super) fn button(id: &str, label: &str, icon: &str) -> Value {
     json!({"type": "buttons", "buttons": [{"id": id, "label": label, "icon": icon}]})
 }
 
@@ -71,6 +72,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         "settings" => settings(engine),
         "addons" => super::addons::sections(engine),
         "notifications" => notifications(engine),
+        "floating_chat" => super::floating::options::sections(engine),
         "chat_options" => super::chat::options(engine),
         "donations" => donations(engine),
         "integrations" => integrations(engine),
@@ -889,6 +891,7 @@ pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Resul
                 engine.spotify_local_stop();
             }
         }
+        ("floating_chat", _) => return super::floating::options::set(engine, key, value),
         ("chat_options", _) => return super::chat::set_option(engine, key, value),
         ("obs_companion" | "stream", _) if key.starts_with("output.") => {
             return super::preflight::set_setting(engine, key, value);
@@ -914,6 +917,7 @@ pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Resul
 pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, String> {
     let accepted = Ok(json!({"accepted": true}));
     match (domain, action) {
+        ("floating_chat", "center") => super::floating::request(engine, &json!({"op":"center"})),
         ("obs_companion", _) => super::preflight::act(engine, action),
         ("integrations", "pear.connect") | ("integrations", "pear.retry") => crate::pear::connect(engine),
         ("integrations", "pear.cancel") => crate::pear::cancel(engine),

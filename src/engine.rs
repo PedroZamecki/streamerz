@@ -329,6 +329,8 @@ pub struct Engine {
     pub(crate) moderator_bridge: crate::moderator_bridge::Bridge,
     pub(crate) slobs: crate::slobs::Slobs,
     pub(crate) donations: RefCell<crate::donations::Live>,
+    pub(crate) floating_allowed: std::cell::Cell<bool>,
+    pub(crate) floating: RefCell<Option<Box<crate::core::floating::Live>>>,
     pub(crate) hotkeys: RefCell<crate::hotkeys::Live>,
     pub(crate) live_wake: tokio::sync::Notify,
     /// A message was just sent to YouTube: its chat is read now, not after the wait between reads.
@@ -594,7 +596,7 @@ pub fn supported(kind: u32) -> bool {
             | 35040..=35044 | 35050..=35051 | 35101..=35103 | 35105..=35108 | 35113 | 43001..=43003 | 43010..=43012 | 99700..=99706 | 99900..=99904 | 99910..=99932
             | 99450..=99454 | 99501..=99503 | 99513..=99523 | 99533..=99539 | 99541..=99545 | 99601..=99607 | 99654..=99666 | 99720 | 99721 | 99723 | 99724 | 99726 | 99729..=99734 | 99740..=99743 | 99750..=99769 | 99780..=99790
             | 203 | 209..=212 | 35104 | 35109..=35112 | 520..=531
-            | 1000 | 1026 | 1027 | 1035..=1037 | 99800 | 99802 | 99803 | 99880 | 99881 | 99810..=99824 | 99827..=99837 | 99840..=99875
+            | 1000 | 1026 | 1027 | 1035..=1037 | 99800 | 99802 | 99803 | 99880..=99885 | 99810..=99824 | 99827..=99837 | 99840..=99875
             | 1 | 7 | 30001 | 30002 | 99300..=99306 | 99320..=99327 | 99340..=99342
     )
 }
@@ -801,6 +803,8 @@ impl Engine {
             moderator_bridge: Default::default(),
             slobs: Default::default(),
             donations: RefCell::default(),
+            floating_allowed: Default::default(),
+            floating: RefCell::default(),
             hotkeys: RefCell::default(),
             live_wake: tokio::sync::Notify::new(),
             chat_poke: tokio::sync::Notify::new(),
@@ -1059,6 +1063,11 @@ impl Engine {
 
     pub fn twitch_broadcaster(&self) -> Option<crate::twitch::TwitchAccount> {
         self.cfg.borrow().twitch.broadcaster.clone()
+    }
+
+    /// Says when any setting changed.
+    pub fn subscribe_config(&self) -> watch::Receiver<Config> {
+        self.cfg.subscribe()
     }
 
     /// Run `f` on the config, and save it soon (once for a burst of changes).
@@ -2295,6 +2304,13 @@ impl Engine {
                 99780..=99799 => {
                     if !self.data_tool(ctx, o, kind) {
                         return Flow::BreakToRoot;
+                    }
+                }
+                99882..=99885 => {
+                    let value = self.expand(ctx, s(o, if kind == 99884 { "operation" } else { "look" }));
+                    if let Err(err) = crate::core::floating::action(self, kind, &value) {
+                        record_error(&err);
+                        crate::warn(err);
                     }
                 }
                 // Streamerz-only: set an overlay topic, which the pages listening show at once.

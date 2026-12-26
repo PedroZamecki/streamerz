@@ -324,7 +324,7 @@ pub fn trigger_categorize(name: &str) -> String {
         "Core/Sounds".into()
     } else if name == "SpeechStarted" || name == "SpeechEnded" {
         "Core/Voices".into()
-    } else if name == "OverlayControlChanged" {
+    } else if matches!(name, "OverlayControlChanged" | "FloatingChatChanged") {
         "Core/Overlays".into()
     } else if name.contains("Custom")
         || name.starts_with("RawAction")
@@ -596,6 +596,9 @@ fn sub_action_summary(code: u32, name: &str, category: &str) -> String {
 }
 
 pub(crate) fn trigger_item_title(code: u32, raw_name: &str) -> String {
+    if code == 99882 {
+        return crate::i18n::tr("floating.changed").into();
+    }
     match code {
         99940..=99955 => crate::i18n::lookup(&format!("pear.type.{code}"))
             .unwrap_or(raw_name)
@@ -730,7 +733,9 @@ pub fn sub_action_pick_items() -> Vec<PickItem> {
             };
             PickItem {
                 id: code as usize,
-                title: if let Some(title) = player_title(code) {
+                title: if (99882..=99885).contains(&code) {
+                    super::labels::sub_title(code.into())
+                } else if let Some(title) = player_title(code) {
                     title.to_string()
                 } else if code == 99802 {
                     crate::i18n::tr("spotify.action_name").to_string()

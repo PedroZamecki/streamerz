@@ -470,6 +470,8 @@ pub struct WindowState {
     /// Platforms whose chat is taken out of the Chat page's views (put back from Options).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat_hidden: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floating_chat: Option<Box<core::floating::Settings>>,
     /// Selected target platform in "All together" chat view's input bar.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub chat_all_platform: String,
@@ -628,6 +630,7 @@ impl Default for WindowState {
             chat_youtube_tag: true,
             chat_as_broadcaster: Vec::new(),
             chat_hidden: Vec::new(),
+            floating_chat: None,
             chat_all_platform: String::new(),
             favorite_emotes: Vec::new(),
             emote_use: Vec::new(),
@@ -1681,6 +1684,17 @@ fn attach_parent_console() {
 }
 
 fn main() {
+    #[cfg(feature = "dev-ui")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--floating-proof") {
+        return streamerz_frontend::floating::proof::run();
+    }
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--floating-chat") {
+        if let Err(error) = streamerz_floating::run(streamerz_frontend::asset) {
+            eprintln!("Streamerz: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // The audio process (sound.rs): plays what Streamerz pipes to it, nothing else is started.
     let mut args = std::env::args_os();
     if args.nth(1).is_some_and(|a| a == "--sound-output") {
@@ -1921,6 +1935,8 @@ fn main() {
                 save_later(c);
             });
             engine::set_current(&e, crash_tx);
+            e.floating_allowed.set(true);
+            core::floating::sync(&e);
             engine::Engine::forget_saved_chat_history();
             e.load_community();
             e.add_builtins();
