@@ -400,9 +400,9 @@ For every item:
 - [x] Drawn, failing, recovering and measured with Direct3D 11 on the Windows laptop.
 - [ ] By hand on Windows: in a whole OBS, with the real compiler's build (docs/TESTING.md).
 - [ ] With a real camera and real people: glasses, beards, darker rooms, moving fast.
-- [ ] As quick as the computer allows, with the choice left to the user: Automatic, Fastest, Lightest, or Glued (the
+- [x] As quick as the computer allows, with the choice left to the user: Automatic, Fastest, Lightest, or Glued (the
   picture waits for the look).
-- [ ] Your own effects: 3D models (.glb), pictures, sprites, shaders, springs, triggers and values from Streamerz, in an
+- [x] Your own effects: 3D models (.glb), pictures, sprites, shaders, springs, triggers and values from Streamerz, in an
   open format an assistant can write, check and see through MCP. "Make your own" on the page.
 - [x] Try a look on your own camera before viewers see it.
 - [x] The models run on the graphics card OBS already uses (OpenGL 4.3, Direct3D 11): about 0.1% of a processor with 12

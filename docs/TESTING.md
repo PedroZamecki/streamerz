@@ -406,6 +406,9 @@ Not run: the add-on in a whole OBS on Windows and built by Visual Studio, GitHub
 Found by these and fixed: a gallery look that couldn't be copied left a page with nothing to press; "Connect to OBS" stayed after OBS came back; the settings
 stopped above the end of the page; the start buttons went to the right when they took two lines.
 
+Fixed after it in streamerz-obs (90e3574): the shadow of a model that was moved stayed where the model had been, and a look hung
+in the air when a head left. Its 12 tests with the models passed again, in 85 s.
+
 Not run: the editor on Windows (its code is only type-checked), a real camera with a person, a real file dialog (a stand-in portal answers).
 
 ## Desktop journeys, 2026-12-26
