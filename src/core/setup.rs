@@ -200,14 +200,21 @@ struct Obs {
 }
 
 fn obs(engine: &Rc<Engine>) -> Obs {
-    let local = super::doctor::obs_local(&Places::here());
-    let connections = engine
+    let connections: Vec<Value> = engine
         .config()
         .obs
         .connections
         .iter()
         .map(|item| super::connections::state_json(engine, "obs_connection", item))
         .collect();
+    let local = if connections
+        .iter()
+        .any(|c| c["connected"] == true || c["failure"]["text"].is_string())
+    {
+        super::doctor::ObsLocal::default()
+    } else {
+        super::doctor::obs_local(&Places::here())
+    };
     Obs { local, connections }
 }
 
@@ -388,12 +395,12 @@ fn status(step: &str, facts: &Facts, progress: &Progress, open: &str) -> (&'stat
 }
 
 /// The checkup, as the doctor reads it, for the steps and the assistant's tab.
-fn checkup(engine: &Rc<Engine>, progress: &Progress) -> Value {
+fn checkup(engine: &Rc<Engine>, progress: &Progress, found_agents: Option<&[crate::agents::Found]>) -> Value {
     let mut selected = progress.selected.clone();
     if !progress.skipped.iter().any(|s| s == "obs") && !selected.iter().any(|s| s == "obs") {
         selected.push("obs".into());
     }
-    super::doctor::doctor(engine, "all", &selected)
+    super::doctor::doctor_with_agents(engine, "all", &selected, found_agents)
         .unwrap_or_else(|error| json!({"checks": [], "summary": {}, "error": error}))
 }
 
@@ -506,7 +513,7 @@ fn step_lines(engine: &Rc<Engine>, step: &str, facts: &Facts, progress: &Progres
             }
         }
         _ => {
-            report = checkup(engine, progress);
+            report = checkup(engine, progress, None);
             lines.extend(check_lines(&report));
         }
     }
@@ -601,9 +608,8 @@ fn obs_lines(obs: &Obs) -> Vec<Value> {
 }
 
 /// The assistants found here and what Review would do for each.
-fn agents(engine: &Rc<Engine>, progress: &Progress) -> Vec<Value> {
-    let server = server(engine);
-    crate::agents::found(&Places::here(), &server)
+fn agents(found: &[crate::agents::Found], progress: &Progress) -> Vec<Value> {
+    found
         .iter()
         .map(|agent| {
             let id = agent.kind.id;
@@ -732,9 +738,11 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
     // The guide (`guide`) is drawn above the tabs, so the sections are the steps alone.
     let mut sections = Vec::new();
     if tab == "ai" {
-        let agents = agents(engine, &progress);
+        let server = server(engine);
+        let found = crate::agents::found(&Places::here(), &server);
+        let agents = agents(&found, &progress);
         let report = if progress.ai_check {
-            checkup(engine, &progress)
+            checkup(engine, &progress, Some(&found))
         } else {
             Value::Null
         };
