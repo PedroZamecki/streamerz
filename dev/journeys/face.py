@@ -107,9 +107,15 @@ def face(w):
         reply = w.ask("StreamerzObsFace", op="status", camera="Camera")
         return [layer["key"] for layer in reply.get("result", reply).get("layers", [])]
 
+    # The pretend OBS has no camera picture. dev/test-face-module.py tries looks on in a real one.
+    w.click("Cat", "Without a picture it says what to check. Viewers still see no look.", "Turn on preview", role="Button")
+    if layers():
+        w.fail("A private trial went on stream")
     for look in ("Cat", "Dog"):
-        w.click(look, f"Only {look} is on. Adjust and Take off are available.",
-                lambda: w.has("Adjust") and layers() == [look.lower()], role="Button")
+        w.click(look, "Its menu offers to try it or to use it on stream.", "Use on stream", role="Button", button=3,
+                action=f"Right-click {look}")
+        w.click("Use on stream", f"Only {look} is on. Adjust and Take off are available.",
+                lambda: w.has("Adjust") and layers() == [look.lower()])
     w.expected.append(r"\[WARN\] OBS 'OBS Studio': connection closed")
     stop(w.fake)
     w.observe("Close OBS", "The page offers Set up OBS and keeps the selected look.", "Set up OBS")

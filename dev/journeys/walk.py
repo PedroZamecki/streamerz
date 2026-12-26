@@ -155,14 +155,14 @@ class Walk:
                 return
             time.sleep(.01)
 
-    def click(self, label, expected, until, *, index=0, role=None, action=None, seconds=6):
+    def click(self, label, expected, until, *, index=0, role=None, action=None, button=1, seconds=6):
         self.begin(action or f"Click {label}", expected)
         x, y = self.at(label, index, role) if isinstance(label, str) else label
         if not (0 <= x < SIZE[0] and 0 <= y < SIZE[1]):
             raise RuntimeError(f"{label} is outside the screen")
         self.desk.hand("to", x, y)
         time.sleep(.1)
-        self.respond(lambda: self.desk.run("xdotool", "mousedown", "1", "mouseup", "1"))
+        self.respond(lambda: self.desk.run("xdotool", "click", str(button)))
         self.check(until, seconds)
 
     def type(self, label, value):

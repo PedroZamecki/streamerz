@@ -204,6 +204,9 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             tile(format!("own:{name}"), name, picture)
         })
         .collect();
+    if !mine.is_empty() {
+        out.push(json!({"title": tr("face.group.own"), "tiles": mine}));
+    }
     for group in GROUPS {
         let tiles: Vec<Value> = LOOKS
             .iter()
@@ -212,19 +215,20 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             .collect();
         out.push(json!({"title": word("group", group), "tiles": tiles}));
     }
-    let mut yours = json!({"title": tr("face.group.own"), "tiles": mine});
-    if connected.is_some() && !cameras.is_empty() {
-        let mut own = button("picture", "face.own_picture", "image");
-        own["form"] = "obs_face_picture".into();
-        yours["rows"] = json!([row("face.more", "", "", vec![own])]);
-    }
-    if yours["rows"].is_array() || yours["tiles"] != json!([]) {
-        out.push(yours);
-    }
     if !settings.is_empty() {
         out.push(json!({"title": tr("face.camera"), "icon": "camera", "rows": settings}));
     }
     out
+}
+
+/// Beside the page's title, so it is there wherever the gallery was scrolled to.
+pub fn buttons() -> Value {
+    if state(|state| state.camera.is_empty()) {
+        return json!([]);
+    }
+    let mut own = button("picture", "face.own_picture", "image");
+    own["form"] = "obs_face_picture".into();
+    json!([own])
 }
 
 /// The page as plain data: what was found and what is on.
