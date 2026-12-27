@@ -71,6 +71,7 @@
   "windows.size": "Tamanho",
   "windows.hidden": "Oculta",
   "windows.locked": "Bloqueada",
+  "windows.retrying": "Tentando de novo",
   "windows.shown": "Desbloqueada",
   "windows.starting": "Iniciando",
   "windows.stopped": "Parada",

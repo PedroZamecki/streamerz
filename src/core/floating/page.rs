@@ -26,6 +26,8 @@ pub fn model(e: &Engine) -> Value {
             } else if let Some(w) = live.get(&s.id) {
                 if w.info["stopped"] == true {
                     "stopped"
+                } else if w.info["page"] == "failed" {
+                    "retrying"
                 } else if w.info.is_null() || (s.web() && w.info["page"] != "ready") {
                     "starting"
                 } else if s.locked {
@@ -507,6 +509,39 @@ mod tests {
             assert!(s.locked && s.x == 111 && s.content == "events");
             act(&e, "remove", &id).unwrap();
             assert_eq!(model(&e)["rows"], json!([]));
+        });
+    }
+
+    #[test]
+    fn a_page_that_did_not_open_is_not_said_to_be_starting() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            let window = Settings {
+                id: "site".into(),
+                enabled: true,
+                content: "web".into(),
+                ..Default::default()
+            };
+            e.change(|c| c.window.floating_windows.push(window.clone()));
+            let live = Live {
+                listener: 0,
+                _task: crate::emote_events::Abort(tokio::task::spawn_local(async {})),
+                settings: watch::channel(window).0,
+                shot: mpsc::channel(1).0,
+                info: Value::Null,
+                no_media: None,
+            };
+            e.floating.borrow_mut().insert("site".into(), live);
+            for (info, state) in [
+                (Value::Null, "starting"),
+                (json!({"backend":"x11"}), "starting"),
+                (json!({"backend":"x11","page":"failed"}), "retrying"),
+                (json!({"backend":"x11","page":"ready"}), "shown"),
+            ] {
+                e.floating.borrow_mut().get_mut("site").unwrap().info = info;
+                assert_eq!(model(&e)["rows"][0]["cells"][2], label(state));
+            }
         });
     }
 }

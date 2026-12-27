@@ -71,6 +71,7 @@
   "windows.size": "Size",
   "windows.hidden": "Hidden",
   "windows.locked": "Locked",
+  "windows.retrying": "Trying again",
   "windows.shown": "Unlocked",
   "windows.starting": "Starting",
   "windows.stopped": "Stopped",
