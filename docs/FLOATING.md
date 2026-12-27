@@ -66,5 +66,6 @@ channel chat** takes you to its chat.
 
 Web pages and overlays use the web engine of the system: WebKitGTK 4.1 on Linux, WebView2 on Windows. Streamerz says
 so when it is missing. Its processes exist only while such a window is open. On Linux, sound and video in a page also need
-GStreamer's good plugins. Without them the page runs with neither, and the window's row says which package to install. Actions can control any window by name with
+GStreamer's good plugins. Without them the page runs with neither. Unmute the window and its row says which package to install.
+Actions can control any window by name with
 [Control Floating Window](reference/subactions/core-overlays.md).

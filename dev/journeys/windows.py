@@ -67,7 +67,10 @@ def windows(w):
 
     w.observe("Wait for the page", "Green banner, light text, no white backdrop.",
               lambda: shown(w, "Chat"), seconds=15)
-    assert settings()["id"] != "chat"
+    assert settings()["id"] != "chat" and settings()["muted"]
+    assert not re.search(NO_SOUND, w.log.read_text(errors="replace")), "a muted page asked for a sound package"
+    # Only this test window changes. Missing sound should be reported once, even after reopening it.
+    w.ask("StreamerzFloatingChat", op="set", window="Chat", settings={"muted": False})
     time.sleep(.65)
     w.drag((150, 48), (250, 120), "The page moves with the pointer.", lambda: settings()["x"] > 60,
            action="Drag the floating title bar")

@@ -128,9 +128,9 @@ fn address(s: &Settings) -> (String, &'static str) {
     }
 }
 
-/// Whether someone would miss sound or video in this window: a chat has none to miss while it is muted.
+/// A muted window should never ask someone to install audio support.
 pub(super) fn plays(s: &Settings) -> bool {
-    s.web() && (!s.muted || address(s).1.is_empty())
+    s.web() && !s.muted
 }
 
 /// WebKit plays through this package, and nothing else can take its place.
@@ -147,6 +147,25 @@ pub(super) fn player() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_unmuted_pages_ask_for_a_player() {
+        for (content, url) in [
+            ("web", "https://example.com"),
+            ("web", "https://twitch.tv/popout/name/chat"),
+            ("overlay", ""),
+            ("text", ""),
+        ] {
+            let mut s = Settings {
+                content: content.into(),
+                url: url.into(),
+                ..Default::default()
+            };
+            assert!(!plays(&s));
+            s.muted = false;
+            assert_eq!(plays(&s), content != "text");
+        }
+    }
+
     #[test]
     fn channels_are_opt_in_and_popouts_keep_queries_and_fragments() {
         let mut s = Settings {
