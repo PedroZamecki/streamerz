@@ -12,6 +12,7 @@ use std::cell::Cell;
 struct Studio {
     down: Cell<bool>,
     missing: Cell<bool>,
+    effects: Cell<bool>,
     /// How many more requests fail, as while OBS is starting.
     busy: Cell<u32>,
     on: RefCell<BTreeMap<String, Value>>,
@@ -73,6 +74,12 @@ impl Studio {
         self.seen.borrow_mut().push(data.clone());
         let answer = |out: Value| Ok(json!({"responseData": out}));
         match data["op"].as_str().unwrap() {
+            "looks" if self.effects.get() => {
+                return answer(json!({"state":"ready",
+                "effects":[{"id":"bonk","art":"{\"effect\":{\"duration\":2}}"}], "looks":[{"id":"cat","group":"animals"}]}))
+            }
+            "check" if data["requireEffect"] == true => return answer(json!({"state":"ready"})),
+            "play" | "stop" if self.effects.get() => return answer(json!({"state":"ready","layers":[]})),
             "looks" if data["look"] == "unicorn" => return answer(json!({"state": "ready", "looks": []})),
             "looks" => {
                 return answer(
@@ -423,7 +430,7 @@ fn a_word_reaches_only_the_actions_that_wait_for_it() {
         assert!(studio
             .asked()
             .iter()
-            .any(|sent| sent["op"] == "off" && sent["source"] == "Lens"));
+            .any(|sent| sent["op"] == "add" && sent["events"] == 0 && sent["source"] == "Lens"));
         assert_eq!(studio.on.borrow()["Phone"]["events"], 0);
         assert_eq!(studio.keys("Phone"), ["cat"]);
     });
@@ -431,7 +438,7 @@ fn a_word_reaches_only_the_actions_that_wait_for_it() {
 }
 
 #[test]
-fn what_was_on_goes_on_again_when_obs_returns() {
+fn a_new_collection_never_gets_the_previous_looks() {
     let _guard = guard();
     let (engine, studio) = studio(&[]);
     run(async move {
@@ -452,29 +459,21 @@ fn what_was_on_goes_on_again_when_obs_returns() {
         assert!(request(&engine, &json!({"op": "next"})).await.is_err());
         studio.on.take();
         studio.down.set(false);
-        studio.busy.set(2);
-        returned(&engine, "local");
-        soon().await;
-        assert_eq!(studio.keys("Lens"), ["cat", "shades"]);
-        assert_eq!(studio.on.borrow()["Lens"]["faces"], 2);
-        // Only the connection dropped: what is there stays as it is.
         studio.asked();
         returned(&engine, "local");
         soon().await;
-        assert_eq!(studio.keys("Lens"), ["cat", "shades"]);
-        assert!(studio
-            .asked()
-            .iter()
-            .all(|sent| sent["layers"].as_array().is_none_or(Vec::is_empty)));
-        // It never answers: it gives up after a while, and the next return tries again.
-        studio.on.take();
-        studio.busy.set(50);
+        assert!(studio.asked().is_empty());
+        assert!(studio.keys("Lens").is_empty());
+        assert!(state(|s| s.on.is_empty()));
+        studio
+            .on
+            .borrow_mut()
+            .insert("Lens".into(), json!({"layers":[{"key":"crown","look":"crown"}]}));
         returned(&engine, "local");
         soon().await;
-        assert!(studio.busy.replace(0) > 30, "it doesn't go on asking");
-        returned(&engine, "local");
-        soon().await;
-        assert_eq!(studio.keys("Lens"), ["cat", "shades"]);
+        assert!(studio.asked().is_empty());
+        let reply = request(&engine, &json!({"op":"status","camera":"Lens"})).await.unwrap();
+        assert_eq!(reply["layers"][0]["key"], "crown");
     });
 }
 
@@ -661,17 +660,26 @@ fn the_steps_of_an_action_put_looks_on_and_off() {
             {"id": "4", "type": 99771, "enabled": true, "sourceName": "Lens", "look": "love"},
             log("T less %faceFilters%"),
             {"id": "5", "type": 99771, "enabled": true, "sourceName": "Lens"},
+            {"id":"6","type":99794,"enabled":true,"sourceName":"Lens","effect":"bonk","speed":"125","size":"90"},
+            {"id":"7","type":99795,"enabled":true,"sourceName":"Lens"},
             log("T off (%faceFilters%)")
         ]))]))
         .unwrap();
     });
     let logged = run(async move {
+        studio.effects.set(true);
         let args = Obj::from_iter([("wish".into(), "Cat".into()), ("time".into(), "5".into())]);
         assert!(engine.start_action("Steps", args, None));
         soon().await;
         soon().await;
         assert!(studio.keys("Lens").is_empty());
         let sent = studio.asked();
+        assert!(sent.iter().any(|sent| sent["op"] == "play"
+            && sent["source"] == "Lens"
+            && sent["effect"] == "bonk"
+            && sent["speed"] == 125
+            && sent["size"] == 90));
+        assert!(sent.iter().any(|sent| sent["op"] == "stop" && sent["source"] == "Lens"));
         assert!(sent
             .iter()
             .any(|sent| sent["op"] == "set" && sent["layers"][0]["size"] == 120));
@@ -1320,5 +1328,38 @@ fn a_camera_is_kept_quick_only_after_a_yes_and_again_after_each_start() {
         returned(&engine, "local");
         soon().await;
         assert!(studio.asked().is_empty());
+    });
+}
+
+#[test]
+fn effects_require_support_and_validate_before_play() {
+    let _guard = guard();
+    let (engine, studio) = studio(&[]);
+    run(async move {
+        let ask = |op: &str| json!({"op":op,"effect":"bonk","camera":"Lens"});
+        assert_eq!(
+            request(&engine, &ask("play")).await.unwrap_err(),
+            tr("face.effect.update")
+        );
+        studio.effects.set(true);
+        assert_eq!(
+            request(&engine, &ask("effect")).await.unwrap()["art"]["effect"]["duration"],
+            2
+        );
+        assert_eq!(request(&engine, &ask("check_effect")).await.unwrap()["valid"], true);
+        assert_eq!(
+            request(&engine, &ask("preview_effect")).await.unwrap()["drawnHead"],
+            true
+        );
+        assert!(request(&engine, &json!({"op":"save_effect","name":"Broken","art":{}}))
+            .await
+            .is_err());
+        assert!(request(&engine, &json!({"op":"play","effect":"bonk","speed":0}))
+            .await
+            .is_err());
+        assert!(studio.asked().iter().all(|data| data["op"] != "play"));
+        request(&engine, &ask("play")).await.unwrap();
+        request(&engine, &ask("stop")).await.unwrap();
+        assert_eq!(studio.asked().last().unwrap()["op"], "stop");
     });
 }

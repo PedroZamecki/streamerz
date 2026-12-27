@@ -390,12 +390,12 @@ For every item:
 
 ## 1.18.0
 
-- [ ] Face filters work without Streamerz: looks, layers and timed effects are picked and played in OBS (filter
+- [x] Face filters work without Streamerz: looks, layers and timed effects are picked and played in OBS (filter
   properties, hotkeys, obs-websocket requests any program can send) and kept in the scene collection. Streamerz is
   a remote: its sub-actions send the requests and keep no rules of their own.
-- [ ] Timed face effects (a hammer that goes BONK, and more): played once, data made of JSON and 3D shapes or GLB
+- [x] Timed face effects (a hammer that goes BONK, and more): played once, data made of JSON and 3D shapes or GLB
   models, played and created from scratch by sub-actions and MCP.
-- [ ] Add-ons install and update with OBS open, then say to restart OBS.
+- [x] Add-ons install and update with OBS open, then say to restart OBS.
 - [x] More overlay sets (Liner Notes, Mission Control, Night Market).
 - [x] Every set draws the platform icons in its own style.
 - [x] Overlays show only once everything in them is loaded.

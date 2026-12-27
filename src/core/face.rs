@@ -2,7 +2,7 @@
 //! own (`streamerz-face`), put in place only when asked for. Streamerz tells it which looks to put on which camera
 //! and hears one word when an action waits for it: it never gets a picture, a point or a score of a face.
 //!
-//! What is on is kept in memory only, to put it back when OBS returns. Nothing here runs, listens or reads a file
+//! Only the view of the last OBS reply is kept. OBS owns the scene and every timer. Nothing here runs, listens or reads a file
 //! until the page is opened, a request comes or an action has one of the triggers.
 
 use crate::{
@@ -100,6 +100,8 @@ pub(super) struct State {
     pub mics: Vec<(String, String)>,
     pub mics_of: String,
     pub supports_timing: bool,
+    pub standalone: bool,
+    pub gallery: Vec<(String, String)>,
     /// The camera's pictures are being counted.
     pub checking: bool,
     pub images: Vec<String>,
@@ -244,15 +246,13 @@ pub fn follow(engine: &Rc<Engine>) {
     }
 }
 
-/// OBS is back, or has other scenes now: what was on goes on again.
+/// OBS owns the new collection. Drop the old view and subscribe only to action events.
 pub fn returned(engine: &Rc<Engine>, connection: &str) {
     timing::returned(engine, connection);
     state(|state| {
-        for (key, on) in state.on.iter_mut() {
-            if key.0 == connection {
-                on.told = false;
-            }
-        }
+        state.on.retain(|key, _| key.0 != connection);
+        state.gallery.clear();
+        state.standalone = false;
         if state.connection == connection {
             // Looked at again when the page shows.
             state.connection.clear();
@@ -271,31 +271,18 @@ async fn settle(engine: Rc<Engine>, key: Camera) {
             return;
         };
         let events = wanted(&engine, &key);
-        let mut request = json!({"op": "add", "layers": [], "events": events});
-        let mut empty = on.layers.is_empty();
+        if on.events != events {
+            return;
+        }
         if !on.told {
-            let there = match ask(&engine, &*port, &key, json!({"op": "status"})).await {
-                Ok(there) => there,
+            match ask(&engine, &*port, &key, json!({"op": "status"})).await {
+                Ok(_) => {}
                 Err(Refused::Missing) => return,
                 Err(_) => continue,
-            };
-            if state(|state| state.on.get(&key).is_some_and(|on| on.told)) {
-                // Someone asked for something else meanwhile.
-                continue;
-            }
-            // A look that is there already (OBS never closed) stays as it is.
-            if there["layers"].as_array().is_none_or(Vec::is_empty) {
-                request["layers"] = json!(on.layers);
-            } else {
-                empty = false;
-            }
-            if on.faces > 0 {
-                request["faces"] = on.faces.into();
             }
         }
-        if empty && events == 0 {
-            request = json!({"op": "off"});
-        }
+        // Never remove a filter here. OBS or another client may have added layers.
+        let request = json!({"op": "add", "layers": [], "events": events});
         match ask(&engine, &*port, &key, request).await {
             Ok(_) => break,
             Err(Refused::Missing) => return,
@@ -364,7 +351,9 @@ async fn ask(engine: &Engine, port: &dyn ObsPort, key: &Camera, mut data: Value)
     }
     let said = timing::ask(engine, port, key, data).await?;
     state(|state| {
-        state.addon = Addon::Ready;
+        if state.addon != Addon::Restart {
+            state.addon = Addon::Ready;
+        }
         if is_off {
             state.on.remove(key);
             return;
@@ -378,18 +367,15 @@ async fn ask(engine: &Engine, port: &dyn ObsPort, key: &Camera, mut data: Value)
             .cloned()
             .collect();
         let on = state.on.entry(key.clone()).or_default();
-        // An OBS that just came back has nothing on yet: what was there before is still to be put on again.
-        if !status || on.told || !layers.is_empty() {
-            on.layers = layers;
-        }
-        if let Some(faces) = faces {
+        on.layers = layers;
+        if let Some(faces) = said["maxFaces"].as_u64().or(faces) {
             on.faces = faces;
         }
         if let Some(events) = events {
             on.events = events;
         }
         on.told |= !status;
-        if status && on.layers.is_empty() && on.events == 0 {
+        if on.layers.is_empty() && on.events == 0 && on.faces <= 1 {
             state.on.remove(key);
         }
         if state.connection == key.0 && state.camera == key.1 {
@@ -514,6 +500,9 @@ pub(super) fn find_look(text: &str) -> Result<String, String> {
     let lower = text.to_lowercase();
     if !text.starts_with("own:") {
         let plain = lower.replace([' ', '-'], "_");
+        if let Some(id) = state(|s| s.gallery.iter().find(|(id, _)| *id == plain).map(|(id, _)| id.clone())) {
+            return Ok(id);
+        }
         if let Some(id) = IDS.iter().find(|id| **id == plain) {
             return Ok((*id).into());
         }
@@ -712,6 +701,20 @@ fn over(mut on: Vec<Value>, new: Vec<Value>) -> Vec<Value> {
 // Requests
 
 /// What is in OBS: the cameras, the pictures and the add-on. Only names and kinds are asked for.
+fn gallery_of(answer: &Value) -> Vec<(String, String)> {
+    answer["looks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|look| {
+            let id = look["id"].as_str()?;
+            let group = look["group"].as_str()?;
+            (!id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+                .then(|| (id.to_owned(), group.to_owned()))
+        })
+        .collect()
+}
+
 pub(super) async fn look_around(engine: &Rc<Engine>, wanted: &str) -> Result<Value, String> {
     let (port, id) = local(engine, wanted)?;
     let quality = engine.config().face_quality.clone();
@@ -745,7 +748,15 @@ pub(super) async fn look_around(engine: &Rc<Engine>, wanted: &str) -> Result<Val
     let addon = match vendor(&*port, &id, json!({"op": "looks"})).await {
         Ok(answer) => {
             supports_timing = answer["cameraTiming"] == true;
-            Addon::Ready
+            state(|s| {
+                s.standalone = answer["standalone"] == true;
+                s.gallery = gallery_of(&answer);
+                if s.addon == Addon::Restart && !s.standalone {
+                    Addon::Restart
+                } else {
+                    Addon::Ready
+                }
+            })
         }
         Err(Refused::Missing) if installed() => Addon::Restart,
         Err(Refused::Missing) => Addon::Missing,
@@ -857,7 +868,10 @@ fn picture_of(id: &str) -> Result<Value, String> {
 async fn drawn(port: &dyn ObsPort, id: &str, req: &Value, layers: Vec<Value>) -> Result<(Vec<u8>, u64), String> {
     use base64::Engine as _;
     let mut data = json!({"op": "preview", "layers": layers});
-    for key in ["turn", "tilt", "doing"] {
+    if matches!(req["op"].as_str(), Some("preview_effect" | "save_effect")) {
+        data["requireEffect"] = true.into();
+    }
+    for key in ["turn", "tilt", "doing", "frameMs"] {
         if !req[key].is_null() {
             data[key] = req[key].clone();
         }
@@ -878,6 +892,79 @@ async fn drawn(port: &dyn ObsPort, id: &str, req: &Value, layers: Vec<Value>) ->
         rgba.extend_from_slice(&[r, g, b, 255]);
     }
     Ok((super::obs_masks::encode_png(side as u32, side as u32, &rgba), side))
+}
+
+/// Require the capability before sending a one-shot to an older module.
+async fn effect(engine: &Rc<Engine>, port: &dyn ObsPort, id: &str, op: &str, req: &Value) -> Result<Value, String> {
+    let mut query = json!({"op":"looks"});
+    if op == "effect" {
+        query["effect"] = req["effect"].clone();
+    }
+    let gallery = vendor(port, id, query).await?;
+    let shots = gallery["effects"].as_array().ok_or(tr("face.effect.update"))?;
+    if op == "effects" {
+        return Ok(json!({"effects":shots}));
+    }
+    let name = req["effect"].as_str().unwrap_or_default().trim();
+    if op == "effect" {
+        let text = shots
+            .iter()
+            .find(|entry| entry["id"] == name)
+            .and_then(|entry| entry["art"].as_str())
+            .ok_or(tr("face.effect.which"))?;
+        return Ok(json!({"art":serde_json::from_str::<Value>(text).map_err(|error|error.to_string())?}));
+    }
+    if op == "save_effect" {
+        if !req["art"]["effect"]["duration"].is_number() {
+            return Err(tr("face.effect.duration").into());
+        }
+        return design::write(port, id, req).await;
+    }
+    let mut data = json!({});
+    if op != "stop" {
+        if let Some(own) = name.strip_prefix("own:") {
+            data["design"] = json!(design::path(own)?.ok_or(tr("face.effect.which"))?);
+        } else if req["art"].is_object() {
+            data["art"] = req["art"].to_string().into();
+        } else if shots.iter().any(|entry| entry["id"] == name) {
+            data["effect"] = name.into();
+        } else {
+            return Err(tr("face.effect.which").into());
+        }
+        for (field, low, high) in [("size", 10, 300), ("speed", 25, 400)] {
+            let value = &req[field];
+            if !value.is_null() && value != "" {
+                let v = value
+                    .as_i64()
+                    .or_else(|| value.as_str()?.parse().ok())
+                    .filter(|v| (low..=high).contains(v))
+                    .ok_or_else(|| {
+                        trf(
+                            "face.bounds",
+                            &[("name", field), ("low", &low.to_string()), ("high", &high.to_string())],
+                        )
+                    })?;
+                data[field] = v.into();
+            }
+        }
+    }
+    if op == "check_effect" {
+        vendor(port, id, json!({"op":"check","layers":[data],"requireEffect":true})).await?;
+        return Ok(json!({"valid":true}));
+    }
+    if op == "preview_effect" {
+        use base64::Engine as _;
+        let (png, side) = drawn(port, id, req, vec![data]).await?;
+        return Ok(
+            json!({"drawnHead":true,"inlineImage":{"mimeType":"image/png","width":side,"height":side,
+            "data":base64::engine::general_purpose::STANDARD.encode(png)}}),
+        );
+    }
+    let (_, key) = camera(engine, req).await?;
+    data["op"] = op.into();
+    let said = ask(engine, port, &key, data).await?;
+    crate::host::changed();
+    Ok(told(&key, &said))
 }
 
 /// Every operation of the MCP tool, the page and the sub-actions.
@@ -930,7 +1017,17 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
         "list" => {
             let mut found = look_around(engine, &connection).await?;
             found["own"] = json!(own());
+            found["looks"] = state(|s| {
+                s.gallery
+                    .iter()
+                    .map(|(id, group)| json!({"id":id, "group":group}))
+                    .collect()
+            });
+            found["standalone"] = state(|s| s.standalone).into();
             return Ok(found);
+        }
+        "effects" | "effect" | "check_effect" | "preview_effect" | "save_effect" | "play" | "stop" => {
+            return effect(engine, &*port, &connection, op, req).await;
         }
         "write" => return design::write(&*port, &connection, req).await,
         "check" => {
@@ -986,21 +1083,10 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
         }
         _ => {}
     }
-    let (port, key) = camera(engine, req).await?;
-    let action = matches!(op, "measure" | "keep_rate" | "catch_up");
-    let chosen = ["microphone", "smoothing", "sway", "maxDelayMs", "fixCamera"];
-    if action || chosen.iter().any(|field| !req[*field].is_null()) {
-        if state(|s| s.connection != key.0) {
-            look_around(engine, &key.0).await?;
-        }
-        if !state(|s| s.supports_timing) {
-            return Err(tr("face.timing.update").into());
-        }
-    }
-    if action {
-        return timing::action(engine, &*port, &key, op).await;
-    }
-    let now = |on: &Value| -> Vec<Value> { on["layers"].as_array().cloned().unwrap_or_default() };
+    let asked = match op {
+        "set" | "add" => layers(req)?,
+        _ => Vec::new(),
+    };
     let faces = match &req["faces"] {
         Value::Null => None,
         faces => Some(
@@ -1019,6 +1105,24 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
                 .ok_or(tr("face.quality.which"))?,
         ),
     };
+    let (port, key) = camera(engine, req).await?;
+    if matches!(op, "next" | "add" | "set") && state(|s| s.connection != key.0) {
+        look_around(engine, &key.0).await?;
+    }
+    let action = matches!(op, "measure" | "keep_rate" | "catch_up");
+    let chosen = ["microphone", "smoothing", "sway", "maxDelayMs", "fixCamera"];
+    if action || chosen.iter().any(|field| !req[*field].is_null()) {
+        if state(|s| s.connection != key.0) {
+            look_around(engine, &key.0).await?;
+        }
+        if !state(|s| s.supports_timing) {
+            return Err(tr("face.timing.update").into());
+        }
+    }
+    if action {
+        return timing::action(engine, &*port, &key, op).await;
+    }
+    let now = |on: &Value| -> Vec<Value> { on["layers"].as_array().cloned().unwrap_or_default() };
     let timed = matches!(op, "status" | "set" | "add") && timing::update(engine, &*port, &key, req).await?;
     if let Some(on) = req["fixCamera"].as_bool() {
         if !timing::fix(engine, &*port, &key, on).await? {
@@ -1039,14 +1143,14 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
         // Told at once to a camera that has something on. Another hears it with its next look.
         "status" if timed && state(|state| state.on.contains_key(&key)) => json!({"op": "add", "layers": []}),
         "status" => json!({"op": "status"}),
-        "set" => json!({"op": "set", "layers": layers(req)?}),
+        "set" => json!({"op": "set", "layers": asked}),
+        "add" if state(|s| s.standalone) => json!({"op":"add","layers":asked,"replaceGroup":true}),
+        "next" if state(|s| s.standalone) => json!({"op":"next","group":req["group"].as_str().unwrap_or_default()}),
+        // Compatibility with an older module still loaded until OBS restarts.
         "add" | "next" => {
-            let mut on = now(&ask(engine, &*port, &key, json!({"op": "status"})).await?);
-            if on.is_empty() {
-                on = state(|state| state.on.get(&key).map_or_else(Vec::new, |on| on.layers.clone()));
-            }
+            let on = now(&ask(engine, &*port, &key, json!({"op": "status"})).await?);
             let new = if op == "add" {
-                layers(req)?
+                asked
             } else {
                 vec![layer(&json!({"look": following(&on, req)?}))?]
             };
@@ -1072,7 +1176,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             }
             ask(engine, &*port, &key, json!({"op": "status"})).await?;
             let bare = state(|state| state.on.get(&key).is_none_or(|on| on.layers.is_empty()));
-            if bare && wanted(engine, &key) == 0 {
+            if bare && !state(|s| s.standalone) && wanted(engine, &key) == 0 {
                 json!({"op": "off"})
             } else {
                 json!({"op": "status"})
@@ -1087,7 +1191,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
         }
         data["faces"] = faces.into();
     }
-    if data["op"] == "set" || data["op"] == "add" {
+    if matches!(data["op"].as_str(), Some("set" | "add" | "next")) {
         // A trigger that names no camera hears this one from now on.
         let (any, named) = heard(engine, &key.0);
         data["events"] = (any | named.get(&key.1).copied().unwrap_or(0)).into();

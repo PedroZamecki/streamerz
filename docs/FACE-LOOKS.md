@@ -205,3 +205,39 @@ The wave is the sine of the dot product of `wave` and [u, v, seconds, 1], with U
 the first three values of `gain`. The last adds a multiple of squared distance to the centre. Results stay between
 0 and 1 and keep the original alpha. Each row has four numbers from -4 to 4, or -100 to 100 for wave.
 The program has a fixed instruction budget. It cannot loop, open other textures or compile driver code.
+
+## Make a one-shot effect
+
+Use `obs_face` with `op: effects` to check the loaded module. `op: effect` with `effect: bonk`
+returns a design you can edit. To make one from scratch, start with this request.
+
+```json
+{
+  "op":"preview_effect",
+  "frameMs":460,
+  "art":{
+    "id":"pop",
+    "effect":{"duration":1.5,"impact":0.4,"stars":true},
+    "parts":[{"shape":"ball","at":[0,-1,8],"size":2,"color":"#ef235a","shine":1}],
+    "keys":[
+      {"seconds":0,"move":[-12,6,0],"scale":0.1},
+      {"seconds":0.4,"scale":1.3},
+      {"seconds":0.6,"scale":1},
+      {"seconds":1.5,"move":[13,-5,0],"scale":0.01}
+    ],
+    "magic":[{"what":"confetti","from":"nose","rate":30,"spread":120}]
+  }
+}
+```
+
+Use `check_effect` with the same art for a check without a picture. The preview uses the mannequin.
+Duration is 0.25 to 30 seconds and covers all keys. Impact starts the bend, particle burst and optional
+orbiting stars. To use a GLB, replace parts with `"model":"toy.glb"` and include `files` as for a look.
+Use `save_effect` with the art and name Pop. The module draws the draft before Streamerz saves it.
+The same JSON file works in the OBS filter's Custom effect picker.
+
+```json
+{"op":"play","camera":"Camera","effect":"own:Pop","size":100,"speed":125}
+```
+
+A play lasts once. A new one replaces the previous one. `stop` ends it early and leaves lasting looks on.

@@ -108,3 +108,48 @@ Puts a look or a picture on for some seconds, over what is on already. OBS takes
 ### Arguments
 
 - `faceFilters`: the names of what is on after the step, with commas between them.
+
+## Play Face Effect
+
+- Kind: sub-action
+- Code: 99794
+- Type: ObsPlayFaceEffect
+- Category: OBS Studio/Face Filters
+- Needs: an OBS connection on this computer (Stream Apps) and the face filters add-on in it (Face filters page)
+
+Plays a timed effect on the face once (a hammer that goes BONK, a pie), and it leaves by itself. The action goes on at once. This sub-action is Streamerz only: Streamer.bot does not have it, and skips it in an export.
+
+### Fields
+
+| Field | Key | What it holds |
+| --- | --- | --- |
+| Connection (empty: any) | `connectionId` | The OBS connection to use, on this computer. Empty: the one that is connected. |
+| Camera (empty: the one in use) | `sourceName` | The camera's name in OBS. Empty: the one with a look on, else the one chosen on the Face filters page. |
+| Effect | `effect` | An effect of the add-on (`bonk`, `duck`, `pie`, `abduct`, `tomato`) or one of your own (`own:NAME`). An expression works too, so a viewer can choose: `%rawInput%`. |
+| Size | `size` | Percent, 10 to 300. Empty: 100. |
+| Speed | `speed` | Percent, 25 to 400. Empty: 100. |
+
+### Arguments
+
+None set.
+
+## Stop Face Effect
+
+- Kind: sub-action
+- Code: 99795
+- Type: ObsStopFaceEffect
+- Category: OBS Studio/Face Filters
+- Needs: an OBS connection on this computer (Stream Apps) and the face filters add-on in it (Face filters page)
+
+Ends the effect playing on a camera. The looks stay on. This sub-action is Streamerz only: Streamer.bot does not have it, and skips it in an export.
+
+### Fields
+
+| Field | Key | What it holds |
+| --- | --- | --- |
+| Connection (empty: any) | `connectionId` | The OBS connection to use, on this computer. Empty: the one that is connected. |
+| Camera (empty: the one in use) | `sourceName` | The camera's name in OBS. Empty: the one with a look on, else the one chosen on the Face filters page. |
+
+### Arguments
+
+None set.

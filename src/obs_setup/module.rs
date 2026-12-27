@@ -205,22 +205,16 @@ impl Plan {
             })
     }
 
-    /// A module built here goes over the one in place by itself: whoever builds it wants to run it. The first
-    /// one is still asked for. On Linux an open OBS goes on with the file it has, on Windows it locks it.
-    pub fn follow(&self, open: impl Fn() -> bool) -> Result<bool, String> {
+    /// A local build follows the first approved install. OBS keeps running its mapped copy.
+    pub fn follow(&self) -> Result<bool, String> {
         let built = self.package.as_ref().is_some_and(|package| package.local);
-        let open = || cfg!(windows) && open();
-        if !built || self.previous.is_none() || self.current || open() {
+        if !built || self.previous.is_none() || self.current {
             return Ok(false);
         }
-        self.install(open).map(|()| true)
+        self.install().map(|()| true)
     }
 
-    /// Puts the release in place, while OBS is closed (`open` says whether it is).
-    pub fn install(&self, open: impl FnOnce() -> bool) -> Result<(), String> {
-        if open() {
-            return Err(tr("module.open").into());
-        }
+    pub fn install(&self) -> Result<(), String> {
         let binary = self.package.as_ref().and_then(|package| package.file(None));
         let (Some(binary), true) = (binary, plan(self.package.clone()).as_ref() == Ok(self) && self.needed()) else {
             return Err(tr("module.changed").into());
@@ -255,35 +249,49 @@ impl Plan {
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            // Same volume, unique names. A failed backup leaves both originals intact.
-            let save = |path: &Path| -> io::Result<PathBuf> {
-                fs::create_dir_all(&self.backup)?;
-                let copy = self.backup.join(format!(
-                    "{}-{}",
-                    crate::engine::uuid(),
-                    path.file_name().unwrap().to_string_lossy()
-                ));
-                fs::hard_link(path, &copy)?;
-                Ok(copy)
-            };
-            if self.previous.is_some() && !self.current {
-                save(&self.target)?;
-            }
-            let saved = self.profiler.map(|_| save(&self.legacy)).transpose()?;
-            if saved.is_some() {
-                fs::remove_file(&self.legacy)?;
-            }
-            if !self.current {
-                if let Err(e) = fs::rename(&tmp, &self.target) {
-                    if let Some(saved) = saved {
-                        fs::hard_link(saved, &self.legacy)?;
-                    }
-                    return Err(e);
-                }
-            }
+            self.replace(&tmp, cfg!(windows))?;
             Ok(())
         })();
         let _ = fs::remove_file(tmp);
+        result
+    }
+    // A mapped DLL can move but cannot be overwritten. Move it straight to
+    // its permanent backup, outside plugins. Linux can publish in one rename.
+    fn replace(&self, tmp: &Path, move_dll: bool) -> io::Result<()> {
+        let save = |path: &Path, take: bool| -> io::Result<PathBuf> {
+            fs::create_dir_all(&self.backup)?;
+            let backup = self.backup.join(format!(
+                "{}-{}",
+                crate::engine::uuid(),
+                path.file_name().unwrap().to_string_lossy()
+            ));
+            if take {
+                fs::rename(path, &backup)?;
+            } else {
+                fs::hard_link(path, &backup)?;
+            }
+            Ok(backup)
+        };
+        let legacy = self.profiler.map(|_| save(&self.legacy, true)).transpose()?;
+        if self.current {
+            return Ok(());
+        }
+        let publish = || {
+            let old = self.previous.map(|_| save(&self.target, move_dll)).transpose()?;
+            if let Err(error) = fs::rename(tmp, &self.target) {
+                if let Some(old) = old.filter(|_| move_dll) {
+                    fs::rename(old, &self.target)?;
+                }
+                return Err(error);
+            }
+            Ok(())
+        };
+        let result = publish();
+        if result.is_err() {
+            if let Some(legacy) = legacy {
+                fs::rename(legacy, &self.legacy)?;
+            }
+        }
         result
     }
 }
@@ -350,12 +358,32 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_replaced_while_obs_is_open() {
-        let root = std::env::temp_dir().join(crate::engine::uuid());
-        let mut plan = inspect(&root, None, Some(b"module"), false).unwrap();
-        plan.package = Some(addons::fixture("1.1.0", "b"));
-        assert_eq!(plan.install(|| true), Err(tr("module.open").to_owned()));
-        assert!(!root.exists());
+    fn updating_an_open_module_keeps_the_old_handle_and_rolls_back_failure() {
+        use std::io::Read;
+        for moves in [false, true] {
+            let root = std::env::temp_dir().join(crate::engine::uuid());
+            inspect(&root, None, Some(b"old"), false)
+                .unwrap()
+                .write(b"old")
+                .unwrap();
+            let plan = inspect(&root, None, Some(b"new"), false).unwrap();
+            let mut handle = fs::File::open(&plan.target).unwrap();
+            let tmp = root.join("new");
+            assert!(plan.replace(&tmp, moves).is_err());
+            assert_eq!(fs::read(&plan.target).unwrap(), b"old");
+            fs::write(&tmp, b"new").unwrap();
+            plan.replace(&tmp, moves).unwrap();
+            let mut bytes = Vec::new();
+            handle.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"old");
+            assert_eq!(fs::read(&plan.target).unwrap(), b"new");
+            assert_eq!(fs::read_dir(plan.target.parent().unwrap()).unwrap().count(), 1);
+            assert!(fs::read_dir(&plan.backup)
+                .unwrap()
+                .any(|entry| fs::read(entry.unwrap().path()).unwrap() == b"old"));
+            drop(handle);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     // A module built here waited for a press and for OBS to close, so the old one went on being tested.
@@ -369,20 +397,15 @@ mod tests {
             plan.package = Some(package);
             plan
         };
-        assert_eq!(plan(true).follow(|| false), Ok(false), "the first one is asked for");
+        assert_eq!(plan(true).follow(), Ok(false), "the first one is asked for");
         let target = plan(true).target;
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(&target, "before").unwrap();
-        assert_eq!(plan(false).follow(|| false), Ok(false), "a release is asked for");
+        assert_eq!(plan(false).follow(), Ok(false), "a release is asked for");
         // It got as far as putting it in place: here there is no OBS to put it in.
-        assert_eq!(plan(true).follow(|| false), Err(tr("module.changed").into()));
-        assert_eq!(
-            plan(true).follow(|| true).is_ok(),
-            cfg!(windows),
-            "an open OBS stops it on Windows only"
-        );
+        assert_eq!(plan(true).follow(), Err(tr("module.changed").into()));
         fs::write(&target, "built").unwrap();
-        assert_eq!(plan(true).follow(|| false), Ok(false), "it is there already");
+        assert_eq!(plan(true).follow(), Ok(false), "it is there already");
         fs::remove_dir_all(root).unwrap();
     }
 

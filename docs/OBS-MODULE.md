@@ -23,8 +23,7 @@ nothing until Streamerz asks. It does five things:
 ## Install from Streamerz
 
 Open **Stream > OBS Plugin Doctor**. Choose **Install module** or **Update module**.
-Review the plugin file, then confirm in the Streamerz window. This works with
-OBS closed. Only a signed release of the Streamerz module is installed, and your
+Review the plugin file, then confirm in the Streamerz window. You can keep OBS open. Only a signed release of the Streamerz module is installed, and your
 scenes, outputs and OBS settings stay the same. The **Add-ons** page shows the
 installed, running and latest versions, and can undo an update.
 
@@ -36,7 +35,7 @@ installed, running and latest versions, and can undo an update.
   `$XDG_CONFIG_HOME/obs-studio/plugins/streamerz-obs/bin/64bit` (normally
   `~/.config/obs-studio/plugins/streamerz-obs/bin/64bit`). On Windows the shared
   folder is `%ProgramData%\obs-studio\plugins\streamerz-obs\bin\64bit`.
-  You need write access. Close OBS before replacing a loaded Windows DLL.
+  You need write access. Streamerz moves the loaded Windows DLL straight to the backup folder.
 - Before updating, Streamerz keeps the previous binary and any old
   `streamerz-profiler` binary in `streamerz-backups` alongside `plugins`.
   To roll back, close OBS, move the new binary out of the plugins folder and

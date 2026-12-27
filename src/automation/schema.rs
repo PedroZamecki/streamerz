@@ -611,6 +611,21 @@ fn tool_fields(kind: u64) -> Option<&'static [F]> {
             ("opacity", "face.opacity", Text),
             ("color", "face.color", Text),
         ],
+        99794 => &[
+            ("connectionId", "field.connection_empty_any", ObsConnection),
+            ("sourceName", "face.camera_empty", Suggest("obs.sources")),
+            (
+                "effect",
+                "face.effect",
+                Expression(&["bonk", "duck", "pie", "abduct", "tomato"]),
+            ),
+            ("size", "face.size", Text),
+            ("speed", "face.effect.speed", Text),
+        ],
+        99795 => &[
+            ("connectionId", "field.connection_empty_any", ObsConnection),
+            ("sourceName", "face.camera_empty", Suggest("obs.sources")),
+        ],
         99780 => &[
             ("input", "tools.td_input", Multi),
             ("pattern", "tools.td_pattern", Text),
