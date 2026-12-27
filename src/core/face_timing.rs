@@ -96,8 +96,7 @@ async fn hear(port: &dyn ObsPort, connection: &str) {
 }
 
 /// Asks the add-on, with what was chosen for the camera beside what is put on it.
-pub(super) async fn ask(engine: &Engine, port: &dyn ObsPort, key: &Camera, data: &Value) -> Result<Value, Refused> {
-    let mut data = data.clone();
+pub(super) async fn ask(engine: &Engine, port: &dyn ObsPort, key: &Camera, mut data: Value) -> Result<Value, Refused> {
     let options = options(engine, key);
     if data["op"] == "off" && options.fix {
         // Only the looks go. What keeps the camera from staying behind goes on.

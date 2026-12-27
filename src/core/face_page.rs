@@ -174,18 +174,26 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             spawn(engine, "find");
         }
     }
-    let (addon_state, cameras, chosen, cost, trouble, looking) = state(|state| {
-        (
-            state.addon,
-            state.cameras.clone(),
-            state.camera.clone(),
-            state.cost.clone(),
-            state.trouble.clone(),
-            state.looking,
-        )
-    });
-    let on =
-        state(|state| state.on.get(&(state.connection.clone(), state.camera.clone())).cloned()).unwrap_or_default();
+    let (connection, addon_state, cameras, chosen, cost, trouble, looking, quality, supports_timing, on) =
+        state(|state| {
+            let on = state
+                .on
+                .get(&(state.connection.clone(), state.camera.clone()))
+                .cloned()
+                .unwrap_or_default();
+            (
+                state.connection.clone(),
+                state.addon,
+                state.cameras.clone(),
+                state.camera.clone(),
+                state.cost.clone(),
+                state.trouble.clone(),
+                state.looking,
+                state.quality.clone(),
+                state.supports_timing,
+                on,
+            )
+        });
     let mut rows = Vec::new();
     if addon_state != Addon::Ready {
         rows.push(addon(engine));
@@ -223,16 +231,12 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
         );
         // An add-on from before this doesn't say how it follows.
         if cost["rate"].is_null() || cost["quality"].is_string() {
-            let quality = state(|state| state.quality.clone());
-            let chosen_camera = chosen.clone();
-            let chosen = face::QUALITIES.iter().position(|one| *one == quality).unwrap_or(0);
-            let mut about = word("quality.about", face::QUALITIES[chosen]).to_owned();
+            let picked = face::QUALITIES.iter().position(|one| *one == quality).unwrap_or(0);
+            let mut about = word("quality.about", face::QUALITIES[picked]).to_owned();
             if let Some(ms) = cost["delayMs"].as_u64().filter(|_| !on.layers.is_empty()) {
                 about += " ";
-                let mic = face::timing::microphone(&face::timing::options(
-                    engine,
-                    &state(|state| (state.connection.clone(), chosen_camera.clone())),
-                ));
+                let mic =
+                    face::timing::microphone(&face::timing::options(engine, &(connection.clone(), chosen.clone())));
                 about += &match mic.filter(|_| cost["mic"] == "on") {
                     _ if ms == 0 => tr("face.quality.live").to_owned(),
                     Some((mic, _)) => trf("face.quality.delay_both", &[("ms", &ms.to_string()), ("mic", &mic)]),
@@ -245,11 +249,10 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             }
             let options: Vec<&str> = face::QUALITIES.iter().map(|one| word("quality", one)).collect();
             rows.push(json!({"key": "quality", "label": tr("face.quality"), "about": about,
-                "control": {"type": "select", "value": chosen, "options": options}}));
+                "control": {"type": "select", "value": picked, "options": options}}));
         }
         if addon_state == Addon::Ready {
-            let known = state(|state| state.supports_timing);
-            let (text, buttons) = if known {
+            let (text, buttons) = if supports_timing {
                 speed(&cost)
             } else {
                 (tr("face.timing.update").to_owned(), vec![])
@@ -261,7 +264,7 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
                 &cost_text(&cost, &on),
                 vec![button("status", "face.measure", "gauge")],
             ));
-            if known {
+            if supports_timing {
                 rows.push(advanced(engine));
             }
         }
@@ -269,7 +272,7 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
     let ready = connected.is_some() && !chosen.is_empty() && addon_state == Addon::Ready;
     let mut out = vec![];
     if ready {
-        out.push(json!({"mirror":{"camera":chosen,"connectionId":state(|s|s.connection.clone()),
+        out.push(json!({"mirror":{"camera":chosen,"connectionId":connection,
             "pick":face::try_on::pending(), "faces":on.faces, "layers":on.layers.iter().map(face::view).collect::<Vec<_>>()}}));
     } else {
         out.push(json!({"rows":[{"about":tr("face.privacy")}]}));
@@ -299,7 +302,7 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
                 let key = face::key_of(layer);
                 let mut adjust = button("adjust", "face.adjust", "sliders-horizontal");
                 adjust["form"] = "obs_face".into();
-                adjust["itemId"] = key.clone().into();
+                adjust["itemId"] = key.into();
                 row(
                     &format!("on.{key}"),
                     &layer_name(layer),
@@ -323,7 +326,7 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
     }
 
     let worn = |id: &str| on.layers.iter().any(|layer| face::key_of(layer) == id);
-    let tile = |id: String, label: String, picture: String| {
+    let tile = |id: String, label: String, picture: String, editable: bool| {
         let on = worn(&id);
         let action = if ready {
             format!("try:{id}")
@@ -346,10 +349,7 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             menu.push(adjust);
         }
         if ready {
-            let mine = id
-                .strip_prefix("own:")
-                .is_some_and(|name| face::design::path(name).is_ok_and(|file| file.is_some()));
-            if mine {
+            if editable {
                 menu.push(button(&format!("make:edit:{id}"), "btn.edit", "pencil"));
             }
             menu.push(button(&format!("make:copy:{id}"), "face.make.copy", "copy"));
@@ -368,8 +368,9 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
     let mine: Vec<Value> = own()
         .into_iter()
         .map(|name| {
-            let picture = face::thumbnail(&name).display().to_string();
-            tile(format!("own:{name}"), name, picture)
+            let design = face::design::path(&name).ok().flatten();
+            let picture = face::thumbnail_for(&name, design.as_deref()).display().to_string();
+            tile(format!("own:{name}"), name, picture, design.is_some())
         })
         .collect();
     if !mine.is_empty() {
@@ -379,7 +380,14 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
         let tiles: Vec<Value> = LOOKS
             .iter()
             .filter(|look| look.group == *group)
-            .map(|look| tile(look.id.into(), look_name(look.id), format!("faces/{}.webp", look.id)))
+            .map(|look| {
+                tile(
+                    look.id.into(),
+                    look_name(look.id),
+                    format!("faces/{}.webp", look.id),
+                    false,
+                )
+            })
             .collect();
         out.push(json!({"title": word("group", group), "tiles": tiles}));
     }

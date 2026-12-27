@@ -34,7 +34,7 @@ impl Studio {
             .get(camera)
             .and_then(|on| on["layers"].as_array().cloned())
             .unwrap_or_default();
-        layers.iter().map(key_of).collect()
+        layers.iter().map(|layer| key_of(layer).to_owned()).collect()
     }
     fn answer(&self, kind: &str, data: &Value) -> Result<Value, String> {
         self.requests.set(self.requests.get() + 1);

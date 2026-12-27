@@ -204,13 +204,10 @@ fn heard(engine: &Engine, connection: &str) -> (u64, BTreeMap<String, u64>) {
     (any, named)
 }
 
-fn wanted(engine: &Engine, (connection, camera): &Camera) -> u64 {
-    let (any, named) = heard(engine, connection);
-    let worn = state(|state| {
-        let on = state.on.get(&(connection.clone(), camera.clone()));
-        on.is_some_and(|on| !on.layers.is_empty())
-    });
-    named.get(camera).copied().unwrap_or(0) | if worn { any } else { 0 }
+fn wanted(engine: &Engine, key: &Camera) -> u64 {
+    let (any, named) = heard(engine, &key.0);
+    let worn = state(|state| state.on.get(key).is_some_and(|on| !on.layers.is_empty()));
+    named.get(&key.1).copied().unwrap_or(0) | if worn { any } else { 0 }
 }
 
 /// Keeps what the module listens for in step with the actions. Called when the settings change.
@@ -219,21 +216,26 @@ pub fn follow(engine: &Rc<Engine>) {
         return;
     }
     let Ok((_, connection)) = local(engine, "") else { return };
-    let mut cameras: Vec<Camera> = heard(engine, &connection)
-        .1
-        .into_keys()
-        .map(|camera| (connection.clone(), camera))
+    let (any, named) = heard(engine, &connection);
+    let mut cameras: Vec<Camera> = named
+        .keys()
+        .map(|camera| (connection.clone(), camera.clone()))
         .collect();
     cameras.extend(state(|state| {
-        let known: Vec<Camera> = state.on.keys().filter(|key| key.0 == connection).cloned().collect();
-        known
+        state
+            .on
+            .keys()
+            .filter(|key| key.0 == connection)
+            .cloned()
+            .collect::<Vec<_>>()
     }));
     cameras.sort();
     cameras.dedup();
     for camera in cameras {
-        let events = wanted(engine, &camera);
+        let specific = named.get(&camera.1).copied().unwrap_or(0);
         let same = state(|state| {
             let on = state.on.entry(camera.clone()).or_default();
+            let events = specific | if on.layers.is_empty() { 0 } else { any };
             std::mem::replace(&mut on.events, events) == events && on.told
         });
         if !same {
@@ -350,20 +352,23 @@ async fn vendor(port: &dyn ObsPort, connection: &str, data: Value) -> Result<Val
 /// Asks the module about one camera, and keeps what it says is on.
 async fn ask(engine: &Engine, port: &dyn ObsPort, key: &Camera, mut data: Value) -> Result<Value, Refused> {
     data["source"] = key.1.clone().into();
+    let is_off = data["op"] == "off";
+    let status = !matches!(data["op"].as_str(), Some("set" | "add" | "remove"));
+    let faces = data["faces"].as_u64();
+    let events = data["events"].as_u64();
     if matches!(data["op"].as_str(), Some("set" | "add")) {
         let quality = state(|state| state.quality.clone());
         if !quality.is_empty() {
             data["quality"] = quality.into();
         }
     }
-    let said = timing::ask(engine, port, key, &data).await?;
+    let said = timing::ask(engine, port, key, data).await?;
     state(|state| {
         state.addon = Addon::Ready;
-        if data["op"] == "off" {
+        if is_off {
             state.on.remove(key);
             return;
         }
-        let status = !matches!(data["op"].as_str(), Some("set" | "add" | "remove"));
         // What goes by itself isn't put on again later.
         let layers: Vec<Value> = said["layers"]
             .as_array()
@@ -377,10 +382,10 @@ async fn ask(engine: &Engine, port: &dyn ObsPort, key: &Camera, mut data: Value)
         if !status || on.told || !layers.is_empty() {
             on.layers = layers;
         }
-        if let Some(faces) = data["faces"].as_u64() {
+        if let Some(faces) = faces {
             on.faces = faces;
         }
-        if let Some(events) = data["events"].as_u64() {
+        if let Some(events) = events {
             on.events = events;
         }
         on.told |= !status;
@@ -460,10 +465,11 @@ pub(super) fn own_file(name: &str, ext: &str) -> PathBuf {
 
 /// The names of the person's own looks.
 pub(super) fn own() -> Vec<String> {
-    if fileio::unlinked_dirs(&folder(), &folder()).is_err() {
+    let dir = folder();
+    if fileio::unlinked_dirs(&dir, &dir).is_err() {
         return vec![];
     }
-    let mut names: Vec<String> = std::fs::read_dir(folder())
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -472,15 +478,16 @@ pub(super) fn own() -> Vec<String> {
             let ty = entry.file_type().ok()?;
             if ty.is_dir() {
                 let name = path.file_name()?.to_str()?;
+                (named(name).ok() == Some(name)).then_some(())?;
                 design::path(name).ok()??;
                 Some(name.to_owned())
             } else if ty.is_file() && path.extension().is_some_and(|ext| ext == "json") {
-                Some(path.file_stem()?.to_str()?.to_owned())
+                let name = path.file_stem()?.to_str()?;
+                (named(name).ok() == Some(name)).then(|| name.to_owned())
             } else {
                 None
             }
         })
-        .filter(|name| named(name).is_ok_and(|good| good == name))
         .collect();
     names.sort_by_key(|name| name.to_lowercase());
     names
@@ -504,17 +511,20 @@ fn own_art(name: &str) -> Result<String, String> {
 /// A look as a person or a viewer may write it: its id, its name on screen, or a look of one's own.
 pub(super) fn find_look(text: &str) -> Result<String, String> {
     let text = text.trim();
-    let plain = text.to_lowercase().replace([' ', '-'], "_");
-    if let Some(id) = IDS.iter().find(|id| **id == plain) {
-        return Ok((*id).into());
+    let lower = text.to_lowercase();
+    if !text.starts_with("own:") {
+        let plain = lower.replace([' ', '-'], "_");
+        if let Some(id) = IDS.iter().find(|id| **id == plain) {
+            return Ok((*id).into());
+        }
+        if let Some(id) = IDS.iter().find(|id| look_name(id).to_lowercase() == lower) {
+            return Ok((*id).into());
+        }
     }
-    if let Some(id) = IDS
-        .iter()
-        .find(|id| look_name(id).to_lowercase() == text.to_lowercase())
-    {
-        return Ok((*id).into());
-    }
-    let name = text.strip_prefix("own:").unwrap_or(text).to_lowercase();
+    let name = lower
+        .strip_prefix("own:")
+        .filter(|_| text.starts_with("own:"))
+        .unwrap_or(&lower);
     own()
         .into_iter()
         .find(|own| own.to_lowercase() == name)
@@ -529,7 +539,7 @@ pub(super) fn look_name(id: &str) -> String {
 /// What a layer is called on screen.
 pub(super) fn layer_name(layer: &Value) -> String {
     let id = key_of(layer);
-    let id = id.strip_suffix('+').unwrap_or(&id);
+    let id = id.strip_suffix('+').unwrap_or(id);
     if let Some(name) = id.strip_prefix("own:") {
         return name.into();
     }
@@ -541,8 +551,8 @@ pub(super) fn layer_name(layer: &Value) -> String {
     layer["picture"].as_str().map_or_else(|| look_name(id), str::to_owned)
 }
 
-pub(super) fn key_of(layer: &Value) -> String {
-    layer["key"].as_str().unwrap_or_default().to_owned()
+pub(super) fn key_of(layer: &Value) -> &str {
+    layer["key"].as_str().unwrap_or_default()
 }
 
 /// Two pictures are two layers, and the same one again takes its own place. The module keeps 64 bytes of a key.
@@ -639,7 +649,7 @@ pub(super) fn layer(ask: &Value) -> Result<Value, String> {
 pub(super) fn view(layer: &Value) -> Value {
     let mut out = json!({"key": layer["key"], "name": layer_name(layer)});
     let key = key_of(layer);
-    let id = key.strip_suffix('+').unwrap_or(&key);
+    let id = key.strip_suffix('+').unwrap_or(key);
     if id.starts_with("own:") {
         out["look"] = id.into();
     }
@@ -691,10 +701,9 @@ pub(super) fn group_of(layer: &Value) -> Option<&'static str> {
 /// `new` over what is on: a hat takes the place of a hat, and all else stays. One for a while covers nothing up.
 fn over(mut on: Vec<Value>, new: Vec<Value>) -> Vec<Value> {
     for layer in new {
-        let lasting = !layer["seconds"].is_number();
-        on.retain(|old| {
-            key_of(old) != key_of(&layer) && !(lasting && group_of(old).is_some() && group_of(old) == group_of(&layer))
-        });
+        let key = key_of(&layer);
+        let group = (!layer["seconds"].is_number()).then(|| group_of(&layer)).flatten();
+        on.retain(|old| key_of(old) != key && !(group.is_some() && group_of(old) == group));
         on.push(layer);
     }
     on
@@ -787,26 +796,28 @@ async fn camera(engine: &Rc<Engine>, req: &Value) -> Result<(Rc<dyn ObsPort>, Ca
     if state(|state| state.connection != id) {
         look_around(engine, &id).await?;
     }
-    let (cameras, shown) = state(|state| (state.cameras.clone(), state.camera.clone()));
-    let worn = state(|state| {
+    let picked = state(|state| {
+        if state.cameras.is_empty() {
+            return None;
+        }
         let mut keys = state.on.iter().filter(|(key, on)| key.0 == id && !on.layers.is_empty());
-        keys.next()
+        let worn = keys
+            .next()
             .filter(|_| keys.next().is_none())
-            .map(|(key, _)| key.1.clone())
+            .map(|(key, _)| key.1.clone());
+        worn.or_else(|| (!state.camera.is_empty()).then(|| state.camera.clone()))
+            .or_else(|| state.cameras.first().cloned())
     });
-    match (cameras.len(), worn) {
-        (0, _) => Err(tr("face.none").into()),
-        (_, Some(worn)) => Ok((port, (id, worn))),
-        _ if !shown.is_empty() => Ok((port, (id, shown))),
-        _ => Ok((port, (id, cameras[0].clone()))),
+    match picked {
+        Some(name) => Ok((port, (id, name))),
+        None => Err(tr("face.none").into()),
     }
 }
 
-pub(super) fn thumbnail(name: &str) -> PathBuf {
-    let file = if let Ok(Some(path)) = design::path(name) {
-        path.with_file_name("preview.png")
-    } else {
-        own_file(name, "png")
+pub(super) fn thumbnail_for(name: &str, design: Option<&std::path::Path>) -> PathBuf {
+    let file = match design {
+        Some(path) => path.with_file_name("preview.png"),
+        None => own_file(name, "png"),
     };
     if fileio::unlinked(&file)
         .ok()
@@ -817,6 +828,10 @@ pub(super) fn thumbnail(name: &str) -> PathBuf {
     } else {
         PathBuf::new()
     }
+}
+
+pub(super) fn thumbnail(name: &str) -> PathBuf {
+    thumbnail_for(name, design::path(name).ok().flatten().as_deref())
 }
 
 fn picture_of(id: &str) -> Result<Value, String> {
@@ -858,12 +873,10 @@ async fn drawn(port: &dyn ObsPort, id: &str, req: &Value, layers: Vec<Value>) ->
     if side == 0 || rgb.len() as u64 != side * side * 3 {
         return Err(tr("face.failed").into());
     }
-    let rgba: Vec<u8> = rgb
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .flat_map(|&[r, g, b]| [r, g, b, 255])
-        .collect();
+    let mut rgba = Vec::with_capacity((side * side * 4) as usize);
+    for &[r, g, b] in rgb.as_chunks::<3>().0 {
+        rgba.extend_from_slice(&[r, g, b, 255]);
+    }
     Ok((super::obs_masks::encode_png(side as u32, side as u32, &rgba), side))
 }
 
