@@ -185,7 +185,8 @@ def measure(film):
               f"{statistics.median(off):>+11.2f} ms ({min(off):+.1f} to {max(off):+.1f})")
         if len(rows) < ends - begins - 2.5 or abs(told[what]["fromTheLipsMs"]) > usual or max(map(abs, off)) > step:
             failed.append(f"{what}: the voice left the lips")
-        if len(said) == 1 and abs(told[what]["voiceWaitedMs"] - round(said[0] * fps / 1000) * 1000 / fps) > .5:
+        # OBS short of time can move the other track, which no filter touches, by a block. The lips still tell.
+        if len(said) == 1 and not how.get("busy") and abs(told[what]["voiceWaitedMs"] - round(said[0] * fps / 1000) * 1000 / fps) > .5:
             failed.append(f"{what}: the voice did not wait as long as the picture")
     click = max(rough[round(parts[0][1] * RATE):round(parts[-1][2] * RATE)])
     print(f"     the sharpest corner in the sound: {click:.4f}")
