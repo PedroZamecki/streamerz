@@ -395,7 +395,7 @@ For every item:
   a remote: its sub-actions send the requests and keep no rules of their own.
 - [ ] Timed face effects (a hammer that goes BONK, and more): played once, data made of JSON and 3D shapes or GLB
   models, played and created from scratch by sub-actions and MCP.
-- [ ] Add-ons install and update with OBS open, then say to restart OBS.
+- [x] Add-ons install and update with OBS open, then say to restart OBS.
 - [ ] More overlay sets (Liner Notes, Mission Control, Night Market).
 - [ ] Every set draws the platform icons in its own style.
 - [ ] Overlays show only once everything in them is loaded.

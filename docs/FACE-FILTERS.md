@@ -10,7 +10,7 @@ actions waits for it.
 ## Set it up
 
 1. Connect Streamerz to the OBS on this computer (**Stream Apps**) and have a camera in a scene.
-2. Open **Face filters** and press **Install**. Streamerz shows where the add-on goes and asks first. OBS must be closed.
+2. Open **Face filters** and press **Install**. Streamerz shows where the add-on goes and asks first. You can leave OBS running until you are ready to restart it.
 3. Start OBS and press a look.
 
 The add-on is a plugin file of its own (`streamerz-face`, about 7 MB). OBS works the same without it, and to remove it

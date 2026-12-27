@@ -50,6 +50,7 @@ happens twice?
 | YouTube with several lives | the chat drops | goes on with the live that was picked, without asking again |
 | Login | expired, or refused by the platform | renewed by itself; if refused, one notice asks to sign in |
 | Streamerz account | no network at start | tried again until there is one |
+| OBS add-ons | replacement fails or OBS is still running | Keep the old binary outside plugins. Restore a moved DLL if publication fails. OBS uses the old build until restart. |
 | OBS, Streamlabs Desktop | closed, restarted, its computer off or asleep | connects again when it is back; a computer gone without a word is noticed within about a minute |
 | OBS during a stream | it falls behind while the Stream page or the overlay editor shows a picture | the picture slows down in steps, then pauses, and the page says so. It speeds up again once OBS kept up, waiting longer each time that was too soon |
 | OBS's picture on the Stream page | OBS closes, or crashes with a view open | the view ends within seconds and another opens when OBS is back. The shared memory has no name once opened, so nothing is left behind |
@@ -87,7 +88,7 @@ happens twice?
 | | Streamerz crashes, or closes with a look not saved | every change is on disk. The page offers to go on with it, and what nobody goes on with is swept away an hour later, when another is made |
 | | a shared file is damaged, made by a newer Streamerz, or names files outside of it | it says which, and nothing of it is kept |
 | | the file is not one it can read, or is too large | it says why and what to do, and what was there stays |
-| face filters: the add-on | OBS is open, the reviewed place changes, the signature is wrong or the disk is full | nothing is put in place, and the page says what to do. The earlier file is kept as a backup |
+| face filters: the add-on | the reviewed place changes, the signature is wrong or the disk is full | nothing is put in place, and the page says what to do. The earlier file is kept as a backup |
 | a look of your own | the disk is full or Streamerz closes halfway | it is written whole or not at all. A file that isn't right is refused when it is put on, and stays as it is |
 | a film the OBS module plays | its file is missing, cut short or damaged | the last picture stays, and the file is tried again after 2 seconds, then 4, up to a minute |
 | Own servers (WebSocket, HTTP, UDP, Stream Deck, custom) | another program holds the port | shown as an error, taken as soon as it is free, the error goes away |

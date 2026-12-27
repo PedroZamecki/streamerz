@@ -28,10 +28,7 @@ use super::{chosen, generation, scope, tr, trf, Conn, Engine, DOCTOR};
 use crate::{
     addons,
     core::prompts,
-    obs_setup::{
-        module::{self as disk, Plan},
-        restore::obs_processes,
-    },
+    obs_setup::module::{self as disk, Plan},
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -143,7 +140,7 @@ pub(super) fn follow_build() -> Result<bool, String> {
     let Ok(plan) = disk::plan(Some(package)) else {
         return Ok(false);
     };
-    let done = plan.follow(|| !obs_processes().is_empty())?;
+    let done = plan.follow()?;
     if done {
         invalidate();
         crate::host::changed();
@@ -214,41 +211,20 @@ pub(super) async fn setup(engine: &Rc<Engine>, value: &Value, setup: Setup) -> R
     } else {
         ""
     };
-    // OBS keeps the file it runs, so it is closed first: nothing is offered until it is.
-    let open = || !obs_processes().is_empty();
     let review = trf("module.review", &[("version", &version)]);
-    let ask = |text: String, groups: Vec<Value>, yes: &'static str| {
-        prompts::report_private(prompts::Report {
-            title: title.into(),
-            text,
-            groups,
-            yes: yes.into(),
-            blocked: false,
-        })
-        .1
-    };
-    loop {
-        let waiting = open();
-        let answer = if waiting {
-            ask(tr("module.close").into(), Vec::new(), tr("studio.check_again"))
-        } else {
-            ask(
-                [detail, review.as_str()].join(" ").trim_start().into(),
-                vec![
-                    json!({"title":tr("module.destination"),"rows":[{"label":plan.target.display().to_string(),"health":"off"}]}),
-                ],
-                yes,
-            )
-        };
-        if !answer.await.unwrap_or(false) {
-            return Ok(json!({"cancelled":true}));
-        }
-        if !waiting && !open() {
-            break;
-        }
+    let (_, answer) = prompts::report_private(prompts::Report {
+        title: title.into(),
+        text: [detail, review.as_str()].join(" ").trim_start().into(),
+        groups: vec![
+            json!({"title":tr("module.destination"),"rows":[{"label":plan.target.display().to_string(),"health":"off"}]}),
+        ],
+        yes: yes.into(),
+        blocked: false,
+    });
+    if !answer.await.unwrap_or(false) {
+        return Ok(json!({"cancelled":true}));
     }
-    // Closing OBS ends its connection, so only the files have to be as they were.
-    let result = plan.install(open);
+    let result = plan.install();
     invalidate();
     crate::host::changed();
     result?;

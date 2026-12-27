@@ -798,34 +798,18 @@ pub fn install(engine: &Rc<Engine>) {
 }
 
 async fn place() -> Result<bool, String> {
-    use crate::obs_setup::{module, restore::obs_processes};
+    use crate::obs_setup::module;
     let target = module::face_target()?;
-    let open = || !obs_processes().is_empty();
-    loop {
-        let waiting = open();
-        let (_, answer) = super::prompts::report_private(super::prompts::Report {
-            title: tr("face.title").into(),
-            text: tr(if waiting { "module.close" } else { "face.review" }).into(),
-            groups: if waiting {
-                vec![]
-            } else {
-                vec![json!({"title": tr("module.destination"),
-                    "rows": [{"label": target.display().to_string(), "health": "off"}]})]
-            },
-            yes: tr(if waiting {
-                "studio.check_again"
-            } else {
-                "addons.install"
-            })
-            .into(),
-            blocked: false,
-        });
-        if !answer.await.unwrap_or(false) {
-            return Ok(false);
-        }
-        if !waiting && !open() {
-            break;
-        }
+    let (_, answer) = super::prompts::report_private(super::prompts::Report {
+        title: tr("face.title").into(),
+        text: tr("face.review").into(),
+        groups: vec![json!({"title": tr("module.destination"),
+            "rows": [{"label": target.display().to_string(), "health": "off"}]})],
+        yes: tr("addons.install").into(),
+        blocked: false,
+    });
+    if !answer.await.unwrap_or(false) {
+        return Ok(false);
     }
     state(|state| state.install = face::Install::Installing);
     crate::host::changed();
@@ -835,7 +819,7 @@ async fn place() -> Result<bool, String> {
         return Err(tr("module.changed").into());
     }
     if plan.needed() {
-        plan.install(open)?;
+        plan.install()?;
     }
     Ok(true)
 }

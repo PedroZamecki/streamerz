@@ -22,7 +22,6 @@ pub const REASONS: &[&str] = &[
     "addons.failed.build",
     "addons.none.about",
     "addons.browser.setup",
-    "module.open",
     "module.changed",
     "module.failed",
     "module.unsupported",
