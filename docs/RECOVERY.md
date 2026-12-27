@@ -67,7 +67,7 @@ happens twice?
 | | its overlay changes | OBS shows the older look, and the Stream page says so with a button that makes it again |
 | the OBS module, in a development build | a build stops halfway, or is still being written | it is taken once nothing changed for 3 seconds, checked after it is copied, and put in place in one step. The one before stays as a backup |
 | face filters: try it on | the camera disappears, OBS closes or no picture arrives for two seconds | discard the picture and show how to try again. Only the window can start another preview. OBS releases the copy after two seconds if the window crashes |
-| face filters: what is on | OBS closes, crashes or changes its scene collection | Streamerz remembers it, and puts it on again once OBS is back, asking up to six times over a minute while OBS starts. What goes by itself after some seconds isn't put on again. A camera that is added later gets it then |
+| face filters: what is on | OBS closes, crashes or changes collections | OBS loads lasting looks from its own collection. Streamerz discards its page snapshot and renews action subscriptions only. Timed looks never replay. |
 | | the connection drops, and OBS stays | OBS goes on by itself. Streamerz asks what is on before it says anything, so nothing is put on twice |
 | | an answer is lost | nothing is sent again by itself. The page asks for what is on |
 | | Streamerz closes or crashes | what is on stays, and what has a time ends in OBS. The page reads it when it opens |

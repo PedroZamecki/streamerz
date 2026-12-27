@@ -423,7 +423,7 @@ fn a_word_reaches_only_the_actions_that_wait_for_it() {
         assert!(studio
             .asked()
             .iter()
-            .any(|sent| sent["op"] == "off" && sent["source"] == "Lens"));
+            .any(|sent| sent["op"] == "add" && sent["events"] == 0 && sent["source"] == "Lens"));
         assert_eq!(studio.on.borrow()["Phone"]["events"], 0);
         assert_eq!(studio.keys("Phone"), ["cat"]);
     });
@@ -431,7 +431,7 @@ fn a_word_reaches_only_the_actions_that_wait_for_it() {
 }
 
 #[test]
-fn what_was_on_goes_on_again_when_obs_returns() {
+fn a_new_collection_never_gets_the_previous_looks() {
     let _guard = guard();
     let (engine, studio) = studio(&[]);
     run(async move {
@@ -452,29 +452,21 @@ fn what_was_on_goes_on_again_when_obs_returns() {
         assert!(request(&engine, &json!({"op": "next"})).await.is_err());
         studio.on.take();
         studio.down.set(false);
-        studio.busy.set(2);
-        returned(&engine, "local");
-        soon().await;
-        assert_eq!(studio.keys("Lens"), ["cat", "shades"]);
-        assert_eq!(studio.on.borrow()["Lens"]["faces"], 2);
-        // Only the connection dropped: what is there stays as it is.
         studio.asked();
         returned(&engine, "local");
         soon().await;
-        assert_eq!(studio.keys("Lens"), ["cat", "shades"]);
-        assert!(studio
-            .asked()
-            .iter()
-            .all(|sent| sent["layers"].as_array().is_none_or(Vec::is_empty)));
-        // It never answers: it gives up after a while, and the next return tries again.
-        studio.on.take();
-        studio.busy.set(50);
+        assert!(studio.asked().is_empty());
+        assert!(studio.keys("Lens").is_empty());
+        assert!(state(|s| s.on.is_empty()));
+        studio
+            .on
+            .borrow_mut()
+            .insert("Lens".into(), json!({"layers":[{"key":"crown","look":"crown"}]}));
         returned(&engine, "local");
         soon().await;
-        assert!(studio.busy.replace(0) > 30, "it doesn't go on asking");
-        returned(&engine, "local");
-        soon().await;
-        assert_eq!(studio.keys("Lens"), ["cat", "shades"]);
+        assert!(studio.asked().is_empty());
+        let reply = request(&engine, &json!({"op":"status","camera":"Lens"})).await.unwrap();
+        assert_eq!(reply["layers"][0]["key"], "crown");
     });
 }
 

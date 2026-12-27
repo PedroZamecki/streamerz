@@ -376,20 +376,24 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
     if !mine.is_empty() {
         out.push(json!({"title": tr("face.group.own"), "tiles": mine}));
     }
-    for group in GROUPS {
-        let tiles: Vec<Value> = LOOKS
+    let gallery = state(|s| s.gallery.clone());
+    let gallery: Vec<_> = if gallery.is_empty() {
+        LOOKS.iter().map(|l| (l.id, l.group)).collect()
+    } else {
+        gallery
             .iter()
-            .filter(|look| look.group == *group)
-            .map(|look| {
-                tile(
-                    look.id.into(),
-                    look_name(look.id),
-                    format!("faces/{}.webp", look.id),
-                    false,
-                )
-            })
+            .map(|(id, group)| (id.as_str(), group.as_str()))
+            .collect()
+    };
+    for group in GROUPS {
+        let tiles: Vec<Value> = gallery
+            .iter()
+            .filter(|(_, kind)| kind == group)
+            .map(|(id, _)| tile((*id).into(), look_name(id), format!("faces/{id}.webp"), false))
             .collect();
-        out.push(json!({"title": word("group", group), "tiles": tiles}));
+        if !tiles.is_empty() {
+            out.push(json!({"title": word("group", group), "tiles": tiles}));
+        }
     }
     if !settings.is_empty() {
         out.push(json!({"title": tr("face.camera"), "icon": "camera", "rows": settings}));

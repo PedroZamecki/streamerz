@@ -33,7 +33,10 @@ delete that file from OBS's plugin folder.
   there. If the graphics card ever fails, the whole picture is hidden or blurred until it is back, never your room shown.
   Hands and loose hair can flicker a little, more so in the dark.
 - Some looks wait for you: open your mouth for the rainbow, smile for the hearts, wink for the stars, send a kiss.
-- Everything stays on until you take it off or OBS closes. While Streamerz is open it puts it on again when OBS returns.
+- OBS saves lasting looks in its scene collection. Timed looks end in OBS and never replay after a restart.
+- In OBS alone, add **Streamerz face filters** to a camera, choose a look and press **Add layer**.
+  Bind shortcuts in Settings, Hotkeys. Stream Deck, Streamer.bot and scripts can also send
+  [vendor requests](https://github.com/PedroZamecki/streamerz-obs/blob/main/docs/PROTOCOL.md).
 
 To make a look of your own, see [Looks of your own](FACE-LOOKS.md).
 
