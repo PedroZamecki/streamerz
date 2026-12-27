@@ -54,7 +54,9 @@ CHATS = {"twitch": (TWITCH, (92, 22, 197)), "youtube": (YOUTUBE, (29, 233, 182))
 MEDIA = """<!doctype html><style>body{margin:0;background:#a00;color:#fff}</style><body>Playing<video autoplay loop muted src="none.webm"></video>
 <audio autoplay src="none.wav"></audio><div id=ok style="position:fixed;left:100px;top:100px;width:100px;height:60px;background:#f00"></div><script>
 const all=[document.querySelector("video"),new Audio("none.wav"),document.createElement("audio")];
-Promise.allSettled(all.map(one=>one.play())).then(()=>ok.style.background="#0f0");
+// Chromium never answers for a sound with no source.
+const wait=()=>new Promise(done=>setTimeout(done,500));
+Promise.allSettled(all.map(one=>Promise.race([one.play(),wait()]))).then(()=>ok.style.background="#0f0");
 if(window.AudioContext)new AudioContext()</script></body>"""
 
 
