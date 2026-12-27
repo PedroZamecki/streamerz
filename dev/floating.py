@@ -86,6 +86,23 @@ def display(kind, renderer="pixman", size="960x640"):
             stop(compositor)
 
 
+def private_desktop(stack, kind, size):
+    if kind == "hyprland":
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("motion", Path(__file__).parent / "floating-motion.py")
+        motion = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(motion)
+        env, _, ctl = motion.hyprland(stack)
+        return env, (1536, 864), 1.25, ctl
+    scale = 1.5 if kind == "scaled" else 1
+    backend = "wayland" if kind in ("sway", "scaled") else "x11"
+    env = stack.enter_context(display(backend, "gles2", "%dx%d" % size))
+    if scale != 1:
+        sp.run(["swaymsg", "-q", "output", "HEADLESS-1", "resolution",
+                f"{int(size[0]*scale)}x{int(size[1]*scale)}", "scale", str(scale)], env=env, check=True, timeout=8)
+    return env, size, scale, None
+
+
 class Pointer:
     """Real input and screenshots, only inside a display created by display()."""
 
@@ -103,6 +120,13 @@ class Pointer:
             self.env["STREAMERZ_PRIVATE_SWAY"] = "1"
             self.mouse, self.mouse_say, _ = self.start(self.tmp / "pointer", *map(str, size))
             wait(lambda: self.mouse)
+
+    def composite(self):
+        self.run("cc", Path(__file__).parent / "floating-compositor.c", "-o", self.tmp / "compositor",
+                 "-lX11", "-lXcomposite", "-lXfixes", "-lXrender")
+        self.env["STREAMERZ_PRIVATE_XVFB"] = "1"
+        self.paints, self.paint, self.decompose = self.start(self.tmp / "compositor")
+        wait(lambda: self.paints)
 
     def run(self, *command):
         return sp.check_output([str(c) for c in command], env=self.env, timeout=8)

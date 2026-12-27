@@ -26,7 +26,11 @@ int main(void) {
     XWindowAttributes attr;
     XGetWindowAttributes(d, overlay, &attr);
     Picture target = XRenderCreatePicture(d, overlay, XRenderFindVisualFormat(d, attr.visual), 0, NULL);
+    const int width = attr.width, height = attr.height;
+    const XRenderColor black = {0, 0, 0, 0xffff};
     do {
+        // What a window left behind is gone, as on a real desktop.
+        XRenderFillRectangle(d, PictOpSrc, target, &black, 0, 0, width, height);
         Window *children, ignored;
         unsigned count;
         XQueryTree(d, root, &ignored, &ignored, &children, &count);
@@ -37,8 +41,13 @@ int main(void) {
                 continue;
             Pixmap pixmap = XCompositeNameWindowPixmap(d, w);
             Picture picture = XRenderCreatePicture(d, pixmap, XRenderFindVisualFormat(d, attr.visual), 0, NULL);
+            // Only its shape is on the screen: what is left outside of it is not.
+            XserverRegion shape = XFixesCreateRegionFromWindow(d, w, WindowRegionBounding);
+            XFixesSetPictureClipRegion(d, target, attr.x, attr.y, shape);
+            XFixesDestroyRegion(d, shape);
             XRenderComposite(d, PictOpOver, picture, None, target, 0, 0, 0, 0,
                              attr.x, attr.y, attr.width, attr.height);
+            XFixesSetPictureClipRegion(d, target, 0, 0, None);
             XRenderFreePicture(d, picture);
             XFreePixmap(d, pixmap);
         }

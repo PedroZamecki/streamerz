@@ -105,6 +105,8 @@ happens twice?
 | A web page over the game | it doesn't load, its process ends or it stops answering | its window tries again by itself after 1 second, then 2, up to 64. Told from the second time on, and the error goes away once it loads |
 | | it uses too much memory (512 MB) | the page is closed and told once. Reload on the Floating page opens it again |
 | | the system has no web engine | the window stays closed and says what to install. Wait for a setting change or Reload |
+| | the system can't play sound or video (GStreamer has no `autoaudiosink`) | pages run without either, which would otherwise freeze them. The window's row and the log say once what to install |
+| | the page paints or adds a backdrop after it loaded | what came is looked at once, when the page says that it changed. No timer |
 | | Streamerz or the window's program ends | the engine's processes end with it (30 ms) |
 | Floating chat | the screen goes away or gets smaller | fit on the available screen. Keep the saved choice so it can return. On X11 switch to shaped rows while the compositor is down |
 | | another window that is always on top covers it | it goes back above when the system says so (X11, Windows). Wayland's overlay layer is above anyway |

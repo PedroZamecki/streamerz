@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Checks the floating windows on Windows, in under a minute. Needs Python 3.10, nothing else.
 
-    python dev/windows-floating.py floating.exe --out pictures
+    python dev/windows-floating.py floating.exe --app Streamerz.exe --out pictures
 
 The program is the small one (`cargo xwin build --profile fast -p streamerz-floating --example floating --features
 streamerz-floating/test-support --target x86_64-pc-windows-msvc`, with the `assets` folder beside it) or a whole
 Streamerz.exe built with dev-ui. It opens a white window of its own over the main screen, and only that window and the
 window under test get clicks: it stops if any other is under the mouse. Then it does the same with a web page (which
-needs WebView2). It says how far each window trails the mouse and what each costs. `--only chat` or `--only web` does
-one of them. Leave the mouse and the keyboard alone until it says Done.
+needs WebView2) and with pages made as the chats of Twitch, YouTube and Kick are. It says how far each window trails the
+mouse and what each costs. `--app` then makes windows in Streamerz itself (`dev/windows-floating-app.py`). `--only chat`,
+`web`, `chats` or `app` does one of them. What it said is in result.txt beside the pictures. Leave the mouse and the
+keyboard alone until it says Done.
 """
 import argparse
 import struct
+import subprocess as sp
+import sys
+import traceback
 import zlib
 import base64
 import ctypes as c
@@ -23,6 +28,7 @@ import tempfile
 import time
 
 from floating import Surface
+from floating_pages import CHATS, HIGH, MEDIA, WIDE, judge
 
 user = c.WinDLL("user32", use_last_error=True)
 gdi = c.WinDLL("gdi32", use_last_error=True)
@@ -138,6 +144,27 @@ delete_dc = api(gdi, "DeleteDC", w.BOOL, handle)
 above = api(user, "GetWindow", handle, handle, w.UINT)
 
 
+def grab(left, top, width, height, check=lambda: None):
+    """Four bytes a point of the screen itself: a window's own surface doesn't have the ones over it."""
+    screen = getdc(None)
+    dc = compatible(screen)
+    data = handle()
+    header = c.create_string_buffer(struct.pack("<IiiHH6I", 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0))
+    bitmap = dib(screen, header, 0, c.byref(data), None, 0)
+    old = select(dc, bitmap)
+    try:
+        if not bitmap or not old or not blit(dc, 0, 0, width, height, screen, left, top, 0x40CC0020):
+            raise c.WinError(c.get_last_error())
+        gdi.GdiFlush()
+        check()
+        return c.string_at(data, width * height * 4)
+    finally:
+        select(dc, old)
+        delete(bitmap)
+        delete_dc(dc)
+        release(None, screen)
+
+
 def picture(folder, name, chat, scale, opts, also=None):
     """Only the test scene, while unobscured except by the window under test."""
     if folder is None:
@@ -160,24 +187,7 @@ def picture(folder, name, chat, scale, opts, also=None):
             top = above(top, 3)
 
     check()
-    # The screen itself: the game's own surface doesn't have the windows over it.
-    screen = getdc(None)
-    dc = compatible(screen)
-    data = handle()
-    header = c.create_string_buffer(struct.pack("<IiiHH6I", 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0))
-    bitmap = dib(screen, header, 0, c.byref(data), None, 0)
-    old = select(dc, bitmap)
-    try:
-        if not bitmap or not old or not blit(dc, 0, 0, width, height, screen, 0, 0, 0x40CC0020):
-            raise c.WinError(c.get_last_error())
-        gdi.GdiFlush()
-        check()
-        raw = c.string_at(data, width * height * 4)
-    finally:
-        select(dc, old)
-        delete(bitmap)
-        delete_dc(dc)
-        release(None, screen)
+    raw = grab(0, 0, width, height, check)
     # Compress after releasing the mouse so writing a file never delays a drag.
     captures.append((folder / (name + ".png"), width, height, raw))
 
@@ -515,8 +525,9 @@ def ideal(scale):
 # What happens in the page is said in its colours, which is all this test can see of it.
 PAGE = """<!doctype html><style>body{margin:0;height:2000px;font:20px sans-serif}div,input{position:fixed}
 #a,#c{top:20px;width:80px;height:60px}#a{left:20px;background:#f00}#c{left:200px;background:#00f}
-#b{left:20px;top:100px;width:120px;font-size:20px}#d{left:0;right:0;top:150px;height:20px;background:#222}</style>
-<div id=a></div><input id=b><div id=c></div><div id=d></div>
+#b{left:20px;top:100px;width:120px;font-size:20px}#e{left:200px;top:100px;width:40px;height:24px;background:#f00}
+@media(prefers-color-scheme:dark){#e{background:#0f0}}#d{left:0;right:0;top:150px;height:20px;background:#222}</style>
+<div id=a></div><input id=b><div id=c></div><div id=e></div><div id=d></div>
 <script>a.onclick=()=>a.style.background=a.style.background?'#ff0':'#0f0';
 b.oninput=()=>{if(b.value=='rose')c.style.background='#ff0'};
 onscroll=()=>c.style.background='#f0f'</script>"""
@@ -577,6 +588,7 @@ def web(binary, env, folder, out):
             assert pid.value == app.app.pid, "another floating window is open: close it first"
         until("the page isn't on the screen", lambda: sample(left) == red)
         until("the page isn't see-through", lambda: sample(empty) == dark)
+        until("the page isn't told that dark is preferred", lambda: sample(on(220, 112)) == green)
         user.DestroyWindow(w.HWND(mark))
         until("the page keeps what was behind it", lambda: sample(empty) == 0xFFFFFF)
         picture(out, "web-open", chat, scale, opts, also)
@@ -636,6 +648,113 @@ def web(binary, env, folder, out):
         print("passed: its processes end with it", flush=True)
 
 
+def chats(binary, env, folder, out):
+    """Pages that paint a backdrop of their own, over a dark field. The mouse is only used to scare the preview away."""
+    scale = user.GetDpiForSystem() / 96
+    size = lambda n: round(n * scale)
+    # Light text on white would tell nothing: it is dark behind the page.
+    behind = window(0, "STATIC", "", 0x50000004, 0, 0, size(480), size(660), game, None, None, None)
+    assert behind
+    pump(.3)
+    dark = sample(w.POINT(size(200), size(300)))
+    assert max(dark & 255, dark >> 8 & 255, dark >> 16) < 128, f"no dark field: {dark:06x}"
+    empty = (dark & 255, dark >> 8 & 255, dark >> 16)
+    app = Surface(binary, env)
+    opts = dict(content="web", locked=False, x=32, y=32, width=WIDE, height=HIGH + 34, excludeCapture=False)
+    shows = dict(zoom=100, transparent=True, muted=True, onlyMessages=True, css="", script="", opacity=100)
+    bad = []
+
+    def send(more={}, **changes):
+        opts.update(changes)
+        app.send(settings=opts, page=shows, title="Chat", lockLabel="Lock", hint="", **more)
+
+    def part(x, y, wide, high):
+        wide, high = size(wide), size(high)
+        raw = grab(size(32 + x), size(32 + 34 + y), wide, high)
+        seen = [(raw[i + 2], raw[i + 1], raw[i]) for i in range(0, len(raw), 4)]
+        return [None if one == empty else one for one in seen]
+
+    def ready(times):
+        end = time.monotonic() + 20
+        while sum(e.get("page") == "ready" for e in app.events) < times:
+            assert app.app.poll() is None and time.monotonic() < end, f"the page did not load: {app.events}"
+            pump(.05)
+
+    def see(name, chat):
+        end = time.monotonic() + 4
+        while True:
+            wrong = judge(lambda x, y: part(x, y, 1, 1)[0], part, chat, opts["locked"], shows["onlyMessages"])
+            if not wrong or time.monotonic() > end:
+                picture(out, name, find("Streamerz Chat", None), scale, opts, find("Streamerz Page", None))
+                return bad.extend(f"{name}: {one}" for one in wrong)
+            pump(.2)
+
+    try:
+        for turn, (chat, (body, _)) in enumerate(CHATS.items(), 1):
+            page = Path(folder) / f"{chat}.html"
+            page.write_text(body)
+            shows.update(url=page.as_uri(), chat=chat)
+            send(locked=False)
+            if turn == 1:
+                pump(1)
+                if {"unavailable": "engine"} in app.events:
+                    print("NOT AVAILABLE: this Windows has no WebView2. The app says to install it.")
+                    return
+            ready(turn)
+            pump(1.2)  # It made itself again by now.
+            see(f"{chat}-open", chat)
+            send(locked=True)
+            see(f"{chat}-locked", chat)
+            shows["onlyMessages"] = False
+            send()
+            see(f"{chat}-all", chat)
+            shows["onlyMessages"] = True
+            save_pictures()
+        assert not bad, "\n".join(bad)
+        print("passed: the chats of Twitch, YouTube and Kick are see-through, also after they change", flush=True)
+
+        page.with_name("media.html").write_text(MEDIA)
+        shows.update(url=page.with_name("media.html").as_uri(), chat="", transparent=False)
+        send(locked=False)
+        ready(len(CHATS) + 1)
+        end = time.monotonic() + 6
+        while part(150, 130, 1, 1) != [(0, 255, 0)]:
+            assert time.monotonic() < end, f"a page with sound stopped: {part(150, 130, 1, 1)}"
+            pump(.1)
+        print("passed: a page with sound and video runs", flush=True)
+
+        # The form is open, which is 560 wide in the middle. The mouse goes to the window, and it goes to the other side.
+        wide = user.GetSystemMetrics(0)
+        shows.update(url=page.as_uri(), chat="kick", transparent=True)
+        send(dict(editing=True))
+        ready(len(CHATS) + 2)
+        pump(.5)
+        chat, bounds = find("Streamerz Chat", None), w.RECT()
+
+        def place_now():
+            rect(chat, c.byref(bounds))
+            return bounds.left, bounds.right
+        first = place_now()
+        assert first[0] < size(20) and first[1] <= (wide - size(560)) // 2, f"the preview is over the form: {first}"
+        assert user.SetCursorPos((first[0] + first[1]) // 2, size(200))
+        end = time.monotonic() + 3
+        while place_now()[0] < (wide + size(560)) // 2:
+            assert time.monotonic() < end, f"the preview stays under the mouse: {place_now()}"
+            pump(.05)
+        assert foreground() == game, "the preview took the keyboard"
+        user.SetCursorPos(wide // 2, user.GetSystemMetrics(1) // 2)
+        send(dict(editing=False))
+        end = time.monotonic() + 3
+        while abs(place_now()[0] - size(32)) > 2:
+            assert time.monotonic() < end, f"it did not come back: {place_now()}"
+            pump(.05)
+        print("passed: the preview stays clear of the form and of the mouse", flush=True)
+    finally:
+        save_pictures()
+        app.close()
+        destroy(behind)
+
+
 def click_page(point, page):
     """The page takes the keyboard with a click, as any window does."""
     assert user.SetCursorPos(point.x, point.y)
@@ -659,16 +778,24 @@ def moves(app):
     return [e["move"] for e in app.events if "move" in e]
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path)
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--only", choices=["chat", "web"])
-    args = parser.parse_args()
-    captures = []
-    if args.out:
-        args.out.mkdir(parents=True, exist_ok=True)
-    user.SetProcessDpiAwarenessContext(c.c_void_p(-4))
+class Both:
+    """What is said, on the screen and in the result."""
+
+    def __init__(self, file):
+        self.file, self.screen = file, sys.stdout
+
+    def write(self, text):
+        self.file.write(text)
+        self.file.flush()
+        return self.screen.write(text)
+
+    def flush(self):
+        self.screen.flush()
+
+
+def on_screen(args, parts):
+    """The checks that need the screen, over a white window of its own."""
+    global game, original
     saved = w.POINT()
     cursor(c.byref(saved))
     # SS_WHITERECT in an unowned, borderless popup on the primary screen.
@@ -692,7 +819,6 @@ if __name__ == "__main__":
             press(True)
             press(False)
             pump(.35)
-            clicks.clear()
         assert foreground() == game, "Windows kept another window in front"
         # The browser lets go of its files a little after it ends.
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
@@ -702,13 +828,53 @@ if __name__ == "__main__":
                        XDG_DATA_HOME=folder, XDG_STATE_HOME=folder)
             env.pop("STREAMERZ_CONFIG", None)
             ideal(user.GetDpiForSystem() / 96)
-            if args.only != "web":
-                test(args.binary.resolve(), env, folder, args.out)
-            if args.only != "chat":
+            for part in parts:
                 focus(game)
                 clicks.clear()
-                web(args.binary.resolve(), env, folder, args.out)
-            print("Done")
+                attempt(part.__name__, lambda: part(args.binary.resolve(), env, folder, args.out))
     finally:
         destroy(game)
         user.SetCursorPos(saved.x, saved.y)
+
+
+failed, captures = [], []
+
+
+def attempt(name, check):
+    """One part that fails says so and lets the others run."""
+    try:
+        check()
+    except Exception:
+        failed.append(name)
+        print(f"FAILED: {name}\n{traceback.format_exc()}", flush=True)
+
+
+def in_app(args):
+    script = Path(__file__).resolve().with_name("windows-floating-app.py")
+    run = sp.run([sys.executable, "-X", "utf8", str(script), str(args.app.resolve()), "--out", str(args.out or "pictures")],
+                 stdout=sp.PIPE, stderr=sp.STDOUT, encoding="utf-8", errors="replace", timeout=240)
+    print(run.stdout, flush=True)
+    assert run.returncode == 0, "see above"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--app", type=Path, help="Streamerz.exe with dev-ui, to make windows in it too")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--only", choices=["chat", "web", "chats", "app"])
+    args = parser.parse_args()
+    result = None
+    if args.out:
+        args.out.mkdir(parents=True, exist_ok=True)
+        result = (args.out / "result.txt").open("w", encoding="utf-8")
+        sys.stdout = Both(result)
+    user.SetProcessDpiAwarenessContext(c.c_void_p(-4))
+    parts = [part for name, part in (("chat", test), ("web", web), ("chats", chats)) if args.only in (None, name)]
+    if parts:
+        attempt("screen", lambda: on_screen(args, parts))
+    if args.app and args.only in (None, "app"):
+        attempt("app", lambda: in_app(args))
+    print("FAILED: " + ", ".join(failed) if failed else "Everything passed")
+    print("Done")
+    sys.exit(bool(failed))

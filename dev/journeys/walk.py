@@ -1,4 +1,5 @@
 """Drive the private seat. The only UI requests here read the last painted frame."""
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import uuid
 from PIL import ImageChops
 
 import harness
-from floating import display, Pointer, stop, wait
+from floating import private_desktop, Pointer, stop, wait
 
 SIZE = (1280, 900)
 # No tray, notification service or accelerated graphics on our isolated desktop.
@@ -22,17 +23,23 @@ HEADLESS = (
 )
 
 
+# Each wtype plugs in a keyboard, and the window has to learn of it first: the time doesn't count as an answer's.
+PLUGGED = ("-s", "120")
+
+
 def different(before, after):
     return ImageChops.difference(before, after).convert("L").point(lambda v: 255 if v > 10 else 0).getbbox()
 
 
 class Walk:
-    def __init__(self, stack, binary, folder, result):
+    def __init__(self, stack, binary, folder, result, desktop="x11"):
         self.stack, self.binary, self.folder, self.result = stack, binary, folder, result
         self.expected = list(HEADLESS)
         self.log = folder / "runtime.log"
-        env = stack.enter_context(display("x11", size="1280x900"))
-        self.desk = Pointer("x11", env, stack, SIZE)
+        env, size, scale, self.ctl = private_desktop(stack, desktop, SIZE)
+        self.desk = Pointer(desktop, env, stack, size, scale)
+        if desktop == "composite":
+            self.desk.composite()
         self.home = Path(env["HOME"])
         self.env = env
         self.obs_port = harness.free_port()
@@ -73,6 +80,38 @@ class Walk:
             window = self.desk.run("xdotool", "search", "--onlyvisible", "--name", "^Streamerz").splitlines()[-1]
             self.desk.run("xdotool", "windowfocus", window.decode())
         time.sleep(.25)
+        if self.desk.wayland:
+            time.sleep(5 if self.ctl else 1)  # The desktop gives the window its place and its size, and Hyprland a notice.
+        if self.ctl:
+            # Its test desktop has windows of a small size. Take the one a person would.
+            for order in ("resize({ x = 1240, y = 820", "move({ x = 148, y = 30"):
+                self.desk.run("hyprctl", "dispatch", f"hl.dsp.window.{order}, relative = false }})")
+            time.sleep(1)
+
+    def offset(self):
+        """A program isn't told where it is on Wayland, and GPUI makes a place up. The desktop knows."""
+        if not self.desk.wayland:
+            return 0, 0
+        at = (0, 0)  # Sway gives it all of the screen.
+        if self.ctl:
+            at = wait(lambda: next((c for c in self.ctl("clients") if "Streamerz" in c["title"]), None))["at"]
+        origin = re.search(r"at (-?[.0-9]+),(-?[.0-9]+)", self.ui("windows"))
+        return tuple(x - float(y) for x, y in zip(at, origin.groups()))
+
+    def keys(self, *keys):
+        if self.desk.wayland:
+            cmd = ["wtype", *PLUGGED, *[part for key in keys for part in ("-k", key, "-s", "40")]]
+            sp.Popen(cmd, env=self.desk.env)
+        else:
+            self.desk.run("xdotool", "key", *keys)
+
+    def press(self, button=1):
+        if self.desk.wayland:
+            assert button == 1
+            self.desk.hand("down")
+            self.desk.hand("up")
+        else:
+            self.desk.run("xdotool", "click", "--delay", "0", str(button))
 
     def ask(self, request, **params):
         answer = self.ws.ask(dict(request=request, id="journey", **params))
@@ -100,8 +139,8 @@ class Walk:
             rows = [e for e in self.entries(label) if e["label"] == label and e["enabled"]
                     and (not role or role in e["role"])]
             if rows and -len(rows) <= index < len(rows):
-                e = rows[index]
-                return round(e["x"] + e["w"]/2), round(e["y"] + e["h"]/2)
+                e, offset = rows[index], self.offset()
+                return round(offset[0] + e["x"] + e["w"]/2), round(offset[1] + e["y"] + e["h"]/2)
         try:
             return wait(find, 4)
         except TimeoutError:
@@ -138,13 +177,14 @@ class Walk:
         self.begin(action, expected)
         self.check(until, seconds)
 
-    def respond(self, action):
+    def respond(self, action, typed=False):
+        lag = int(PLUGGED[1]) / 1000 if typed and self.desk.wayland else 0
         before = self.desk.look()
         start = time.monotonic()
         action()
         while True:
             frame = self.desk.look()
-            elapsed = time.monotonic() - start
+            elapsed = max(0, time.monotonic() - start - lag)
             if different(before, frame):
                 self.step["ms"] = f"First change {round(1000*elapsed)} ms"
                 if elapsed > .2:
@@ -158,11 +198,11 @@ class Walk:
     def click(self, label, expected, until, *, index=0, role=None, action=None, button=1, seconds=6):
         self.begin(action or f"Click {label}", expected)
         x, y = self.at(label, index, role) if isinstance(label, str) else label
-        if not (0 <= x < SIZE[0] and 0 <= y < SIZE[1]):
+        if not (0 <= x < self.desk.size[0] and 0 <= y < self.desk.size[1]):
             raise RuntimeError(f"{label} is outside the screen")
         self.desk.hand("to", x, y)
         time.sleep(.25)  # The hover is drawn first, so only the click is measured.
-        self.respond(lambda: self.desk.run("xdotool", "click", "--delay", "0", str(button)))
+        self.respond(lambda: self.press(button))
         self.check(until, seconds)
 
     def drag(self, start, end, expected, until=None, *, action, seconds=6):
@@ -171,11 +211,11 @@ class Walk:
         self.desk.hand("to", *start)
         time.sleep(.25)
         self.desk.hand("down")
-        middle = [round(a + (b - a) / 2) for a, b in zip(start, end)]
 
         def move():
-            for x, y in (middle, end):
-                self.desk.hand("to", x, y)
+            # By steps, as a mouse: Hyprland tells no movement for a jump to a place.
+            for _ in range(4):
+                self.desk.hand("by", *[(b - a) / 4 for a, b in zip(start, end)])
                 time.sleep(.02)
         self.respond(move)
         self.desk.hand("up")
@@ -187,11 +227,15 @@ class Walk:
         self.desk.hand("down")
         self.desk.hand("up")
         time.sleep(.08)
-        self.desk.run("xdotool", "key", "ctrl+a")
+        if self.desk.wayland:
+            self.desk.run("wtype", *PLUGGED, "-M", "ctrl", "-k", "a", "-m", "ctrl")
+        else:
+            self.keys("ctrl+a")
         time.sleep(.35)  # Let the selection be drawn, so only the typing is measured.
         # The first letter is the one to answer: look while the rest is still being typed.
         typing = []
-        self.respond(lambda: typing.append(sp.Popen(["xdotool", "type", "--delay", "3", value], env=self.desk.env)))
+        cmd = ["wtype", *PLUGGED, "-d", "3", value] if self.desk.wayland else ["xdotool", "type", "--delay", "3", value]
+        self.respond(lambda: typing.append(sp.Popen(cmd, env=self.desk.env)), typed=True)
         if typing[0].wait(8):
             raise RuntimeError("xdotool could not type")
         self.check(None)
@@ -200,7 +244,7 @@ class Walk:
         self.begin("Click Quit", "Streamerz and its windows disappear. No process stays behind.")
         self.desk.hand("to", *self.at("Quit"))
         time.sleep(.1)
-        self.respond(lambda: self.desk.run("xdotool", "mousedown", "1", "mouseup", "1"))
+        self.respond(self.press)
         if self.app.wait(6):
             self.fail("Abnormal exit")
         time.sleep(.3)
@@ -216,7 +260,8 @@ class Walk:
         left = [line.split(None, 2)[2] for line in left if line.split()[:1] == [str(self.app.pid)] and line.split()[1][0] != "Z"]
         if left:
             self.fail("Process left after exit: " + ", ".join(left))
-            os.killpg(self.app.pid, signal.SIGKILL)
+            with suppress(ProcessLookupError):
+                os.killpg(self.app.pid, signal.SIGKILL)
         for crash in self.home.rglob("crash-*.txt"):
             (self.folder / crash.name).write_bytes(crash.read_bytes())
             self.fail("Crash report found")

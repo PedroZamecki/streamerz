@@ -710,7 +710,10 @@ Edit JSON are at the title. At a narrow size the head is above the settings, and
   partly inside its clip); run it in Portuguese too (`--locale pt_BR`), whose words are the longest.
 - Show failures as a `StreamerzError` (`docs/ERRORS.md`): a title, what happened and what to try, never a
   bare string. What a page's action failed with is a red notification (`controls::notice::raise`); it never
-  pushes the page down with a card. Only a form or dialog keeps its error inline (`notice::error`), next to
+  pushes the page down with a card. What a person typed is never "Unexpected error": a refused save says which field and
+  what to enter (`"Address: Enter the address of a page, like https://example.com."`), and a form shows it at that field.
+  A form or question about a floating window keeps a `form::Preview`, which moves that window out of its way.
+  Only a form or dialog keeps its error inline (`notice::error`), next to
   what was typed.
 - Exercise the main task, cancellation and validation by hand. Add a regression test for each bug fixed,
   or a smoke step when a unit test is not suitable. Run `dev/ui-smoke.py` before closing the version.
