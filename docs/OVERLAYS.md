@@ -66,6 +66,11 @@ Of the examples, Subathon, Top gifters, Poll, Prize wheel and Buttons dock come 
 
 ## Work on a page
 
+OBS and the editor show the first drawing together with its settings, fonts, pictures and chat history.
+If your page draws after an asynchronous read, call `streamerz.waitFor(draw())` as it starts, where
+`draw` returns a promise. The page stays transparent until it is ready, for at most four seconds.
+`await streamerz.ready` waits for that moment. A page with no listeners still opens no connection.
+
 **Open folder** shows the overlay's files. Edit them with any editor: when a file is saved, the open
 pages of that overlay load again by themselves, in OBS and in a browser, so there is nothing to refresh.
 The folder is watched by the system only while one of its pages is open.

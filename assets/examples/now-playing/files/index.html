@@ -168,6 +168,10 @@ function readCover(url) {
       }
     } catch (e) { /* The picture can't be read: the setting's colour stays. */ }
   };
+  streamerz.waitFor(new Promise(done => {
+    img.addEventListener("load", done, { once: true });
+    img.onerror = done;
+  }));
   img.src = url;
 }
 

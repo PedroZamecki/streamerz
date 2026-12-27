@@ -608,7 +608,7 @@ pub(crate) async fn run(
             probe_id = next;
             probed = context;
             let request = json!({"id":next,"sessionId":session,"method":"Runtime.callFunctionOn",
-                "params":{"executionContextId":id,"returnByValue":true,"functionDeclaration":"function () { return typeof window.__streamerzPreviewTest === 'function'; }"}});
+                "params":{"executionContextId":id,"returnByValue":true,"awaitPromise":true,"functionDeclaration":"async function () { await window.streamerz?.ready; return typeof window.__streamerzPreviewTest === 'function'; }"}});
             ws.send(Message::text(request.to_string()))
                 .await
                 .map_err(|e| format!("the browser went away: {e}"))?;

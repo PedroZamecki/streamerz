@@ -33,10 +33,12 @@ for (let i = 0; i < 50 && !targets; i++) {
 async function tab() {
   const t = await (await fetch(`http://127.0.0.1:${CDP}/json/new?about:blank`, { method: "PUT" })).json();
   const ws = new WebSocket(t.webSocketDebuggerUrl);
+  let paused;
   await new Promise(r => ws.onopen = r);
   let k = 0; const w = {}; const errors = [];
   ws.onmessage = m => {
     const d = JSON.parse(m.data);
+    if (d.method === "Fetch.requestPaused") paused?.(d.params.requestId);
     if (d.id && w[d.id]) { w[d.id](d); delete w[d.id]; }
     if (d.method === "Runtime.exceptionThrown") errors.push(d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text);
     if (d.method === "Runtime.consoleAPICalled" && d.params.type === "error") errors.push(d.params.args.map(a => a.value ?? a.description).join(" "));
@@ -52,7 +54,35 @@ async function tab() {
     return false;
   };
   const shot = async file => (await sleep(400), writeFileSync(file, Buffer.from((await cmd("Page.captureScreenshot")).result.data, "base64")));
-  return { cmd, js, until, shot, errors, close: async () => { await fetch(`http://127.0.0.1:${CDP}/json/close/` + t.id); ws.close(); } };
+  return { cmd, js, until, shot, errors, request: () => new Promise(resolve => { paused = resolve; }), close: async () => { await fetch(`http://127.0.0.1:${CDP}/json/close/` + t.id); ws.close(); } };
+}
+
+// Hold an image across the first paint, including on the editor's draft page.
+async function loading(url) {
+  for (const mode of ["success", "failure", "timeout"]) {
+    const t = await tab();
+    try {
+      await t.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `
+        document.addEventListener("DOMContentLoaded", () => {
+          document.body.style.background = "black";
+          const img = document.createElement("img");
+          img.src = "/overlays/-/brands/twitch.svg?delay";
+          document.body.append(img);
+        });` });
+      await t.cmd("Fetch.enable", { patterns: [{ urlPattern: "*twitch.svg?delay" }] });
+      const paused = t.request();
+      await t.cmd("Page.navigate", { url: url + (mode === "failure" ? "?preview=1" : "") });
+      const requestId = await Promise.race([paused, sleep(5000)]);
+      check(!!requestId, "the delayed picture is requested");
+      if (!requestId) continue;
+      const opacity = "getComputedStyle(document.documentElement).opacity";
+      check(await t.js(opacity) === "0", mode + ": transparent while the picture is missing");
+      if (mode === "success") await t.cmd("Fetch.continueRequest", { requestId });
+      if (mode === "failure") await t.cmd("Fetch.failRequest", { requestId, errorReason: "Failed" });
+      check(await t.until(opacity + " === '1'", mode === "timeout" ? 6000 : 3000), mode + ": the page appears");
+      if (mode === "success") check(await t.js("document.images[0].naturalWidth > 0"), "the picture has loaded");
+    } finally { await t.close(); }
+  }
 }
 
 const view = async () => (await ask({ request: "StreamerzCoreView", domain: "overlays" })).tables[0].rows;
@@ -72,6 +102,7 @@ async function open(group, w = 640, h = 260, file = "") {
   await t.cmd("Emulation.setDefaultBackgroundColorOverride", { color: { r: 70, g: 80, b: 100, a: 255 } });
   await t.cmd("Page.navigate", { url: row.cells[5] });
   check(await t.until("!!window.streamerz"), `${group} opens with the script`);
+  check(await t.until("window.streamerz?.ready?.then(() => true)", 6000), group + " is ready");
   // Its feed is open once Streamerz counts the page as in use.
   let used = false;
   for (let i = 0; i < 50 && !used; i++) {
@@ -663,6 +694,8 @@ try {
   const test = async (t, times = 1) => {
     for (let i = 0; i < times; i++) check((await act("test", t.id)).status === "ok", `Test is sent to ${t.group}`);
   };
+
+  if (PART !== "sets") await loading(rows.find(r => r.cells[1] === "Clock").cells[5]);
 
   // Clock: settings only.
   await values("Clock", { seconds: false, label: "" });

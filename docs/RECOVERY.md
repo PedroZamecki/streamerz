@@ -43,6 +43,7 @@ happens twice?
 
 | Part | What goes wrong | What happens |
 |---|---|---|
+| Overlay startup | the feed, a drawing, a font or a picture fails or stalls | failed assets release their wait, the page shows what it has after four seconds and the feed keeps reconnecting |
 | Twitch, YouTube, Kick, TikTok | the connection drops or goes quiet, no network at start | connects again with growing waits; chat history fills the gap where the platform has it |
 | Twitch events | asking for one fails: no answer, "slow down", a problem at Twitch | told once and asked again with growing waits while the session lasts; the bot's session is opened again |
 | Twitch follows | follows while it was disconnected | read from the follower list after connecting again, up to an hour back, each told once |

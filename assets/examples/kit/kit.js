@@ -324,6 +324,6 @@ function chat(theme) {
 // One bad picture or setting must not leave the page empty without a word.
 async function set(theme) {
   const run = { background: () => theme.background(), starting: hero, brb: hero, ending: hero, frame, corner: frame, labels, alerts, chat, ...theme.pages };
-  try { await run[page](theme); }
+  try { await streamerz.waitFor(run[page](theme)); }
   catch (e) { streamerz.log(page + ": " + e.message); throw e; }
 }

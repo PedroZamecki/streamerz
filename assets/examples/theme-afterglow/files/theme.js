@@ -270,4 +270,4 @@ function chat() {
   }});
 }
 
-({ background, starting: screen, ending: screen, brb: screen, frame, corner: frame, labels, alerts, chat })[page]();
+streamerz.waitFor(({ background, starting: screen, ending: screen, brb: screen, frame, corner: frame, labels, alerts, chat })[page]());
