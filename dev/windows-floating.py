@@ -60,7 +60,8 @@ style = api(user, "GetWindowLongPtrW", ptr, handle, c.c_int)
 affinity = api(user, "GetWindowDisplayAffinity", w.BOOL, handle, c.POINTER(w.DWORD))
 cursor = api(user, "GetCursorPos", w.BOOL, c.POINTER(w.POINT))
 capture = api(user, "GetCapture", handle)
-visible = api(user, "IsWindowVisible", w.BOOL, handle)
+is_visible = api(user, "IsWindowVisible", w.BOOL, handle)
+attribute = api(c.WinDLL("dwmapi"), "DwmGetWindowAttribute", c.c_long, handle, w.DWORD, c.POINTER(w.DWORD), w.DWORD)
 place = api(user, "SetWindowPos", w.BOOL, handle, handle, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT)
 rect = api(user, "GetWindowRect", w.BOOL, handle, c.POINTER(w.RECT))
 find = api(user, "FindWindowW", handle, w.LPCWSTR, w.LPCWSTR)
@@ -92,6 +93,12 @@ def scene_proc(hwnd, message, key, data):
     if message == 0x201:
         clicks.append(hwnd)
     return call(original, hwnd, message, key, data)
+
+
+def visible(hwnd):
+    """Windows calls one visible that it doesn't draw, such as those of another virtual desktop."""
+    cloaked = w.DWORD()
+    return is_visible(hwnd) and (attribute(hwnd, 14, c.byref(cloaked), 4) or not cloaked.value)  # DWMWA_CLOAKED
 
 
 def pump(duration):
