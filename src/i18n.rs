@@ -67,7 +67,18 @@ fn name(i: usize) -> &'static str {
 }
 
 /// The language in use (an index of `LOCALES`).
+#[cfg(not(test))]
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+// Tests run side by side: one that changes the language must not change the words another compares.
+#[cfg(test)]
+thread_local!(static ACTIVE: AtomicUsize = const { AtomicUsize::new(0) });
+
+fn in_use() -> usize {
+    #[cfg(test)]
+    return ACTIVE.with(|active| active.load(Ordering::Relaxed));
+    #[cfg(not(test))]
+    ACTIVE.load(Ordering::Relaxed)
+}
 
 fn catalog(i: usize) -> &'static Catalog {
     &LOCALES[i]
@@ -81,6 +92,9 @@ pub fn set(code: &str) {
     } else {
         LOCALES.iter().position(|l| l.code == code).unwrap_or(0)
     };
+    #[cfg(test)]
+    ACTIVE.with(|active| active.store(i, Ordering::Relaxed));
+    #[cfg(not(test))]
     ACTIVE.store(i, Ordering::Relaxed);
 }
 
@@ -141,7 +155,7 @@ pub fn all() -> impl Iterator<Item = (&'static str, &'static str)> {
 
 /// The code of the language in use (`en_US`, `pt_BR`).
 pub fn active() -> &'static str {
-    LOCALES[ACTIVE.load(Ordering::Relaxed)].code
+    LOCALES[in_use()].code
 }
 
 /// The text of `key` in the language in use.
@@ -154,7 +168,7 @@ pub fn tr(key: &'static str) -> &'static str {
 pub fn lookup(key: &str) -> Option<&'static str> {
     let at = place(key)?;
     let texts = |i: usize| catalog(i).texts.get(at);
-    texts(ACTIVE.load(Ordering::Relaxed)).or_else(|| texts(0))
+    texts(in_use()).or_else(|| texts(0))
 }
 
 /// All translations of a key, for reading a cached label written under a different locale.
@@ -328,11 +342,13 @@ mod tests {
     #[test]
     fn unknown_things_fall_back() {
         set("pt_BR");
-        assert_eq!(LOCALES[ACTIVE.load(Ordering::Relaxed)].code, "pt_BR");
+        assert_eq!(active(), "pt_BR");
         assert_eq!(tr("tray.quit"), "Encerrar");
+        // Only in this test: the others keep theirs.
+        assert_eq!(std::thread::spawn(active).join().unwrap(), DEFAULT);
 
         set("xx_XX");
-        assert_eq!(ACTIVE.load(Ordering::Relaxed), 0);
+        assert_eq!(in_use(), 0);
         assert_eq!(tr("tray.quit"), "Quit");
         assert_eq!(tr("no.such.key"), "no.such.key");
         assert_eq!(all().next(), Some((DEFAULT, "English (United States)")));

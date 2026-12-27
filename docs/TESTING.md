@@ -613,6 +613,20 @@ The same code on Windows 11 with a Ryzen 5 5500U, at `97d44b9a`:
 | Release packaging at `6e8ceb08`: 196 scenarios, `crash.py`, the .deb, .rpm, Arch package, Flatpak and plain program | Passed, opened and looked at |
 | Not run | The AppImage (its tool wants a third download), signing, live accounts, GitHub-only checks |
 
+### After the first run on GitHub (1.17.0)
+
+`cargo audit` failed on a notice from the day before (RUSTSEC-2026-0724, zbus), and one test on Windows failed because
+another changed the language while it ran. Both are fixed: the notice by its fix in `patches/zbus`, the test by giving
+each test a language of its own.
+
+| Command | Result |
+|---|---|
+| A message with a newer flag to a running release build, on a private D-Bus | Before: it never answered on D-Bus again. After: it answers that message and the next |
+| `cargo audit` | No vulnerabilities |
+| `check.py --windows` | 21 steps passed |
+| 196 scenarios on the release build, `crash.py` | Passed |
+| `hidden.py`, before and after | The same: 8 to 9 MB alone, 15.6 to 15.8 MB with OBS (the swap was full), 0.00% idle |
+
 ## Desktop journeys, 2026-12-26
 
 Run `cargo build --profile fast --features dev-ui` and

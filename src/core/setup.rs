@@ -1352,7 +1352,6 @@ mod tests {
     fn the_review_names_every_file_and_the_guide_switch_changes_the_plan() {
         use crate::agents::Planned;
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::i18n::set("en_US");
         let url = "ws://127.0.0.1:8080/";
         let command = "/opt/Streamerz/Streamerz";
         let plan = vec![

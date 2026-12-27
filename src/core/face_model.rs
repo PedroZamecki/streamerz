@@ -594,7 +594,6 @@ pub mod tests {
 
     #[test]
     fn a_model_of_any_size_ends_up_ten_centimetres_around_its_middle() {
-        crate::i18n::set("en_US");
         for sides in [[1500., 300., 600.], [0.02, 0.004, 0.008]] {
             let model = tidy(&a_box(sides, |_| {})).unwrap();
             for (got, want) in model.size.iter().zip([10., 2., 4.]) {
@@ -640,7 +639,6 @@ pub mod tests {
 
     #[test]
     fn what_can_not_be_drawn_says_why() {
-        crate::i18n::set("en_US");
         let why = |change: fn(&mut Value)| tidy(&a_box([1.; 3], change)).err().unwrap();
         assert_eq!(
             why(|root| root["extensionsRequired"] = json!(["KHR_draco_mesh_compression"])),
@@ -700,7 +698,6 @@ pub mod tests {
 
     #[test]
     fn of_too_many_large_pictures_the_colours_stay() {
-        crate::i18n::set("en_US");
         // As exports have it: 2048 by 2048 for each thing a surface can do.
         let model = |materials: usize| {
             let mut bytes = a_box([1.; 3], |root| {
