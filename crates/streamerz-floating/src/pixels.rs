@@ -91,18 +91,36 @@ impl Canvas {
     }
     /// The same for the line `y` of `area`, which must be inside.
     fn span(&mut self, area: Area, y: i32, [b, g, r]: Ink, alpha: u32) {
-        let alpha = alpha.min(255) as u16;
-        let fresh = [b, g, r, 255].map(|c| u16::from(c) * alpha);
+        if alpha == 0 {
+            return;
+        }
         let line = self.at(area, y);
+        if alpha >= 255 {
+            self.px[line].as_chunks_mut::<4>().0.fill([b, g, r, 255]);
+            return;
+        }
+        let alpha = alpha as u16;
+        let fresh = [b, g, r, 255].map(|c| u16::from(c) * alpha);
+        let inv = 255 - alpha;
         for under in self.px[line].as_chunks_mut::<4>().0 {
             for n in 0..4 {
-                under[n] = part(fresh[n] + u16::from(under[n]) * (255 - alpha)) as u8;
+                under[n] = part(fresh[n] + u16::from(under[n]) * inv) as u8;
             }
         }
     }
     /// `area` filled with `ink`, its corners `round`. With `line` only that wide an edge of it.
     pub fn fill(&mut self, area: Area, round: f32, ink: Ink, alpha: u32, line: Option<f32>) {
+        let seen = area.meet(self.area());
+        if alpha == 0 || seen.is_empty() {
+            return;
+        }
         let round = round.min(area.w as f32 / 2.).min(area.h as f32 / 2.).max(0.);
+        if round == 0. && line.is_none() {
+            for y in seen.y..seen.y + seen.h {
+                self.span(seen, y, ink, alpha);
+            }
+            return;
+        }
         // How much of a pixel is inside a box `inset` smaller.
         let inside = |x: i32, y: i32, inset: f32| {
             let near = |at: i32, long: i32| {
@@ -113,7 +131,6 @@ impl Canvas {
             let far = if dx > 0. && dy > 0. { dx.hypot(dy) } else { dx.max(dy) };
             (round - inset - far + 0.5).clamp(0., 1.)
         };
-        let seen = area.meet(self.area());
         let edge = line.unwrap_or(0.).max(round).ceil() as i32 + 1;
         for y in seen.y..seen.y + seen.h {
             let (ly, middle) = (y - area.y, y - area.y >= edge && y - area.y < area.h - edge);
@@ -141,35 +158,69 @@ impl Canvas {
     }
     /// Another canvas's `from` over this one at `x`, `y`, `level` out of 255 of it.
     pub fn over(&mut self, other: &Canvas, from: Area, x: i32, y: i32, level: u32) {
+        if level == 0 {
+            return;
+        }
         let from = from.meet(other.area());
         let to = Area::new(x, y, from.w, from.h).meet(self.area());
+        if to.is_empty() {
+            return;
+        }
         let level = level.min(255) as u16;
         for line in 0..to.h {
             let source = Area::new(from.x + to.x - x, 0, to.w, 1);
             let source = &other.px[other.at(source, from.y + to.y - y + line)];
             let target = self.at(to, to.y + line);
-            for (over, under) in (source.as_chunks::<4>().0.iter()).zip(self.px[target].as_chunks_mut::<4>().0) {
-                let alpha = part(u16::from(over[3]) * level);
-                for n in 0..4 {
-                    let fresh = part(u16::from(over[n]) * level);
-                    under[n] = (fresh + part(u16::from(under[n]) * (255 - alpha))).min(255) as u8;
+            if level == 255 {
+                for (over, under) in source
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(self.px[target].as_chunks_mut::<4>().0)
+                {
+                    let inv = 255 - u16::from(over[3]);
+                    for n in 0..4 {
+                        under[n] = (u16::from(over[n]) + part(u16::from(under[n]) * inv)).min(255) as u8;
+                    }
+                }
+            } else {
+                for (over, under) in source
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(self.px[target].as_chunks_mut::<4>().0)
+                {
+                    let inv = 255 - part(u16::from(over[3]) * level);
+                    for n in 0..4 {
+                        let fresh = part(u16::from(over[n]) * level);
+                        under[n] = (fresh + part(u16::from(under[n]) * inv)).min(255) as u8;
+                    }
                 }
             }
         }
     }
     /// Another canvas's `from` in place of what is there: what nothing is under costs less this way.
     pub fn put(&mut self, other: &Canvas, from: Area, x: i32, y: i32, level: u32) {
-        if level < 255 {
-            self.clear(Area::new(x, y, from.w, from.h));
-            return self.over(other, from, x, y, level);
-        }
         let from = from.meet(other.area());
         let to = Area::new(x, y, from.w, from.h).meet(self.area());
+        if to.is_empty() {
+            return;
+        }
+        if level == 0 {
+            return self.clear(to);
+        }
+        let level = level.min(255) as u16;
         for line in 0..to.h {
             let source = Area::new(from.x + to.x - x, 0, to.w, 1);
             let source = other.at(source, from.y + to.y - y + line);
             let target = self.at(to, to.y + line);
-            self.px[target].copy_from_slice(&other.px[source]);
+            if level == 255 {
+                self.px[target].copy_from_slice(&other.px[source]);
+            } else {
+                for (&over, under) in other.px[source].iter().zip(&mut self.px[target]) {
+                    *under = part(u16::from(over) * level) as u8;
+                }
+            }
         }
     }
     /// Copies `area` into a picture of the same size (a window's memory) with `stride` bytes a line.
