@@ -117,6 +117,7 @@ struct Meter {
 pub(super) struct Levels {
     memory: Memory,
     meters: Vec<Meter>,
+    raw: Vec<u8>,
     want: u64,
     beat: (u64, Instant),
     read: Instant,
@@ -148,10 +149,12 @@ impl Levels {
                 shown: [0; 4],
             })
             .collect();
+        let raw = vec![0; meters.len() * METER];
         let magic = memory.read(0, &mut head) && head[..4] == LEVELS.to_ne_bytes();
         (magic && head[4..] == (meters.len() as u32).to_ne_bytes()).then_some(Self {
             memory,
             meters,
+            raw,
             want: 0,
             beat: (0, now),
             read: now,
@@ -167,10 +170,9 @@ impl Levels {
         self.read = now;
         self.want += 1;
         let mut beat = [0; 8];
-        let mut all = vec![0; self.meters.len() * METER];
         if !self.memory.write(WANT, self.want)
             || !self.memory.read(SEQ, &mut beat)
-            || !self.memory.read(PIXELS as u64, &mut all)
+            || !self.memory.read(PIXELS as u64, &mut self.raw)
         {
             return None;
         }
@@ -180,7 +182,8 @@ impl Levels {
         } else if now - self.beat.1 > GONE {
             return None;
         }
-        let word = |at: usize| [all[at], all[at + 1], all[at + 2], all[at + 3]];
+        let raw = &self.raw;
+        let word = |at: usize| [raw[at], raw[at + 1], raw[at + 2], raw[at + 3]];
         let changed = self.meters.iter_mut().enumerate().filter_map(|(i, meter)| {
             let seq = u32::from_ne_bytes(word(i * METER));
             if seq != meter.seq {
@@ -440,7 +443,7 @@ impl Feed {
     }
 
     /// How long until it is looked at again. Nobody sees its pictures: not often.
-    fn pace(&self) -> Duration {
+    pub(super) fn pace(&self) -> Duration {
         if self.owed && self.at.elapsed() > SILENT {
             HIDDEN
         } else {

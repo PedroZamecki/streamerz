@@ -61,7 +61,7 @@ impl Sections {
         if self.studio.activation.is_none() {
             self.studio.activation = Some(cx.observe_window_activation(window, |s, w, cx| {
                 if !w.is_window_active() {
-                    if let Some(m) = s.studio.mirror.as_mut() {
+                    if let Some(m) = s.studio.mirror.as_mut().filter(|m| m.on || m.feed.is_some()) {
                         m.stop(false, cx);
                         cx.notify();
                     }
@@ -70,6 +70,9 @@ impl Sections {
             cx.on_release(|s, cx| {
                 if let Some(m) = s.studio.mirror.as_mut() {
                     m.stop(false, cx);
+                }
+                if let Some(maker) = s.studio.maker.take() {
+                    maker.release(cx);
                 }
             })
             .detach();
@@ -208,7 +211,7 @@ impl Sections {
             }
             cx.notify();
         }
-        Some(feed.every)
+        Some(feed.pace())
     }
 
     fn camera_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

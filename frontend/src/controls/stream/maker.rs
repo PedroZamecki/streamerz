@@ -28,6 +28,12 @@ pub(super) struct Maker {
     problem: Option<StreamerzError>,
 }
 
+impl Maker {
+    pub(super) fn release(self, cx: &mut App) {
+        moving::let_go(self.image.into_iter().collect(), cx);
+    }
+}
+
 fn pose_form() -> Value {
     let slider = |key: &str, label: &str, most: i32| json!({"key": key, "label": label, "value": 0, "widget": {"kind": "slider", "min": -most, "max": most, "step": 1, "suffix": "°"}});
     json!({"inline": true, "json": false, "fields": [slider("turn", tr("face.make.look_side"), 45), slider("tilt", tr("face.make.look_up"), 30)]})
@@ -118,8 +124,9 @@ impl Sections {
 
     fn drop_maker(&mut self, cx: &mut Context<Self>) {
         if let Some(maker) = self.studio.maker.take() {
-            moving::let_go(maker.image.into_iter().collect(), cx);
-            if maker.camera {
+            let camera = maker.camera;
+            maker.release(cx);
+            if camera {
                 self.stop_camera(cx);
             }
         }
@@ -532,24 +539,28 @@ impl Sections {
         } else {
             self.head(side, cx)
         };
-        let mut views = vec![];
-        for (id, label, icon, on) in [
-            ("make:head", "face.make.head", "scan-face", !camera),
-            ("make:camera", "face.make.camera", "camera", camera),
-        ] {
-            views.push(json!({"id": id, "label": tr(label), "icon": icon, "keepLabel": true, "enabled": !on}));
-        }
         let hint = match () {
             _ if camera => tr("face.privacy"),
             _ if model["moves"] == true => tr("face.make.drag"),
             _ => "",
         };
         let can_try = self.model["sections"][0]["mirror"].is_object();
-        let views = self.control(
-            &json!({"control": {"type": "buttons", "buttons": views}}),
-            "maker-view",
-            cx,
-        );
+        let views = can_try.then(|| {
+            let views: Vec<Value> = [
+                ("make:head", "face.make.head", "scan-face", !camera),
+                ("make:camera", "face.make.camera", "camera", camera),
+            ]
+            .into_iter()
+            .map(|(id, label, icon, on)| {
+                json!({"id": id, "label": tr(label), "icon": icon, "keepLabel": true, "enabled": !on})
+            })
+            .collect();
+            self.control(
+                &json!({"control": {"type": "buttons", "buttons": views}}),
+                "maker-view",
+                cx,
+            )
+        });
         let left = div()
             .flex_none()
             .w(px(across))
@@ -557,7 +568,7 @@ impl Sections {
             .flex_col()
             .items_center()
             .gap(px(SPACE_SM))
-            .when(can_try, |left| left.child(views))
+            .children(views)
             .child(picture)
             .when(!hint.is_empty(), |left| {
                 left.child(notice::note(hint, cx).text_center())
