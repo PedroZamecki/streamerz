@@ -360,7 +360,7 @@ class FakeObsState:
             monitor="OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT",
         )
         self._add_input("Game Capture", "game_capture", {"capture_mode": "any_fullscreen"})
-        self._add_input("Camera", "v4l2_input", {"device_id": "drawn:dark", "width": 1280, "height": 720})
+        self._add_input("Camera", "v4l2_input", {"device_id": "drawn:dark", "video_device_id": "drawn:dark", "width": 1280, "height": 720})
         self._add_input(
             "Overlay Clock",
             "browser_source",

@@ -4,10 +4,12 @@ what the page says when OBS closes and comes back. No camera, no real OBS, and n
 
     DISPLAY=:99 python3 -P dev/face-page.py [target/fast/Streamerz] [--out FOLDER] [--locale pt_BR] [--theme light] [--camera]
 
-With --camera it only looks at the settings of the camera. That also works while an OBS is open on this computer, which
-the installation of the add-on rightly refuses.
+With --camera it only looks at the settings of the camera, and with --no-install the add-on is there from the start. Both
+also work while an OBS is open on this computer, which the installation rightly refuses.
 
-It needs a hidden display and a build with `cargo build --profile fast --features dev-ui`.
+It needs a hidden display and a build with `cargo build --profile fast --features dev-ui`. On Windows it runs as it is
+(`python -X utf8 dev/face-page.py Streamerz.exe`), through the window's own input, and leaves the installation out: the
+add-on would go in the folder all of the computer's OBS share.
 """
 import argparse
 import json
@@ -20,10 +22,12 @@ import time
 import uuid
 from pathlib import Path
 
+WINDOWS = os.name == "nt"
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "dev"))
 import harness  # noqa: E402
-from journeys.face import BUILD  # noqa: E402
+if not WINDOWS:
+    from journeys.face import BUILD  # noqa: E402
 
 CONNECTION = "c0000000-0000-4000-8000-000000000001"
 
@@ -35,6 +39,7 @@ def main():
     parser.add_argument("--locale", default="en_US")
     parser.add_argument("--theme", choices=("dark", "light"), default="dark")
     parser.add_argument("--camera", action="store_true")
+    parser.add_argument("--no-install", action="store_true", default=WINDOWS)
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -42,7 +47,7 @@ def main():
     port, obs_port = harness.free_port(), harness.free_port()
     harness.PORT = port
     name = "Streamerz face test " + uuid.uuid4().hex
-    with tempfile.TemporaryDirectory(prefix="streamerz-face-") as folder:
+    with tempfile.TemporaryDirectory(prefix="streamerz-face-", ignore_cleanup_errors=WINDOWS) as folder:
         config = Path(folder) / "streamerz"
         config.mkdir()
         (config / "fixture.json").write_text(json.dumps({
@@ -53,22 +58,25 @@ def main():
         # An OBS folder of its own, so the add-on can be put somewhere.
         (Path(folder) / "obs-studio/basic").mkdir(parents=True)
         (Path(folder) / "obs-studio/global.ini").write_text(f"[General]\nLastVersion={32 << 24}\n")
-        binary = Path(shutil.copy2(args.binary, Path(folder) / "Streamerz"))
+        binary = Path(shutil.copy2(args.binary, Path(folder) / ("Streamerz.exe" if WINDOWS else "Streamerz")))
         env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":99"), HOME=folder, XDG_CONFIG_HOME=folder, XDG_CACHE_HOME=f"{folder}/cache",
                    XDG_DATA_HOME=f"{folder}/data", STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(port))
         env.pop("WAYLAND_DISPLAY", None)
+        if WINDOWS:
+            env.update(APPDATA=folder, LOCALAPPDATA=folder, TEMP=folder, TMP=folder)
         # Putting it in place is what is looked at here, not building it: that needs the add-on's repository beside this one.
-        addon = Path(folder) / "streamerz-obs"
-        (addon / "scripts").mkdir(parents=True)
-        (addon / "CMakeLists.txt").touch()
-        (addon / "scripts/build-face.py").write_text(BUILD)
+        if not WINDOWS:
+            addon = Path(folder) / "streamerz-obs"
+            (addon / "scripts").mkdir(parents=True)
+            (addon / "CMakeLists.txt").touch()
+            (addon / "scripts/build-face.py").write_text(BUILD)
         env["STREAMERZ_ADDONS"] = folder
 
         def obs(plugins="all"):
             return subprocess.Popen([sys.executable, "-P", str(ROOT / "dev/fake_obs.py"), "--port", str(obs_port), "--plugins", plugins],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        fake = obs("all" if args.camera else "source-clone")
+        fake = obs("all" if args.camera or args.no_install else "source-clone")
         with (out / "runtime.log").open("w") as log:
             app = subprocess.Popen([str(binary), "--config", str(config / "fixture.json")], env=env, stdout=log, stderr=log)
         try:
@@ -164,28 +172,34 @@ def main():
                       and not shown(text["face.speed.keep"]) and shown(text["face.speed.check"]))
                 shot("camera-kept")
 
+            def install():
+                nonlocal fake
+                # Put the add-on in place the way a person does, and see that it is really there.
+                click(text["addons.install"], "Button")
+                until("it asks first", lambda: shown(text["dialogs.cancel"]))
+                shot("install-asks")
+                # The page has an Install of its own under the question: this one is beside Cancel.
+                answer = until("Install is beside Cancel", lambda: next(
+                    (e for c in shown(text["dialogs.cancel"]) for e in shown(text["addons.install"]) if abs(e["y"] - c["y"]) < 4), None))
+                assert ui(f"click {round(answer['x'] + answer['w'] / 2)} {round(answer['y'] + answer['h'] / 2)} 1 1") == "ok"
+                module = Path(folder) / "obs-studio/plugins/streamerz-face/bin/64bit/streamerz-face.so"
+                until("the add-on is in the OBS folder", module.is_file, 30)
+                until("it says so", lambda: shown(text["dialogs.ok"]))
+                shot("installed")
+                click(text["dialogs.ok"], "Button", last=True)
+                shot("restart-obs")
+                fake.terminate()
+                fake.wait(10)
+                fake = obs()
+                until("OBS came back with the add-on", lambda: shown(text["face.make"]), 40)
+
             if args.camera:
                 camera()
                 print(f"ok: pictures in {out}")
                 return
-            # Put the add-on in place the way a person does, and see that it is really there.
-            click(text["addons.install"], "Button")
-            until("it asks first", lambda: shown(text["dialogs.cancel"]))
-            shot("install-asks")
-            # The page has an Install of its own under the question: this one is beside Cancel.
-            answer = until("Install is beside Cancel", lambda: next(
-                (e for c in shown(text["dialogs.cancel"]) for e in shown(text["addons.install"]) if abs(e["y"] - c["y"]) < 4), None))
-            assert ui(f"click {round(answer['x'] + answer['w'] / 2)} {round(answer['y'] + answer['h'] / 2)} 1 1") == "ok"
-            module = Path(folder) / "obs-studio/plugins/streamerz-face/bin/64bit/streamerz-face.so"
-            until("the add-on is in the OBS folder", module.is_file, 30)
-            until("it says so", lambda: shown(text["dialogs.ok"]))
-            shot("installed")
-            click(text["dialogs.ok"], "Button", last=True)
-            shot("restart-obs")
-            fake.terminate()
-            fake.wait(10)
-            fake = obs()
-            until("OBS came back with the add-on", lambda: shown(text["face.make"]), 40)
+            if not args.no_install:
+                install()
+            until("the gallery", lambda: shown(text["face.make"]), 40)
             shot("ready")
             for width, height in ((1100, 800), (540, 700)):
                 assert ui(f"resize {width} {height}") == "ok"
@@ -255,7 +269,11 @@ def main():
             shot("gone")
             fake = obs()
             until("the look goes on again", lambda: on() == ["dog"], 40)
-            until("the page shows it", lambda: shown(text["face.adjust"]))
+
+            def top():
+                make = shown(text["face.make"])
+                return make and ui(f"wheel {round(make[0]['x'])} {round(make[0]['y']) + 450} -9000") == "ok"
+            until("the page shows it", lambda: top() and shown(text["face.take"]))
             click(text["face.take"], "Button")
             until("it comes off", lambda: on() == [])
             print(f"ok: pictures in {out}")
