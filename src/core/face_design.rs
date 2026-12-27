@@ -54,29 +54,41 @@ fn asset(art: &Value) -> Result<Option<&str>, String> {
         || name.contains("..")
         || name.eq_ignore_ascii_case("preview.png")
         || !name.chars().all(|c| c.is_alphanumeric() || " ._-".contains(c))
-        || !extensions
-            .iter()
-            .any(|ext| name.to_lowercase().ends_with(&format!(".{ext}")))
+        || !extensions.iter().any(|ext| {
+            name.rsplit_once('.')
+                .is_some_and(|(_, got)| got.eq_ignore_ascii_case(ext))
+        })
     {
         return Err(tr("face.asset").into());
     }
     Ok(Some(name))
 }
 
-pub(super) fn read(name: &str, files: bool) -> Result<Value, String> {
+pub(super) type Attached = (String, Vec<u8>);
+
+pub(super) fn read_parts(name: &str, with_file: bool) -> Result<(Value, Option<Attached>), String> {
     let art: Value = serde_json::from_str(&own_art(name)?).map_err(|e| e.to_string())?;
-    let mut out = json!({"look":format!("own:{name}"),"art":art,"files":{}});
+    let mut attached = None;
     if let Some(file) = asset(&art)? {
         let path = directory(name)?.join(file);
         if !regular(&path, MAX_ASSET)? {
             if BUILT_IN.contains(&file) {
-                return Ok(out);
+                return Ok((art, None));
             }
             return Err(tr("face.asset").into());
         }
-        if files {
-            out["files"][file] = STANDARD.encode(fs::read(path).map_err(io)?).into()
+        if with_file {
+            attached = Some((file.to_owned(), fs::read(path).map_err(io)?));
         }
+    }
+    Ok((art, attached))
+}
+
+pub(super) fn read(name: &str, files: bool) -> Result<Value, String> {
+    let (art, attached) = read_parts(name, files)?;
+    let mut out = json!({"look":format!("own:{name}"),"art":art,"files":{}});
+    if let Some((file, bytes)) = attached {
+        out["files"][file] = STANDARD.encode(bytes).into();
     }
     Ok(out)
 }
@@ -127,11 +139,10 @@ impl Draft {
 
 fn free_name(name: &str) -> Result<&str, String> {
     let name = named(name)?;
-    if IDS.contains(&name.to_lowercase().replace([' ', '-'], "_").as_str())
+    let lower = name.to_lowercase();
+    if IDS.contains(&lower.replace([' ', '-'], "_").as_str())
         || fileio::unlinked(&own_file(name, "json")).map_err(io)?.is_some()
-        || own()
-            .iter()
-            .any(|n| n != name && n.to_lowercase() == name.to_lowercase())
+        || own().iter().any(|n| n != name && n.to_lowercase() == lower)
     {
         return Err(tr("face.own_name").into());
     }
@@ -181,11 +192,12 @@ pub(super) async fn write(port: &dyn ObsPort, connection: &str, req: &Value) -> 
         bytes = Some((file, data));
     }
     let draft = Draft::new()?;
-    fileio::write_atomic(&draft.0.join("look.json"), art.to_string().as_bytes()).map_err(io)?;
+    let text = art.to_string();
+    fileio::write_atomic(&draft.0.join("look.json"), text.as_bytes()).map_err(io)?;
     if let Some((file, bytes)) = &bytes {
         fileio::write_atomic(&draft.0.join(file), bytes).map_err(io)?;
     }
-    keep(port, connection, req, &draft, name, &art, req["create"] == true).await?;
+    keep(port, connection, req, &draft, name, &art, &text, req["create"] == true).await?;
     Ok(json!({"saved":format!("own:{name}"),"art":art}))
 }
 
@@ -194,7 +206,7 @@ const ABOUT: &str = "about.json";
 
 /// One file with all of a look, to give to someone.
 pub(in crate::core) fn pack(name: &str) -> Result<Vec<u8>, String> {
-    let look = read(name, true)?;
+    let (art, attached) = read_parts(name, true)?;
     let mut files = vec![
         (
             ABOUT.to_owned(),
@@ -204,16 +216,11 @@ pub(in crate::core) fn pack(name: &str) -> Result<Vec<u8>, String> {
         ),
         (
             "look.json".to_owned(),
-            serde_json::to_vec_pretty(&look["art"]).map_err(|e| e.to_string())?,
+            serde_json::to_vec_pretty(&art).map_err(|e| e.to_string())?,
         ),
     ];
-    for (file, data) in look["files"].as_object().into_iter().flatten() {
-        files.push((
-            file.clone(),
-            STANDARD
-                .decode(data.as_str().unwrap_or_default())
-                .map_err(|e| e.to_string())?,
-        ));
+    if let Some(attached) = attached {
+        files.push(attached);
     }
     crate::zip::write(&files)
 }
@@ -228,7 +235,8 @@ struct Shared {
 fn unpack(path: &Path) -> Result<Shared, String> {
     let bad = || tr("face.make.shared.bad").to_owned();
     const MOST: usize = MAX_ASSET + 2 * MAX_ART;
-    if !fs::metadata(path).map_err(io)?.is_file() || fs::metadata(path).map_err(io)?.len() > MOST as u64 {
+    let meta = fs::metadata(path).map_err(io)?;
+    if !meta.is_file() || meta.len() > MOST as u64 {
         return Err(bad());
     }
     let mut files = crate::zip::read(&fs::read(path).map_err(io)?, MOST as u64).map_err(|_| bad())?;
@@ -265,6 +273,7 @@ fn unpack(path: &Path) -> Result<Shared, String> {
 }
 
 /// A draft becomes the look `name`, once the add-on has drawn it. What was there stays until then.
+#[allow(clippy::too_many_arguments)]
 async fn keep(
     port: &dyn ObsPort,
     connection: &str,
@@ -272,6 +281,7 @@ async fn keep(
     draft: &Draft,
     name: &str,
     art: &Value,
+    text: &str,
     create: bool,
 ) -> Result<(), String> {
     let layer = json!({"design":draft.0.join("look.json"),"key":format!("own:{name}")});
@@ -285,8 +295,8 @@ async fn keep(
         if path(name)?.is_none() || create {
             return Err(tr("face.own_name").into());
         }
-        let before = read(name, false).ok();
-        let old = before.as_ref().and_then(|look| asset(&look["art"]).ok()?);
+        let before = read_parts(name, false).ok();
+        let old = before.as_ref().and_then(|(art, _)| asset(art).ok()?);
         let file = asset(art)?;
         if let Some(file) = file.filter(|file| draft.0.join(file).exists()) {
             let target = dest.join(file);
@@ -295,7 +305,7 @@ async fn keep(
             }
         }
         fileio::unlinked(&dest.join("preview.png")).map_err(io)?;
-        fileio::write_atomic(&dest.join("look.json"), art.to_string().as_bytes()).map_err(io)?;
+        fileio::write_atomic(&dest.join("look.json"), text.as_bytes()).map_err(io)?;
         fileio::write_atomic(&dest.join("preview.png"), &png).map_err(io)?;
         // Only now is the file it named before no longer needed.
         if let Some(old) = old.filter(|old| Some(*old) != file) {

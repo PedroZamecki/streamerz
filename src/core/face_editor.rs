@@ -320,7 +320,7 @@ impl Fields<'_> {
     }
 
     fn point(&mut self, path: &str, labels: &[&'static str], usual: [f64; 3], range: (f64, f64, f64), unit: &str) {
-        let value = self.at(path).clone();
+        let value = self.at(path);
         if !value.is_null() && !value.is_array() {
             return;
         }
@@ -676,9 +676,20 @@ impl Session {
         if !self.touched {
             return Ok(());
         }
-        let note = json!({"art": self.art, "name": self.name, "from": self.from}).to_string();
+        #[derive(serde::Serialize)]
+        struct Note<'a> {
+            art: &'a Value,
+            name: &'a str,
+            from: Option<&'a str>,
+        }
+        let note = Note {
+            art: &self.art,
+            name: &self.name,
+            from: self.from.as_deref(),
+        };
+        let bytes = serde_json::to_vec(&note).map_err(|e| e.to_string())?;
         let mut file = fs::File::create(self.draft.0.join(NOTE)).map_err(io)?;
-        std::io::Write::write_all(&mut file, note.as_bytes()).map_err(io)
+        std::io::Write::write_all(&mut file, &bytes).map_err(io)
     }
 
     /// The layer the add-on draws. One with a file is read from the draft's folder.
@@ -763,10 +774,11 @@ impl Session {
                 || self.draft.0.join(file).exists()
                 || saved.as_ref().is_some_and(|dir| dir.join(file).exists())
         };
-        let mut file = format!("{}.{ext}", name.to_lowercase().replace(' ', "-"));
+        let slug = name.to_lowercase().replace(' ', "-");
+        let mut file = format!("{slug}.{ext}");
         let mut n = 2;
         while taken(&file) {
-            file = format!("{}-{n}.{ext}", name.to_lowercase().replace(' ', "-"));
+            file = format!("{slug}-{n}.{ext}");
             n += 1;
         }
         std::io::Write::write_all(&mut fs::File::create(self.draft.0.join(&file)).map_err(io)?, &data).map_err(io)?;
@@ -844,19 +856,22 @@ async fn start(engine: &Rc<Engine>, req: &Value) -> Result<(), String> {
     };
     if !id.is_empty() {
         let id = find_look(id)?;
-        let look = Box::pin(super::super::request(engine, &json!({"op": "read", "look": id}))).await?;
-        if !look["art"].is_object() {
+        let (art, attached) = match id.strip_prefix("own:") {
+            Some(name) => read_parts(name, true)?,
+            None => {
+                let look = Box::pin(super::super::request(engine, &json!({"op": "read", "look": id}))).await?;
+                (look["art"].clone(), None)
+            }
+        };
+        if !art.is_object() {
             return Err(tr("face.make.unread").into());
         }
-        session.art = look["art"].clone();
-        for (file, data) in look["files"].as_object().into_iter().flatten() {
-            let data = STANDARD
-                .decode(data.as_str().unwrap_or_default())
-                .map_err(|_| tr("face.asset"))?;
-            std::io::Write::write_all(&mut fs::File::create(session.draft.0.join(file)).map_err(io)?, &data)
+        session.art = art;
+        if let Some((file, data)) = attached {
+            std::io::Write::write_all(&mut fs::File::create(session.draft.0.join(&file)).map_err(io)?, &data)
                 .map_err(io)?;
-            session.size = sides_of(file, &data);
-            session.file = Some(file.clone());
+            session.size = sides_of(&file, &data);
+            session.file = Some(file);
         }
         match id.strip_prefix("own:") {
             Some(name) if req["copy"] != true => {
@@ -952,17 +967,14 @@ pub(in crate::core::face) fn layer() -> Result<Option<Value>, String> {
 
 async fn save(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let (port, id) = local(engine, "")?;
-    let (draft, name, from, art) = with(|session| {
+    let (draft, name, from, art, text) = with(|session| {
         if bare(&session.art) {
             return Err(tr("face.make.empty").into());
         }
         let name = named(&session.name)?.to_owned();
-        let own_already = |name: &str| own().iter().any(|own| own.to_lowercase() == name.to_lowercase());
-        let renamed = session
-            .from
-            .as_ref()
-            .is_none_or(|from| from.to_lowercase() != name.to_lowercase());
-        if renamed && own_already(&name) {
+        let lower = name.to_lowercase();
+        let renamed = session.from.as_ref().is_none_or(|from| from.to_lowercase() != lower);
+        if renamed && own().iter().any(|own| own.to_lowercase() == lower) {
             return Err(trf("face.make.taken", &[("name", &name)]));
         }
         // Only the letters' case: the folder keeps the name it has.
@@ -971,12 +983,18 @@ async fn save(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         let text = session.art.to_string();
         fileio::write_atomic(&session.draft.0.join("look.json"), text.as_bytes()).map_err(io)?;
         session.note()?;
-        Ok((session.draft.0.clone(), name, session.from.clone(), session.art.clone()))
+        Ok((
+            session.draft.0.clone(),
+            name,
+            session.from.clone(),
+            session.art.clone(),
+            text,
+        ))
     })?;
     let same = from.as_deref() == Some(name.as_str());
     // Kept by the session until it is saved: a refused one is still there to be changed.
     let draft = std::mem::ManuallyDrop::new(Draft(draft));
-    tokio::time::timeout(WAIT, keep(&*port, &id, &Value::Null, &draft, &name, &art, !same))
+    tokio::time::timeout(WAIT, keep(&*port, &id, &Value::Null, &draft, &name, &art, &text, !same))
         .await
         .map_err(|_| tr("face.make.slow"))??;
     SESSION.with_borrow_mut(|session| *session = None);
