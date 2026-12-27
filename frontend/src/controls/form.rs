@@ -697,6 +697,18 @@ impl Form {
                                         return;
                                     }
                                     form.suppressed_text.remove(&index);
+                                    // The refusal describes the value that was submitted. Leave errors
+                                    // about other fields or a failed operation in view.
+                                    if form.error.as_ref().is_some_and(|err| {
+                                        err.refusal()
+                                            && err
+                                                .description
+                                                .split_once(':')
+                                                .is_some_and(|(label, _)| form.model["fields"][index]["label"] == label)
+                                    }) {
+                                        form.error = None;
+                                        cx.notify();
+                                    }
                                     if browse_image {
                                         cx.notify();
                                     }
