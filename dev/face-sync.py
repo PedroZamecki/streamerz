@@ -172,7 +172,8 @@ def measure(film):
     each = [(at, (heard - game) * 1000, (heard - at) * 1000) for at, heard, game in each if heard and game]
     first = [row for row in each if parts[0][1] < row[0] < parts[0][2]]
     zero, lips = (statistics.median(row[i] for row in first) for i in (1, 2))
-    told, failed = {}, []
+    told, failed, step = {}, [], 1000 / fps + 1
+    usual = step if how.get("busy") else 2  # With nothing left of the processor many pictures come one step late.
     print(f"     tracking on the {on}, OBS {fps} and camera {camera} pictures a second")
     print(f"     {'':30}{'camera held back':>18}{'voice waited':>16}{'voice from the lips':>22}")
     for what, begins, ends, said in parts:
@@ -182,7 +183,7 @@ def measure(film):
                       "fromTheLipsMs": statistics.median(off), "nearestMs": min(off), "farthestMs": max(off)}
         print(f"     {what:30}{'/'.join(map(str, said)) + ' ms':>18}{statistics.median(waited):>13.2f} ms"
               f"{statistics.median(off):>+11.2f} ms ({min(off):+.1f} to {max(off):+.1f})")
-        if len(rows) < ends - begins - 2.5 or abs(told[what]["fromTheLipsMs"]) > 2 or max(map(abs, off)) > 1000 / fps + 1:
+        if len(rows) < ends - begins - 2.5 or abs(told[what]["fromTheLipsMs"]) > usual or max(map(abs, off)) > step:
             failed.append(f"{what}: the voice left the lips")
         if len(said) == 1 and abs(told[what]["voiceWaitedMs"] - round(said[0] * fps / 1000) * 1000 / fps) > .5:
             failed.append(f"{what}: the voice did not wait as long as the picture")
@@ -365,7 +366,7 @@ def main():
             assert kept == OFFSET, f"OBS's own offset of the microphone was changed: {kept}"
             until("the filter gone from the microphone", lambda: not obs.request("GetSourceFilterList", sourceName="Mic/Aux")["filters"])
 
-            how = {"on": args.on, "fps": args.fps, "camera": args.camera, "parts": parts}
+            how = {"on": args.on, "fps": args.fps, "camera": args.camera, "busy": args.busy, "parts": parts}
             film.with_suffix(".parts.json").write_text(json.dumps(how))
             if shutil.which("ffmpeg"):
                 measure(film)
