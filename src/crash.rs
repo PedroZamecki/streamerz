@@ -265,29 +265,43 @@ fn capture_stderr(dir: &Path) {
             for line in BufReader::new(read).lines().map_while(Result::ok) {
                 let _ = writeln!(file, "{}", crate::error::redact(&line));
                 if !line.trim().is_empty() {
-                    crate::log(stderr_level(&line), format!("stderr: {}", line.trim_end()));
+                    crate::log(
+                        stderr_level(&line),
+                        format!("{}: {}", stderr_source(&line), line.trim_end()),
+                    );
                 }
             }
         });
 }
 
+/// The inherited descriptor mixes native libraries and programs opened from the
+/// desktop. GLib puts the process name before the PID. Keep unidentified output
+/// verbatim too. Streamerz failures have their own log, panic and exit paths.
 #[cfg_attr(not(unix), allow(dead_code))]
-/// How bad a line printed to stderr is, from what it says (GLib, GTK and most tools mark it).
+fn stderr_source(line: &str) -> &str {
+    let prefix = line.trim_start_matches(['*', ' ']);
+    prefix
+        .strip_prefix('(')
+        .and_then(|s| s.split_once("):"))
+        .and_then(|(tag, _)| tag.rsplit_once(':'))
+        .filter(|(name, pid)| !name.is_empty() && pid.parse::<u32>().is_ok())
+        .map_or("stderr", |(name, _)| name)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
 fn stderr_level(line: &str) -> crate::Level {
-    let l = line.to_ascii_lowercase();
-    let error = ["error", "critical", "fatal", "panicked"]
-        .iter()
-        .filter_map(|w| l.find(w))
-        .min();
-    // A line that calls itself a warning is one, whatever its message then says went wrong.
-    let marked = ["warning:", "warning **", "warn:", "warn]", " warn "]
-        .iter()
-        .filter_map(|w| l.find(w))
-        .min();
-    match error {
-        Some(at) if marked.is_none_or(|mark| at < mark) => crate::Level::Error,
-        _ if l.contains("warn") => crate::Level::Warn,
-        _ => crate::Level::Info,
+    let lower = line.to_ascii_lowercase();
+    if lower.starts_with("thread '") && lower.contains(" panicked at ") {
+        crate::Level::Error
+    } else if lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+        matches!(
+            word,
+            "error" | "fatal" | "critical" | "warning" | "warn" | "failed" | "panic" | "panicked"
+        )
+    }) {
+        crate::Level::Warn
+    } else {
+        crate::Level::Info
     }
 }
 
@@ -892,7 +906,14 @@ mod tests {
             stderr_level("** (org.gnome.Nautilus:1): WARNING **: GDK backend forced"),
             Level::Warn
         );
-        assert_eq!(stderr_level("(x:1): Gtk-CRITICAL **: assertion failed"), Level::Error);
+        assert_eq!(stderr_level("(x:1): Gtk-CRITICAL **: assertion failed"), Level::Warn);
+        assert_eq!(
+            stderr_source("** (WebKitWebProcess:2): WARNING **: stopped"),
+            "WebKitWebProcess"
+        );
+        assert_eq!(stderr_level("thread 'worker' panicked at src/main.rs:42"), Level::Error);
+        assert_eq!(stderr_level("tool: fatal error"), Level::Warn);
+        assert_eq!(stderr_level("an errorless run"), Level::Info);
         assert_eq!(
             stderr_level("** Message: Connecting to org.freedesktop.Tracker3"),
             Level::Info
