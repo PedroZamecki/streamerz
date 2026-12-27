@@ -183,7 +183,7 @@ impl Chat {
             self.drag = None;
             if (self.editing, self.aside) != (editing, aside) {
                 // The one the form is about is on the left, the others on the right.
-                (self.editing, self.aside, self.side) = (editing, aside, (aside, None));
+                (self.editing, self.aside, self.side) = (editing, aside, (aside, Some(Instant::now())));
                 self.paint.redraw();
             }
             self.locked = editing || o["locked"] != false;
@@ -321,8 +321,9 @@ impl Chat {
     /// down or up.
     fn pointer(&mut self, at: (i32, i32), on: (f32, f32), press: Option<bool>) {
         if self.editing {
-            // What was on its way already is of the place it left.
-            if self.side.1.is_none_or(|at| at.elapsed() > SETTLE) {
+            // What was on its way already is of the place it left, and so is a pointer that isn't over it.
+            let over = (0..self.place.w).contains(&at.0) && (0..self.place.h).contains(&at.1);
+            if over && self.side.1.is_none_or(|at| at.elapsed() > SETTLE) {
                 self.side = (!self.side.0, Some(Instant::now()));
                 (self.dirty, self.urgent) = (true, true);
             }

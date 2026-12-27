@@ -295,6 +295,13 @@ fn a_preview_leaves_the_form_alone_and_dodges_the_mouse() {
     assert_eq!((chat.place.x, chat.place.w), (0, 478));
     let touch = |chat: &mut Chat| chat.pointer((10, 10), (10., 10.), None);
     touch(&mut chat);
+    chat.frame();
+    assert_eq!(chat.place.x, 0, "a word from the place it left sent it away");
+    chat.side.1 = Some(Instant::now() - SETTLE * 2);
+    chat.pointer((900, 10), (900., 10.), None);
+    chat.frame();
+    assert_eq!(chat.place.x, 0, "a mouse that isn't over it sent it away");
+    touch(&mut chat);
     touch(&mut chat);
     chat.frame();
     assert_eq!(chat.place.x, 1536 - 478, "it stays, or came back at once");
