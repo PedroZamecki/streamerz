@@ -106,3 +106,8 @@ strong { font-weight:400 }
 .vertical .row b { font-size:60px }
 .vertical .said { margin-left:92px; font-size:46px }
 .vertical .said .face { left:-98px }
+
+main { --mark:linear-gradient(var(--dark) 50%,#63342d 50%) }
+/* Squared contours on a twelve by twelve grid. */
+img[src$="/youtube.svg"] { --cut:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><path fill-rule='evenodd' d='M1 2H11V3H12V9H11V10H1V9H0V3H1ZM4 4V8H6V7H8V5H6V4Z'/></svg>") }
+img[src$="/tiktok.svg"] { --cut:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><path d='M6 0H8V1H9V2H11V5H9V4H8V10H7V11H6V12H3V11H2V10H1V7H2V6H3V5H5V7H4V8H3V9H4V10H5V9H6Z'/></svg>") }

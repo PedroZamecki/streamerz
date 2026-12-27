@@ -51,12 +51,12 @@ streamerz.onSettings(s => {
   style.setProperty("--font", s.font ? '"' + s.font + '"' : "system-ui");
   draw();
 });
-fetch(new URL("/GetCredits", new URL(streamerz.asset(""), location.href))).then(r => {
+streamerz.waitFor(fetch(new URL("/GetCredits", new URL(streamerz.asset(""), location.href))).then(r => {
   if (!r.ok) throw new Error("HTTP " + r.status);
   return r.json();
 }).then(data => { credits = data; draw(); }).catch(error => {
   document.getElementById("status").textContent = "Could not read credits: " + error.message;
-});
+}));
 streamerz.on("credits.preview", data => {
   if (!streamerz.testing) return;
   credits = data;

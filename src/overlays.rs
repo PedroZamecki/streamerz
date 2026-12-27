@@ -1748,6 +1748,10 @@ fn feed<'a>(e: &'a Rc<Engine>, query: &str) -> Feed<'a> {
             .into_iter()
             .filter_map(|t| Some(replay("Overlay", &t, e.overlay_value(&t)?))),
     );
+    // Only clients waiting for the first drawing ask for the end of the snapshot.
+    if query_value(query, "ready") == "1" {
+        first.push(r#"{"ready":true}"#.to_owned());
+    }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let queue = Rc::new(EventQueue::default());
     e.listen_external(id, &subs, &queue);

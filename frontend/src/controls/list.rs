@@ -2760,6 +2760,15 @@ impl Render for List {
                                 }),
                         );
                     }
+                    if let Some(path) = row["detailPicture"].as_str() {
+                        detail_card = detail_card.child(
+                            img(SharedString::from(path.to_owned()))
+                                .w_full()
+                                .h(px(if side_by_side { 132. } else { 96. }))
+                                .flex_shrink_0()
+                                .object_fit(ObjectFit::Contain),
+                        );
+                    }
                     if !body_text.is_empty() {
                         detail_card = detail_card.child(
                             div()

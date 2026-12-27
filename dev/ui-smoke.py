@@ -464,6 +464,19 @@ def main():
                                 assert abs(add_btns[0]["y"] - obs_btns[0]["y"]) < 4, (add_btns[0], obs_btns[0])
                                 assert add_btns[0]["y"] + add_btns[0]["h"] < close_btn["y"], (add_btns[0], close_btn)
                                 shot(f"examples-{width}")
+                                if width in (540, 1100):
+                                    search_hint = strings["lists.search"]
+                                    click(search_hint, occurrence=-1, role="TextInput")
+                                    hands("windowfocus", window)
+                                    hands("type", "--clearmodifiers", "Night Market")
+                                    time.sleep(.5)
+                                    click("Night Market")
+                                    time.sleep(.4)
+                                    no_overflow(f"examples-set-{width}")
+                                    shot(f"examples-set-{width}")
+                                    click(search_hint, occurrence=-1, role="TextInput")
+                                    hands("key", "ctrl+a", "BackSpace")
+                                    time.sleep(.2)
                                 if width == 1100:
                                     search_hint = strings["lists.search"]
                                     search_boxes = [e for e in json.loads(ui("bounds " + search_hint)) if e["label"] == search_hint and "TextInput" in e["role"]]

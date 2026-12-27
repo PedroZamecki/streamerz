@@ -214,6 +214,9 @@
         "name": "theme.js"
       },
       {
+        "name": "marks.css"
+      },
+      {
         "name": "theme.css"
       }
     ],
@@ -224,7 +227,7 @@
     ],
     "template": {
       "id": "streamerz.example.theme-departures",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "pages": [
         {

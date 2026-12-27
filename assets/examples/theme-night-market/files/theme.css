@@ -1,0 +1,57 @@
+main {
+  --main:#ae272c; --second:#ffa049; --display:"Knewave"; --text:"Gabarito"; --hand:"Caveat Brush";
+  --ink:#34202b; --paper:#ffedbc; --author:#9d262b; --mark:linear-gradient(158deg,#af2426,#621628);
+  --wood:repeating-linear-gradient(3deg,#190b150d 0 3px,transparent 4px 13px),linear-gradient(#8d492d,#481e24);
+  --cloth:repeating-linear-gradient(90deg,#34071155 0 2%,transparent 9% 20%,#ffffff13 21%,#30041733 23% 25%),var(--main);
+}
+.street { background:radial-gradient(circle at 73% 22%,#f7cb8c 0 6%,transparent 6.1%),linear-gradient(#151638,#614068 36%,#ef7861 64%,#33203c) }
+.shops { position:absolute; bottom:140px; inset-inline:-24px; height:75%; display:flex; align-items:end }
+.shops > div { position:relative; flex:1; height:76%; background:repeating-linear-gradient(90deg,transparent 0 35px,#241426 36px 50px),repeating-linear-gradient(#f8a454 0 64px,#311b2e 65px 77px); border:16px solid #21132a }
+.shops > div:nth-child(3n) { height:94% }
+.shops > div:nth-child(2n) { height:59% }
+.shops b { position:absolute; left:-34px; right:-34px; top:-64px; height:90px; transform:skewX(-14deg); background:repeating-linear-gradient(90deg,#261c35,#49314b 25px,#1b142c 30px); border-bottom:12px solid #16132b }
+.shops i { position:absolute; top:22%; right:0; width:76px; height:284px; border:6px solid #ff9581; box-shadow:0 0 18px #f14c7c,inset 0 0 18px #f14c7c; background:repeating-linear-gradient(0deg,#822446 0 25px,#f79e79 25px 32px,#822446 32px 41px); border-radius:10px }
+.shops > div:nth-child(odd) i { filter:hue-rotate(185deg) }
+.shops::after { content:""; position:absolute; inset:-140px 0 0; background:linear-gradient(transparent,#21163499 35%,#231633aa 88%,#703838aa) }
+.counter { position:absolute; bottom:0; width:100%; height:228px; background:repeating-linear-gradient(transparent 0 65px,#361321 66px 70px,#ffa34c66 71px 74px),var(--wood); box-shadow:0 -10px #e58f50,0 -34px 50px #3c1025aa }
+.beam { position:absolute; top:0; width:100%; height:62px; display:flex; justify-content:space-around; background:var(--wood); border-bottom:12px solid #341424 }
+.lantern { position:relative; width:148px; height:190px; margin-top:70px; border:4px solid #531b27; border-radius:47%; transform-origin:50% -56px;
+  background:repeating-linear-gradient(#30112444 0 3px,transparent 4px 14px),radial-gradient(ellipse,#ffefa1 0,var(--second) 42%,var(--main) 75%); box-shadow:0 0 55px #fd733358; animation:sway 6s steps(36) infinite alternate }
+.lantern:nth-child(even) { animation:none; transform:rotate(-3deg); margin-top:28px; scale:.83 }
+.lantern:nth-child(3n) { animation-delay:-2s }
+.lantern::before,.lantern::after { content:""; position:absolute; left:20%; top:-6%; width:60%; height:11%; background:#2b1522; border-radius:14% }
+.lantern::after { top:95% }
+.lantern i { position:absolute; width:5%; left:47%; top:-46%; height:42%; background:#291320 }
+@keyframes sway { from { transform:rotate(-5deg) } to { transform:rotate(6deg) } }
+.sign { position:absolute; left:110px; top:310px; width:1030px; height:588px; padding:40px 54px; background:var(--cloth); color:var(--paper); box-shadow:0 24px 26px #1e0e1b88; text-align:center; border-block:12px double var(--paper) }
+.sign::before { content:""; position:absolute; top:-34px; left:-4%; width:108%; height:30px; background:var(--wood); border-radius:14px }
+.sign h1 { height:296px; display:grid; align-content:center; line-height:1.12; text-shadow:6px 8px #55102c; overflow-wrap:anywhere }
+.sign p { height:116px; font:50px/1.1 var(--hand) }
+.byline { --mark:var(--second); background:#341930; color:#fff0be; padding:0 30px; font-size:36px; border:5px solid #f36e50; box-shadow:0 0 0 6px #451728; width:fit-content; max-width:100%; margin:auto }
+.bowl { position:absolute; width:706px; right:72px; bottom:54px }
+.bowl svg { filter:drop-shadow(0 24px 14px #24112499) }
+.bowl i { position:absolute; top:8%; left:44%; width:8%; height:32%; border-radius:50%; border-left:14px solid #ffeace; animation:steam 3s steps(48) infinite }
+.bowl i + i { left:55%; animation-delay:-1s }
+.bowl i:last-child { left:66%; animation-delay:-2s }
+@keyframes steam { from { opacity:0 } 30% { opacity:.86 } to { opacity:0; transform:translate(28px,-114px) skewX(-15deg) } }
+time { position:absolute; right:144px; top:280px; width:520px; color:#ffe9b6; text-shadow:0 0 14px #ff2845,0 0 28px #f12c46; font:120px/1.25 "Monoton"; text-align:center; transform:rotate(5deg); background:#311931; box-shadow:0 0 0 7px #ff805c,0 0 24px 12px #f14664; border-radius:85px }
+section { box-shadow:0 0 0 8px #301725,0 0 0 18px var(--second),0 0 0 33px #603027,0 10px 22px 34px #210c2180 }
+section .lantern,.arrival .lantern { position:absolute; top:-49px; right:-40px; width:104px; height:138px; margin:0 }
+section.corner .lantern { scale:.62; right:-34px }
+section .byline { top:calc(100% - 14px) }
+.messages,.credits > div { background:repeating-linear-gradient(#8b2c110a 0 2px,transparent 3px 9px),var(--paper); box-shadow:0 14px 15px #1d0b2299 }
+.messages h2 { margin:-24px -24px 6px; padding:12px 24px; background:var(--cloth); color:var(--paper); text-align:center }
+.messages .sz-line { border-bottom:2px dashed #5e19174d }
+.credits > div { transform:rotate(-1deg); padding-left:46px }
+.credits > div::before { content:""; position:absolute; left:10px; top:0; height:100%; width:16px; border-inline:4px solid var(--main); background:var(--main); background-clip:content-box; padding-inline:3px; box-sizing:border-box }
+.credits b { font:46px/1.1 var(--hand) }
+.arrival { background:var(--wood); color:var(--paper); --mark:var(--second); border:8px solid #381224; padding-right:84px; transform-origin:top center }
+.arrival .lantern { right:-22px; top:24px }
+.arrival b { padding:6px }
+@keyframes leave { 0%,100% { transform:translateY(-180%) rotate(-12deg) } 12% { transform:rotate(4deg) } 22%,88% { transform:rotate(-2deg) } }
+.vertical .sign { width:952px; left:64px; top:438px }
+.vertical .bowl { width:838px; right:116px; bottom:46px }
+.vertical time { top:1110px; right:266px }
+.vertical .messages h2 { margin-inline:-46px }
+.vertical section .lantern { right:-16px }
+body[data-page="starting"] time.done { font:74px/1.5 var(--hand) }

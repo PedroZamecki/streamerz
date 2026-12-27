@@ -1,0 +1,15 @@
+/* Cut the counter spaces out too. The white parts of a full-colour logo would otherwise
+   fill them in. Only replace known pictures, so an event's icon keeps its own drawing. */
+img[src$="/twitch.svg"] { --cut:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill-rule='evenodd' d='M6 0H22V12L14 20H11L7 24V20H2V4ZM7 2V15H11V18L14 15H17L20 12V2ZM11 5H13V11H11ZM16 5H18V11H16Z'/></svg>") }
+img[src$="/youtube.svg"] { --cut:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill-rule='evenodd' d='M4 4Q12 3 20 4Q24 4 24 12T20 20Q12 21 4 20Q0 20 0 12T4 4ZM9 8V16L16 12Z'/></svg>") }
+img[src$="/kick.svg"] { --cut:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M1 0H9V6H12V3H15V0H23V8H20V11H17V13H20V16H23V24H15V21H12V18H9V24H1Z'/></svg>") }
+img[src$="/tiktok.svg"] { --cut:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M12 0H16Q17 5 22 6V10Q19 10 16 8V17A7 7 0 1 1 10 10V14A3 3 0 1 0 12 17Z'/></svg>") }
+img[src="instagram.svg"] { --cut:url("instagram.svg") }
+img[src="x.svg"] { --cut:url("x.svg") }
+:is(address img, .sz-platform):is([src$="/twitch.svg"],[src$="/youtube.svg"],[src$="/kick.svg"],[src$="/tiktok.svg"],[src="instagram.svg"],[src="x.svg"]) {
+  content:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24'/>");
+  mask:var(--cut) center/contain no-repeat;
+  background:var(--mark,currentColor);
+  transform:var(--tilt,none);
+  padding:0; border-radius:0; filter:none;
+}

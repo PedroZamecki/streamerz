@@ -14,7 +14,45 @@
   const fire = (key, value, name) => (handlers[key] || []).forEach(f => {
     try { f(value, name); } catch (e) { console.error(e); }
   });
-  const connect = () => { clearTimeout(timer); timer = setTimeout(open, 0); };
+  // Settings are in the page. Wait for its first live snapshot, drawings and images too.
+  // Keep layout active for font measurement. A transparent root image stops the browser
+  // from painting the body's background on the canvas outside the root's opacity.
+  let pending, snapshot;
+  const waitFor = work => {
+    if (pending) pending.push(Promise.resolve(work).catch(error => console.error(error)));
+    return work;
+  };
+  const ready = new Promise(resolve => {
+    if (!document.fonts || document.readyState !== "loading") return resolve();
+    pending = [];
+    const veil = document.createElement("style");
+    veil.textContent = ":root:root {opacity:0!important;background:linear-gradient(transparent,transparent)!important}";
+    document.head.append(veil);
+    const reveal = () => {
+      clearTimeout(limit);
+      pending = snapshot = null;
+      veil.remove();
+      resolve();
+    };
+    const limit = setTimeout(reveal, 4000);
+    addEventListener("load", async () => {
+      while (pending) {
+        if (pending.length) {
+          await Promise.all(pending.splice(0));
+          continue;
+        }
+        // A drawing or a history reply can introduce new fonts and pictures after load.
+        document.documentElement.getBoundingClientRect();
+        await Promise.allSettled([document.fonts.ready, ...Array.from(document.images, img => img.decode())]);
+        if (!pending?.length) return reveal();
+      }
+    }, { once: true });
+  });
+  const connect = () => {
+    if (pending && !snapshot) waitFor(new Promise(done => { snapshot = done; }));
+    clearTimeout(timer);
+    timer = setTimeout(open, 0);
+  };
   // Events that took Streamer.bot's names: a page written with the older name still gets them.
   const RENAMED = Object.assign(Object.create(null), {
     "Inputs.KeyPress": "Inputs.InputKeyPress",
@@ -47,6 +85,7 @@
     });
     for (const topic of topics) q.append("topic", topic);
     for (const event of listened) q.append("event", event);
+    if (snapshot) q.set("ready", "1");
     if (preview) q.set("preview", "1");
     // When Streamerz served this page: a file saved after it, while the page was away, loads it again.
     if (C.served) q.set("served", String(C.served));
@@ -65,6 +104,11 @@
       let d;
       try { d = JSON.parse(m.data); } catch { return; }
       const e = d && d.event;
+      if (d?.ready) {
+        snapshot?.();
+        snapshot = null;
+        return;
+      }
       if (!e) return;
       if (e.source === "Overlay") {
         last[e.type] = d.data;
@@ -265,10 +309,11 @@
     };
     if (removed) listen("Chat.Removed", removed, false);
     listen(name, fn, true);
-    call("chat", query).then(r => start(r.lines || []), e => (console.error(e), start([])));
+    waitFor(call("chat", query).then(r => start(r.lines || []), e => (console.error(e), start([]))));
     return streamerz;
   };
   const streamerz = {
+    ready, waitFor,
     settings: C.settings,
     group: C.group,
     // The language Streamerz is in: "en-US", "pt-BR", as the browser names them.
@@ -401,9 +446,9 @@
       if (options.avatar) {
         const face = picture("sz-avatar", "");
         face.hidden = true;
-        streamerz.avatar(line).then(url => {
+        waitFor(streamerz.avatar(line).then(url => {
           if (url) (face.src = url), (face.hidden = false);
-        });
+        }));
         head.append(face);
       }
       if (line.event) {
@@ -562,7 +607,7 @@
     // streamerz.countdown(id, c => ...): a countdown's {running, remainingMs, deadlineMs, maxMs} now
     // and at every change. Count down from deadlineMs yourself: Streamerz sends no ticks.
     countdown(id, fn) {
-      call("countdown", { id }).then(r => r.snapshot && fn(r.snapshot), console.error);
+      waitFor(call("countdown", { id }).then(r => r.snapshot && fn(r.snapshot), console.error));
       return streamerz.event("Misc.StreamerzCountdownChanged", d => d && d.clockId === id && d.snapshot && fn(d.snapshot));
     },
     // streamerz.run("Spin", {user: "ana"}): queue an action of this overlay's group.

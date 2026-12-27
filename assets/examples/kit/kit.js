@@ -150,6 +150,7 @@ function hero(theme) {
     const left = Math.max(0, start + (streamerz.settings.minutes ?? 5) * 60000 - Date.now());
     const sec = Math.ceil(left / 1000);
     at.left?.(left / ((streamerz.settings.minutes ?? 5) * 60000 || 1));
+    at.clock.classList.toggle("done", !sec);
     at.clock.textContent = sec ? two(Math.floor(sec / 60)) + ":" + two(sec % 60) : say("now");
     if (sec) timer = setTimeout(tick, left % 1000 || 1000);
   }
@@ -324,6 +325,35 @@ function chat(theme) {
 // One bad picture or setting must not leave the page empty without a word.
 async function set(theme) {
   const run = { background: () => theme.background(), starting: hero, brb: hero, ending: hero, frame, corner: frame, labels, alerts, chat, ...theme.pages };
-  try { await run[page](theme); }
+  try { await streamerz.waitFor(run[page](theme)); }
   catch (e) { streamerz.log(page + ": " + e.message); throw e; }
+}
+
+// Optional building blocks for the kit's standard camera and the space beside it.
+function byline(parent) {
+  const line = add(parent, "div", "byline");
+  return { who: add(line, "strong", "one"), social: add(line, "address") };
+}
+function creditsRow(items) {
+  const strip = add(stage, "div", "credits"), names = {};
+  for (const { kind, title } of items) {
+    const label = add(strip, "div");
+    add(label, "small", "one", title);
+    names[kind] = add(label, "b", "one");
+  }
+  return names;
+}
+function messages() {
+  const sheet = add(stage, "article", "messages");
+  add(sheet, "h2", "display", say("chat"));
+  return add(sheet, "div", "lines");
+}
+function announcement({ title, user, message, platform }) {
+  const card = add(stage, "aside", "arrival"), heading = add(card, "header");
+  if (platform) add(heading, "img", "sz-platform").src = streamerz.logo(platform);
+  add(heading, "span", "one", title);
+  const person = add(card, "b", "display one", user);
+  if (message) add(card, "p", "few", message);
+  fit(person, 84, 32);
+  return ended(card, "leave");
 }

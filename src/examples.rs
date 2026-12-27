@@ -73,6 +73,9 @@ pub const ALL: &[Example] = &[
     set("theme-departures", &[]),
     set("theme-porthole", &[]),
     set("theme-curtain-call", &[]),
+    set("theme-liner-notes", &[]),
+    set("theme-mission-control", &[]),
+    set("theme-night-market", &[]),
     example("theme-matrix"),
     example("theme-afterglow"),
     example("theme-meadow"),
@@ -94,8 +97,14 @@ impl Example {
                 .filter(|(slug, ..)| *slug == self.slug)
                 .map(|(_, name, bytes)| (name.to_string(), bytes.to_vec())),
         );
-        let Some(more) = self.kit else { return files };
+        // The three standalone looks share the kit's platform artwork too.
+        if self.kit.is_none() && !self.slug.starts_with("theme-") {
+            return files;
+        }
         for (name, bytes) in TEXTS.group("kit") {
+            if self.kit.is_none() && name != "marks.css" {
+                continue;
+            }
             if name != "page.html" {
                 // A set may have its own instead: its camera stands where its scenes.json says.
                 let name = format!("files/{name}");
@@ -104,7 +113,7 @@ impl Example {
                 }
                 continue;
             }
-            for page in PAGES.iter().chain(more) {
+            for page in PAGES.iter().chain(self.kit.unwrap_or_default()) {
                 files.push((format!("files/{page}.html"), bytes.clone()));
                 files.push((format!("files/{page}-vertical.html"), bytes.clone()));
             }

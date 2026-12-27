@@ -46,6 +46,7 @@
       {"name": "instagram.svg"},
       {"name": "x.svg"},
       {"name": "theme.js"},
+      {"name": "marks.css"},
       {"name": "theme.css"},
       {"name": "CREDITS.txt"},
       {"name": "amanita.webp"},
@@ -63,7 +64,7 @@
     "permissions": ["chat.read", "alerts.read", "values.write"],
     "template": {
       "id": "streamerz.example.theme-naturalist",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "pages": [
         {"file": "background.html", "title": "Background", "width": 1920, "height": 1080},

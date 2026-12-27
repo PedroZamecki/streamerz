@@ -240,6 +240,10 @@ declare namespace Streamerz {
 
   interface Api {
     /** The overlay's settings, always the current ones. A `file` setting is an address to load. */
+    /** Resolves when the page is revealed, after at most four seconds. */
+    readonly ready: Promise<void>;
+    /** Include an asynchronous first drawing in the wait. */
+    waitFor<T>(work: T): T;
     readonly settings: Record<string, Setting>;
     /** The overlay's name. */
     readonly group: string;
