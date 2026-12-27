@@ -687,8 +687,8 @@ are a form of sliders with the usual value in the middle. Without the add-on, a 
 
 **Camera speed** says in a sentence how the camera does, and shows only the buttons that help: Check, Catch up when it is or
 may be behind, Keep full speed when the driver slows it down in the dark. What changes the camera itself asks first.
-**Advanced** is one row: what is chosen in a few words, and Adjust, which opens the form (longest delay, smoothing, the
-microphone that waits, keep the camera quick by itself). The usual needs none of it.
+**Advanced** is one row: what is chosen in a few words, and Adjust, which opens the form (longest delay, smoothing, loose
+parts that swing, the microphone that waits, keep the camera quick by itself). The usual needs none of it.
 
 **Make your own** (`src/core/face_editor.rs`, `frontend/src/controls/stream/maker.rs`) takes the whole page, with Back above
 its title as in the overlay editor. A new look asks one thing: open a file, or start from a shape or any look. Then the

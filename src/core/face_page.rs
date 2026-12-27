@@ -119,6 +119,9 @@ fn advanced(engine: &Engine) -> Value {
             |(name, _)| trf("face.more.mic", &[("mic", &name)]),
         ),
     ];
+    if options.sway {
+        parts.push(tr("face.more.sway").into());
+    }
     if options.fix {
         parts.push(tr("face.more.fix").into());
     }
@@ -151,10 +154,11 @@ fn advanced_form(engine: &Engine, camera: &str) -> Result<Value, String> {
     let (delay, smoothing) = (options.max_delay_ms, options.smoothing);
     Ok(
         json!({"kind": "obs_face_camera", "itemId": camera, "title": camera, "okLabel": tr("face.apply"), "json": false,
-        "item": {"id": camera, "maxDelayMs": delay, "smoothing": smoothing, "microphone": own, "fixCamera": options.fix},
+        "item": {"id": camera, "maxDelayMs": delay, "smoothing": smoothing, "sway": options.sway, "microphone": own, "fixCamera": options.fix},
         "fields": [
             {"key": "maxDelayMs", "label": tr("face.limit"), "tip": tr("face.limit.about"), "value": delay, "widget": slider(200, " ms")},
             {"key": "smoothing", "label": tr("face.smoothing"), "tip": tr("face.smoothing.about"), "value": smoothing, "widget": slider(100, "%")},
+            {"key": "sway", "label": tr("face.sway"), "tip": tr("face.sway.about"), "value": options.sway, "widget": {"kind": "bool"}},
             {"key": "microphone", "label": tr("face.mic"), "tip": tr("face.mic.about"), "value": own, "choices": choices, "strict": true},
             {"key": "fixCamera", "label": tr("face.fix"), "tip": tr("face.fix.hint"), "value": options.fix, "widget": {"kind": "bool"}},
         ]}),
@@ -234,6 +238,10 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
                     Some((mic, _)) => trf("face.quality.delay_both", &[("ms", &ms.to_string()), ("mic", &mic)]),
                     None => trf("face.quality.delay", &[("ms", &ms.to_string())]),
                 };
+                if let Some(percent) = exact(&cost) {
+                    about += " ";
+                    about += &trf("face.exact", &[("percent", &percent.to_string())]);
+                }
             }
             let options: Vec<&str> = face::QUALITIES.iter().map(|one| word("quality", one)).collect();
             rows.push(json!({"key": "quality", "label": tr("face.quality"), "about": about,
@@ -412,6 +420,12 @@ pub fn read() -> Value {
     })
 }
 
+/// Of a hundred camera pictures lately, how many were shown with the face found in them. Never rounded up to all.
+fn exact(cost: &Value) -> Option<u64> {
+    let (pictures, exact) = (cost["pictures"].as_u64()?, cost["exact"].as_u64()?);
+    (pictures > 0).then(|| exact.min(pictures) * 100 / pictures)
+}
+
 fn cost_text(cost: &Value, on: &face::On) -> String {
     if cost["retrying"] == true {
         return tr("face.retry").into();
@@ -476,6 +490,7 @@ const FIELDS: &[F] = &[
 const CAMERA_FIELDS: &[F] = &[
     ("maxDelayMs", "face.limit", W::Int),
     ("smoothing", "face.smoothing", W::Int),
+    ("sway", "face.sway", W::Bool),
     ("microphone", "face.mic", W::Text),
     ("fixCamera", "face.fix", W::Bool),
 ];
@@ -606,7 +621,7 @@ pub fn save(engine: &Rc<Engine>, kind: &str, key: &str, item: &Value) -> Result<
     }
     if kind == "obs_face_camera" {
         let mut ask = json!({"op": "status"});
-        for field in ["maxDelayMs", "smoothing", "microphone", "fixCamera"] {
+        for field in ["maxDelayMs", "smoothing", "sway", "microphone", "fixCamera"] {
             ask[field] = item[field].clone();
         }
         run(engine, ask);

@@ -11,6 +11,8 @@ mod device;
 pub struct Options {
     pub max_delay_ms: u64,
     pub smoothing: u64,
+    /// Whether what hangs on a look, as ears and pompoms, swings behind the head.
+    pub sway: bool,
     /// Empty for the first one in OBS, `off`, or the id of one.
     pub microphone: String,
     /// Keeps its speed and never stays behind, at every start of OBS.
@@ -21,8 +23,9 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            max_delay_ms: 50,
+            max_delay_ms: 70,
             smoothing: 50,
+            sway: false,
             microphone: String::new(),
             fix: false,
             device: String::new(),
@@ -105,6 +108,7 @@ pub(super) async fn ask(engine: &Engine, port: &dyn ObsPort, key: &Camera, data:
     }
     data["maxDelayMs"] = options.max_delay_ms.into();
     data["smoothing"] = options.smoothing.into();
+    data["sway"] = options.sway.into();
     data["catchUp"] = options.fix.into();
     if options.microphone != OFF && state(|state| state.mics_of != key.0) {
         hear(port, &key.0).await;
@@ -147,6 +151,10 @@ pub(super) async fn update(engine: &Rc<Engine>, port: &dyn ObsPort, key: &Camera
         } else {
             &mut next.max_delay_ms
         }) = value;
+        asked = true;
+    }
+    if !req["sway"].is_null() {
+        next.sway = req["sway"].as_bool().ok_or(tr("face.sway.which"))?;
         asked = true;
     }
     if !req["microphone"].is_null() {

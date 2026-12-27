@@ -155,6 +155,7 @@ impl Studio {
         // More than Streamerz asked for: none of it may go on from here.
         let more = json!({"state": "ready", "layers": camera["layers"], "rate": 20, "workerUs": 6000, "faces": 1,
             "quality": camera["quality"], "delayMs": if camera["quality"] == "glued" { 67 } else { 0 },
+            "pictures": 300, "exact": 299,
             "points": [1, 2], "score": 0.9});
         said.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         answer(said)
@@ -308,6 +309,7 @@ fn only_what_was_asked_comes_back() {
             "camera",
             "cameraDelayMs",
             "connectionId",
+            "exactPictures",
             "facesSeen",
             "fixCamera",
             "layers",
@@ -316,17 +318,19 @@ fn only_what_was_asked_comes_back() {
             "maxDelayMs",
             "microphone",
             "microphoneState",
+            "pictures",
             "processorPercent",
             "quality",
             "retrying",
             "smoothing",
+            "sway",
         ];
         assert_eq!(keys, may);
         let sent = studio.asked().pop().unwrap();
         assert_eq!(
             sent,
             json!({"op": "set", "source": "Lens", "events": 0, "layers": [{"look": "cat", "key": "cat"}],
-                "maxDelayMs": 50, "smoothing": 50, "catchUp": false, "micUuid": ""})
+                "maxDelayMs": 70, "smoothing": 50, "sway": false, "catchUp": false, "micUuid": ""})
         );
         let shot = request(&engine, &json!({"op": "picture", "look": "cat", "turn": 20}))
             .await
@@ -386,7 +390,7 @@ fn a_word_reaches_only_the_actions_that_wait_for_it() {
         assert_eq!(
             sent.last().unwrap(),
             &json!({"op": "add", "source": "Lens", "layers": [], "events": 4,
-                "maxDelayMs": 50, "smoothing": 50, "catchUp": false, "micUuid": ""})
+                "maxDelayMs": 70, "smoothing": 50, "sway": false, "catchUp": false, "micUuid": ""})
         );
         follow(&engine);
         soon().await;
@@ -731,6 +735,9 @@ fn a_trial_never_replaces_the_look_viewers_see() {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["op"], "try_on");
         assert_eq!(calls[0]["layers"][0]["look"], "cat");
+        // It shows what the stream would, each picture as soon as it is there.
+        assert_eq!((&calls[0]["smoothing"], &calls[0]["sway"]), (&json!(50), &json!(false)));
+        assert_eq!(private["shared"]["fps"], 60);
         assert_eq!(obs.keys("Lens"), ["dog"]);
         assert!(!super::super::face_page::read().to_string().contains("streamerz-face-"));
         view["camera"] = "Phone".into();
@@ -1122,13 +1129,12 @@ fn each_camera_keeps_how_it_is_followed() {
                 &sent["smoothing"],
                 &sent["catchUp"]
             ),
-            (&json!("one"), &json!(50), &json!(50), &json!(false))
+            (&json!("one"), &json!(70), &json!(50), &json!(false))
         );
         assert_eq!(said["microphone"], "Mic one");
         assert!(engine.config().camera_timing.is_empty(), "the usual isn't saved");
 
-        let mut ask =
-            json!({"op": "status", "camera": "Lens", "microphone": "Mic two", "smoothing": 25, "maxDelayMs": 35});
+        let mut ask = json!({"op": "status", "camera": "Lens", "microphone": "Mic two", "smoothing": 25, "sway": true, "maxDelayMs": 35});
         request(&engine, &ask).await.unwrap();
         let sent = last();
         assert_eq!(
@@ -1137,7 +1143,9 @@ fn each_camera_keeps_how_it_is_followed() {
             "told at once"
         );
         assert_eq!((&sent["smoothing"], &sent["maxDelayMs"]), (&json!(25), &json!(35)));
+        assert_eq!((&said["sway"], &sent["sway"]), (&json!(false), &json!(true)));
         for (field, wrong) in [
+            ("sway", json!("much")),
             ("maxDelayMs", json!(201)),
             ("smoothing", json!(-1)),
             ("microphone", json!("Mic nine")),
@@ -1174,9 +1182,10 @@ fn each_camera_keeps_how_it_is_followed() {
         let form = super::super::face_page::form(&engine, "obs_face_camera", "Lens").unwrap();
         let fields = form["fields"].as_array().unwrap();
         assert_eq!(fields.len(), super::super::face_page::fields("obs_face_camera").len());
-        assert_eq!((&fields[0]["value"], &fields[2]["value"]), (&json!(35), &json!("off")));
-        assert_eq!(fields[2]["choices"][0]["label"], "Automatic (Mic three)");
-        ask = json!({"op": "status", "camera": "Lens", "microphone": "automatic", "smoothing": 50, "maxDelayMs": 50});
+        assert_eq!((&fields[0]["value"], &fields[3]["value"]), (&json!(35), &json!("off")));
+        assert_eq!(fields[3]["choices"][0]["label"], "Automatic (Mic three)");
+        ask = json!({"op": "status", "camera": "Lens", "microphone": "automatic", "smoothing": 50, "sway": false,
+            "maxDelayMs": 70});
         request(&engine, &ask).await.unwrap();
         assert!(
             engine.config().camera_timing.is_empty(),
@@ -1242,6 +1251,23 @@ fn the_page_says_what_is_wrong_with_a_camera_and_only_that() {
             let row = row("face.speed");
             assert!(row["about"].as_str().unwrap().contains(says));
             assert_eq!(buttons(&row).contains(&"keep_rate".to_owned()), slows);
+        }
+        // How many of the last pictures had the face found in them, once a look is on. One missing is not all.
+        for (pictures, exact, says) in [(300, 300, "100% of"), (300, 299, "99% of"), (0, 0, "")] {
+            state(|state| {
+                let on = state.on.entry(("local".into(), "Lens".into())).or_default();
+                on.layers = vec![json!({"look": "cat", "key": "cat"})];
+                state.cost = json!({"quality": "automatic", "delayMs": 0, "pictures": pictures, "exact": exact});
+            });
+            let about = row("quality")["about"].as_str().unwrap().to_owned();
+            assert!(
+                if says.is_empty() {
+                    !about.contains('%')
+                } else {
+                    about.contains(says)
+                },
+                "{about}"
+            );
         }
         assert!(engine.config().camera_timing.is_empty(), "a look at it changes nothing");
     });

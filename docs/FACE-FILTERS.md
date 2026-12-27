@@ -41,18 +41,19 @@ To make a look of your own, see [Looks of your own](FACE-LOOKS.md).
 
 | | looks for your face | delay of your camera |
 | --- | --- | --- |
-| **Automatic** | 30 times a second, 15 while you hold still | none, unless this computer needs it |
-| **Never delay** | at every picture, up to 60 times a second | none |
-| **Lightest** | 10 times a second | none |
-| **Always exact** | at every picture, up to 60 times a second | none, unless this computer needs it |
+| **Automatic** | in every picture | none, unless this computer needs it |
+| **Always exact** | in every picture | as long as it takes, up to three pictures |
+| **Never delay** | in every picture | none: on a computer that is too slow a look may trail |
+| **Lightest** | 10 times a second | none: looks trail when you move |
 
-A look is drawn on the very picture it belongs to. On most computers it is ready in time and nothing is delayed. When it
-keeps being late, your camera is shown one picture later (33 ms at 30 a second), and two only when one isn't enough. Your
-microphone then waits just as long, so your lips match. With a drawn head turning fast, a look was about 1.4
-points away on average, instead of 9 to 15 before. The page says what is delayed now. How you are followed is kept for every camera.
+A look is drawn on the very picture your face was found in, on stream and in the preview. On most computers that is ready
+in time and nothing is delayed. When it keeps being late, your camera is shown one picture later (33 ms at 30 a second),
+and more only when one isn't enough. Your microphone then waits just as long, so your lips match. The page says what is
+delayed now, and in how many of the last pictures your face was found. How you are followed is kept for every camera.
 
-**Advanced** has the longest delay (0 never waits), smoothing, which microphone waits, and **Keep the camera quick by
-itself**. Each camera has its own, and the usual is right for almost everyone.
+**Advanced** has the longest delay (0 never waits), smoothing, **Loose parts swing** (ears and halos follow a moment
+later, off at first), which microphone waits, and **Keep the camera quick by itself**. Each camera has its own, and the
+usual is right for almost everyone.
 
 ## When your camera gets slow
 

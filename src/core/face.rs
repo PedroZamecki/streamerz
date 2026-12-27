@@ -412,6 +412,8 @@ fn told(key: &Camera, said: &Value) -> Value {
         ("caughtUpMs", "caughtMs"),
         ("lateInOBS", "late"),
         ("microphoneState", "mic"),
+        ("pictures", "pictures"),
+        ("exactPictures", "exact"),
     ] {
         if !said[field].is_null() {
             reply[name] = said[field].clone();
@@ -973,7 +975,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
     }
     let (port, key) = camera(engine, req).await?;
     let action = matches!(op, "measure" | "keep_rate" | "catch_up");
-    let chosen = ["microphone", "smoothing", "maxDelayMs", "fixCamera"];
+    let chosen = ["microphone", "smoothing", "sway", "maxDelayMs", "fixCamera"];
     if action || chosen.iter().any(|field| !req[*field].is_null()) {
         if state(|s| s.connection != key.0) {
             look_around(engine, &key.0).await?;
@@ -1085,6 +1087,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
     let options = timing::options(engine, &key);
     reply["maxDelayMs"] = options.max_delay_ms.into();
     reply["smoothing"] = options.smoothing.into();
+    reply["sway"] = options.sway.into();
     reply["fixCamera"] = options.fix.into();
     reply["microphone"] = timing::microphone(&options).map(|mic| mic.0).into();
     Ok(reply)

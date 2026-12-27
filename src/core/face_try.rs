@@ -83,8 +83,9 @@ pub async fn window(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     } else {
         over(on.layers, vec![layer(&json!({"look":look}))?])
     };
+    let how = timing::options(engine, &key);
     let data = json!({"op":"try_on", "source":key.1, "faces":on.faces.max(1), "layers":layers,
-        "name":req["name"].as_str().unwrap_or_default()});
+        "name":req["name"].as_str().unwrap_or_default(), "smoothing":how.smoothing, "sway":how.sway});
     let said = tokio::time::timeout(Duration::from_secs(2), vendor(&*port, &key.0, data))
         .await
         .map_err(|_| tr("face.try.lost"))??;
@@ -92,5 +93,6 @@ pub async fn window(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         .as_str()
         .filter(|n| !n.is_empty())
         .ok_or(tr("face.try.lost"))?;
-    Ok(json!({"shared":{"name":name, "fps":30}, "revision":said["revision"]}))
+    // OBS draws one each time it draws its own. Looking twice as often as most do shows each as soon as it is there.
+    Ok(json!({"shared":{"name":name, "fps":60}, "revision":said["revision"]}))
 }
