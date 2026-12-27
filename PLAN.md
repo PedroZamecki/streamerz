@@ -714,5 +714,5 @@ The dates are the tags'. Everything in each one is in its [release notes](https:
 - **1.15.0** (2026-12-14): local setup backups, sources for Kick follows, the website's new look.
 - **1.16.0** (2026-12-24): Ask AI, OBS's own picture and transitions, add-ons and modules, films, recovery everywhere, overlays
   drawn by hand, AI steps.
-- **1.17.0** (open): everything cleaned, lighter and faster, floating windows of any content, face filters,
+- **1.17.0** (2026-12-27): everything cleaned, lighter and faster, floating windows of any content, face filters,
   four more overlay looks with sounds of their own.
