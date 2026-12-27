@@ -137,6 +137,25 @@ mod tests {
     use crate::groups;
 
     #[test]
+    fn the_sonar_of_porthole_stays_on_the_screen() {
+        let css = include_str!("../assets/examples/theme-porthole/files/theme.css");
+        let rule = |name: &str| css.lines().find(|l| l.starts_with(name)).unwrap();
+        let number = |text: &str, key: &str| -> i32 {
+            let rest = text.split_once(key).unwrap().1;
+            rest[..rest.find("px").unwrap()].parse().unwrap()
+        };
+        // The brass around it is drawn as shadows, the widest without a blur.
+        let rim = rule(".big {")
+            .split("0 0 0 ")
+            .skip(1)
+            .map(|s| number(&format!("={s}"), "="))
+            .max()
+            .unwrap();
+        let sonar = rule(".seen {");
+        assert!(rim > 0 && number(sonar, "left:") + number(sonar, "width:") + rim <= 1920);
+    }
+
+    #[test]
     fn gifters_count_without_a_page_and_keep_periods_and_users_separate() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {

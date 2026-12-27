@@ -36,7 +36,7 @@ address img { width:30px; height:30px; padding:3px; background:#fff8e4; border-r
 @keyframes rise { from { opacity:0; scale:.6 } }
 
 /* The sonar takes the tall window's place: the face stays in view. */
-.seen { position:absolute; left:1234px; top:136px; width:680px; height:680px; animation:come .6s cubic-bezier(.2,1.3,.4,1) both,gone .45s 6.9s ease-in forwards }
+.seen { position:absolute; left:1250px; top:166px; width:620px; height:620px; animation:come .6s cubic-bezier(.2,1.3,.4,1) both,gone .45s 6.9s ease-in forwards }
 @keyframes come { from { transform:scale(.2) rotate(-40deg); opacity:0 } }
 @keyframes gone { to { transform:scale(.7); opacity:0 } }
 .big { inset:0; box-shadow:0 0 0 16px #f0c678,0 0 0 24px #5c3510,0 0 0 34px #d79b45,0 40px 80px 20px #000b }
@@ -48,7 +48,7 @@ address img { width:30px; height:30px; padding:3px; background:#fff8e4; border-r
 .text small { display:block; font-size:42px; line-height:1.1; color:var(--green) }
 .user { height:130px; display:flex; align-items:center; justify-content:center; font-weight:900; line-height:1; white-space:nowrap; overflow:hidden }
 .text p { font-size:32px; line-height:1.15 }
-.alarm { position:absolute; left:-90px; top:-60px; width:64px; height:64px; border-radius:50%; background:radial-gradient(circle at 40% 35%,#ffb0a0,#e0261c 60%); box-shadow:0 0 0 8px #5c3510,0 0 90px 50px #ff2a1a99; animation:alarm .8s ease-in-out infinite alternate }
+.alarm { position:absolute; left:-24px; top:-60px; width:64px; height:64px; border-radius:50%; background:radial-gradient(circle at 40% 35%,#ffb0a0,#e0261c 60%); box-shadow:0 0 0 8px #5c3510,0 0 90px 50px #ff2a1a99; animation:alarm .8s ease-in-out infinite alternate }
 .alarm + .alarm { left:auto; right:-24px }
 @keyframes alarm { to { filter:brightness(.4); box-shadow:0 0 0 8px #5c3510,0 0 0 0 #ff2a1a00 } }
 
