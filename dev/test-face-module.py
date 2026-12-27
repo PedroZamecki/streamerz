@@ -23,6 +23,8 @@ import tempfile
 import time
 import uuid
 
+from PIL import Image
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "dev"))
 import harness  # noqa: E402
@@ -301,6 +303,26 @@ def main():
                     capture("stopped")
                     assert not keys()
                     print("ok   no change to the camera in OBS")
+
+                    def head(stem):
+                        """The add-on draws it. A page without it is flat."""
+                        def drawn():
+                            capture(stem)
+                            with Image.open(out / f"{stem}.png") as page:
+                                return len(page.convert("RGB").crop((200, 130, 500, 430)).getcolors(1 << 20)) > 2000
+                        until(f"the head is drawn, {stem}", drawn)
+
+                    click("Make your own")
+                    head("maker")
+                    click("Cat")  # Opens the editor on a copy of it.
+                    until("the editor", lambda: button("Save and use on stream"))
+                    head("editor")
+                    assert ui("page Chat") == "ok" and ui("page Faces") == "ok"
+                    until("the page came back", lambda: button("Turn on preview") or button("Make your own") or button("Save"))
+                    if button("Make your own"):
+                        click("Make your own")
+                    head("maker-again")
+                    assert not keys()
                     return
                 except BaseException:
                     capture("failed")

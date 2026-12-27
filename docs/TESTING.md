@@ -564,6 +564,15 @@ It also found a crash: OBS fell over when a look was taken off while its camera 
 A look taken off and at once on again could leave the microphone without its delay: fixed too, with a test in
 `face-test life`. `ctest`: 18 of 18.
 
+The same on Windows 11 with a Ryzen 5 5500U, Radeon graphics and a private OBS 32.1.2:
+
+| Check | Result |
+|---|---|
+| Tracking on the card and on the processor, OBS 30 and 60 | Nothing held back, the voice 0.00 ms from the lips in every part |
+| Six processes burning the processor beside it | The voice 0.00 ms from the lips, single pictures 17 ms late. OBS moved the track without a filter by 21 ms, so a busy run is judged by the lips alone |
+| `--shake` twice, 306 changes | Each answered within 98 ms, OBS survived |
+| The add-on's own tests | Passed: 184 of 184 pictures with their own tracking in each mode |
+
 ## Desktop journeys, 2026-12-26
 
 Run `cargo build --profile fast --features dev-ui` and
