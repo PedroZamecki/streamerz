@@ -4,7 +4,8 @@
     python3 -P dev/looks.py [target/fast/Streamerz] [--out FOLDER] [--looks curtain-call,departures]
 
 It adds the looks to a Streamerz of its own, asks it for pictures (`overlay_shot`: a browser with no window) and fails on
-a page that is empty or complains. Look at the pictures: only a person can say that they are right.
+a page that is empty or complains. A page that OBS puts over the look's background is drawn over it here too. Look at the
+pictures: only a person can say that they are right.
 """
 import sys
 sys.path.append(sys.path.pop(0))  # dev/locale.py would hide the standard module
@@ -24,6 +25,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.append(str(ROOT / "dev"))
 import harness  # noqa: E402
 
+# Written into the test's own copy: the two layers as they stand in the look's scene.
+SCENE = '<style>body{{margin:0}}iframe{{position:fixed;border:0;width:100%;height:100%}}</style>' \
+        '<iframe src="{background}"></iframe><iframe src="{page}"></iframe>'
+OVER = ["starting", "frame", "ending-vertical"]
 PAGES = ["starting", "alerts", "chat", "frame", "labels", "ending-vertical", "alerts-vertical"]
 
 
@@ -72,11 +77,16 @@ def main():
                 said = ask(request="StreamerzOverlay", op="add_example", slug="theme-" + slug)
                 assert said["status"] == "ok", said
                 overlays[slug] = slug.replace("-", " ").title()
+                said = ask(request="StreamerzOverlay", op="save", overlay=overlays[slug], files={
+                    f"scene-{page}.html": SCENE.format(page=page + ".html", background="background-vertical.html" if page.endswith("-vertical")
+                                                       else "background.html") for page in OVER})
+                assert said["status"] == "ok", said
 
             def shot(job):
                 slug, page = job
                 tall = page.endswith("-vertical")
-                said = ask(request="StreamerzOverlay", op="shot", overlay=overlays[slug], file=page + ".html", width=1080 if tall else 1920,
+                file = f"scene-{page}.html" if page in OVER else page + ".html"
+                said = ask(request="StreamerzOverlay", op="shot", overlay=overlays[slug], file=file, width=1080 if tall else 1920,
                            height=1920 if tall else 1080, waitMs=3500, test=1, path=str(out / f"{slug}-{page}.png"))
                 errors = said.get("errors") or []
                 ok = said["status"] == "ok" and not errors and (out / f"{slug}-{page}.png").stat().st_size > 10_000
