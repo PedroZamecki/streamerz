@@ -384,11 +384,23 @@ removes its child process.
 | `python3 -P dev/check.py --windows` | 20 of 21 steps passed: 2383 tests, 21 ignored. The contracts check still asked the website for the generator it no longer has: corrected, and its 91 tests pass |
 | `dev/verify-contracts.py` with the website, extension, relay and OBS add-ons beside it | 5 of 5 passed |
 | `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed, one at a time (both use the same port) |
-| `dev/journeys.py --jobs 1 run`, with the real face add-on | 14 of 14 passed. Judged by eye: a floating window in the middle covers its own Edit form |
+| `dev/journeys.py --jobs 1 run`, with the real face add-on | 14 of 14 passed |
 | `dev/mcp_smoke.py`, `dev/face-page.py` | 133 tools passed; passed |
 | `dev/hidden.py` (release build) | 6.6 MB alone, 13.6 MB with OBS, 6.7 MB with Kick only, 0.00% idle |
 | `dev/crash.py` (release build) | Back with OBS within 0.4 s, stays closed after the fourth |
 | Not run yet | `--release` packaging, the editor on Windows, live accounts, signing, GitHub-only checks |
+
+### 1.17.0 with the four looks, the camera and the floating windows in (23265655 and after)
+
+| What | Result |
+|---|---|
+| `python3 -P dev/check.py --windows` | 21 of 21 steps passed |
+| `dev/ui-smoke.py`, and with `--locale pt_BR`; `dev/mcp_smoke.py` | Passed, 12.6 MB and 0.00% idle; 133 tools. The pages were looked at |
+| `dev/crash.py`, `dev/hidden.py` and the scenarios, on the release build | Back with OBS within 0.3 s; 6.4 MB alone, 13.5 with OBS, 6.5 with Kick only, 0.00% idle; 196 of 196 |
+| `dev/journeys.py --jobs 1 run`, all 16 walks | Passed and looked at. The ones that install the add-on ran under `bwrap --dev-bind / / --unshare-pid --proc /proc`, where the OBS in use can't be seen |
+| `dev/face-page.py --no-install` in English, and in Portuguese with the light theme | Passed, looked at |
+| `dev/looks.py` | Passed. Looking at it: Front Page's chat was black ink with no paper of its own, corrected |
+| Floating windows in the way of a form | Seen in `windows-kinds`: a window made before covered the form of the next one. Unlocked ones now step aside until it closes. `windows` and `windows-kinds` again on X11 with a compositor, Sway and Hyprland: right in the pictures, slowest answers 204 to 243 ms |
 
 ### Floating windows: names, mistakes, see-through chats (1.17.0), on Linux with an i7-1355U and Iris Xe
 

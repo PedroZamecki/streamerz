@@ -88,6 +88,8 @@ struct Chat {
     locked: bool,
     /// Its form is open: a preview that stays out of the form's way.
     editing: bool,
+    /// That form is about another window.
+    aside: bool,
     /// The side of the screen it went to, and when.
     side: (bool, Option<Instant>),
     screen: String,
@@ -130,6 +132,7 @@ impl Chat {
             scale: 1.,
             locked: true,
             editing: false,
+            aside: false,
             side: (false, None),
             screen: String::new(),
             capture: false,
@@ -166,7 +169,8 @@ impl Chat {
         if v["clear"] == true {
             self.paint.clear();
         }
-        let editing = v["editing"] == true;
+        let aside = v["editing"] == "aside";
+        let editing = aside || v["editing"] == true;
         if let Some(o) = v.get("settings") {
             let number = |key: &str, unset: i32| o[key].as_i64().map_or(unset, |n| n.clamp(0, 65535) as i32);
             let had = self.place;
@@ -177,8 +181,9 @@ impl Chat {
                 h: number("height", had.h),
             };
             self.drag = None;
-            if self.editing != editing {
-                (self.editing, self.side) = (editing, (false, None));
+            if (self.editing, self.aside) != (editing, aside) {
+                // The one the form is about is on the left, the others on the right.
+                (self.editing, self.aside, self.side) = (editing, aside, (aside, None));
                 self.paint.redraw();
             }
             self.locked = editing || o["locked"] != false;
@@ -244,7 +249,9 @@ impl Chat {
             let room = (self.bounds.0 - FORM) / 2 - NEAR;
             self.place.w = self.place.w.min(room.max(LEAST.0));
             self.place.x = if self.side.0 { self.bounds.0 - self.place.w } else { 0 };
-            self.place.y = 0;
+            if !self.aside {
+                self.place.y = 0;
+            }
         }
         let area = paint::pixels(self.place, self.scale);
         if self.locked && self.paint.web {

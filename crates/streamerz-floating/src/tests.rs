@@ -298,6 +298,11 @@ fn a_preview_leaves_the_form_alone_and_dodges_the_mouse() {
     touch(&mut chat);
     chat.frame();
     assert_eq!(chat.place.x, 1536 - 478, "it stays, or came back at once");
+    // The form of another window: on the other side, at its own height.
+    ask["editing"] = "aside".into();
+    chat.command(ask.clone());
+    chat.frame();
+    assert_eq!((chat.place.x, chat.place.y), (1536 - 478, 200));
     // The form is closed: where it was, and how.
     ask["editing"] = false.into();
     chat.command(ask);

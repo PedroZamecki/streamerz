@@ -22,12 +22,23 @@ use tokio::{
 use windows::{apply, entries, selected, CHAT};
 pub use windows::{bind, choices, control, request, windows};
 
+/// Where a window is while the form of one is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Beside {
+    #[default]
+    No,
+    /// The form is about it: a preview beside the form.
+    Form,
+    /// The form is about another one: out of the way, on the other side.
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     pub id: String,
     #[serde(skip)]
-    editing: bool,
+    beside: Beside,
     name: String,
     content: String,
     url: String,
@@ -100,7 +111,7 @@ impl Default for Settings {
             channel_chat: false,
             reload_seconds: 0,
             id: CHAT.into(),
-            editing: false,
+            beside: Beside::No,
             name: String::new(),
             content: "chat".into(),
             kinds: String::new(),
@@ -327,7 +338,7 @@ pub fn sync(e: &Rc<Engine>) {
     for s in windows.iter().filter(|s| s.enabled) {
         if let Some(running) = live.get(&s.id) {
             running.settings.send_if_modified(|had| {
-                if had.editing {
+                if had.beside != Beside::No {
                     return false;
                 }
                 if had == s {
@@ -346,53 +357,67 @@ pub fn sync(e: &Rc<Engine>) {
 }
 
 /// The private renderer owns the preview. Never write a temporary position, URL,
-/// script, sound change or an incomplete form to the saved window.
+/// script, sound change or an incomplete form to the saved window. While the form is open the other
+/// windows being arranged leave it alone too; a locked one is in use over a game and stays.
 pub fn preview(e: &Engine, req: &Value) {
     let Some(id) = req["window"].as_str() else { return };
-    let live = e.floating.borrow();
-    let Some(w) = live.get(id) else { return };
-    let Ok(saved) = selected(e, id) else { return };
-    let mut next = saved.clone();
-    if let Some(patch) = req["appearance"].as_object() {
-        let mut values = json!({});
-        for key in [
-            "zoom",
-            "opacity",
-            "transparent",
-            "onlyMessages",
-            "textSize",
-            "spacing",
-            "foreground",
-            "background",
-            "template",
-            "font",
-            "look",
-            "width",
-            "height",
-            "timestamps",
-            "avatars",
-            "badges",
-            "newestFirst",
-        ] {
-            if let Some(v) = patch.get(key) {
-                values[key] = v.clone();
+    let open = req["appearance"].as_object();
+    for (other, w) in e.floating.borrow().iter() {
+        let Ok(saved) = selected(e, other) else { continue };
+        let next = match open {
+            _ if other != id && w.settings.borrow().beside == Beside::Form => continue,
+            Some(patch) if other == id => Settings {
+                beside: Beside::Form,
+                ..previewed(saved, patch)
+            },
+            Some(_) if other != id && !saved.locked => Settings {
+                beside: Beside::Other,
+                ..saved
+            },
+            _ => saved,
+        };
+        w.settings.send_if_modified(|had| {
+            if *had == next {
+                return false;
             }
-        }
-        next = saved.patch(&values).unwrap_or(saved);
-        next.editing = true;
+            *had = next;
+            true
+        });
     }
-    w.settings.send_if_modified(|had| {
-        if *had == next {
-            return false;
+}
+
+/// What the form says about its look, on top of what is saved.
+fn previewed(saved: Settings, patch: &serde_json::Map<String, Value>) -> Settings {
+    let mut values = json!({});
+    for key in [
+        "zoom",
+        "opacity",
+        "transparent",
+        "onlyMessages",
+        "textSize",
+        "spacing",
+        "foreground",
+        "background",
+        "template",
+        "font",
+        "look",
+        "width",
+        "height",
+        "timestamps",
+        "avatars",
+        "badges",
+        "newestFirst",
+    ] {
+        if let Some(v) = patch.get(key) {
+            values[key] = v.clone();
         }
-        *had = next;
-        true
-    });
+    }
+    saved.patch(&values).unwrap_or(saved)
 }
 
 pub fn end_previews(e: &Engine) {
     for (id, w) in e.floating.borrow().iter() {
-        if w.settings.borrow().editing {
+        if w.settings.borrow().beside != Beside::No {
             if let Ok(s) = selected(e, id) {
                 w.settings.send_replace(s);
             }
@@ -644,8 +669,10 @@ fn style(e: &Engine) -> Value {
 fn config(s: &Settings, style: &Value, page: &Value) -> Value {
     let mut all = style.clone();
     all["settings"] = json!(s);
-    if s.editing {
-        all["editing"] = true.into();
+    match s.beside {
+        Beside::No => {}
+        Beside::Form => all["editing"] = true.into(),
+        Beside::Other => all["editing"] = "aside".into(),
     }
     if let Some(settings) = all["settings"].as_object_mut() {
         for key in ["css", "script", "url", "overlay"] {
@@ -881,6 +908,53 @@ mod tests {
             assert!(update(&e, &json!({"enabled":true,"seconds":301})).is_err());
             assert!(e.floating.borrow().is_empty());
             assert!(e.config().window.floating_windows.is_empty());
+        });
+    }
+
+    #[test]
+    fn the_windows_being_arranged_leave_an_open_form_alone() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            for (id, locked) in [("one", false), ("two", false), ("game", true)] {
+                let window = Settings {
+                    id: id.into(),
+                    name: id.into(),
+                    enabled: true,
+                    locked,
+                    ..Default::default()
+                };
+                e.change(|c| c.window.floating_windows.push(window));
+            }
+            for id in ["one", "two", "game"] {
+                let (settings, _) = watch::channel(selected(&e, id).unwrap());
+                let live = Live {
+                    listener: 0,
+                    _task: crate::emote_events::Abort(tokio::task::spawn_local(async {})),
+                    settings,
+                    shot: mpsc::channel(1).0,
+                    info: Value::Null,
+                    no_media: None,
+                };
+                e.floating.borrow_mut().insert(id.into(), live);
+            }
+            let ask = |req: Value| {
+                preview(&e, &req);
+                ["one", "two", "game"].map(|id| e.floating.borrow()[id].settings.borrow().beside)
+            };
+            use Beside::*;
+            assert_eq!(
+                ask(json!({"window":"one","appearance":{"zoom":150}})),
+                [Form, Other, No]
+            );
+            assert_eq!(e.floating.borrow()["one"].settings.borrow().zoom, 150);
+            assert_eq!(ask(json!({"window":"one"})), [No, No, No]);
+            assert_eq!(e.floating.borrow()["one"].settings.borrow().zoom, 100);
+            // A new one has no window yet.
+            assert_eq!(ask(json!({"window":"","appearance":{}})), [Other, Other, No]);
+            // Its window was closed with the form open.
+            end_previews(&e);
+            assert_eq!(ask(json!({"window":""})), [No, No, No]);
         });
     }
 

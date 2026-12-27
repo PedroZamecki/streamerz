@@ -387,7 +387,7 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     if req["request"] == "StreamerzEntityForm" {
         return Ok(
             json!({"kind":kind,"title":tr(if op=="new"{"windows.new"}else{"windows.one"}),"focusField":0,
-            "previewWindow":(op=="configure" && s.enabled).then_some(id),"fields":fields,"new":item,"item":item,"json":!short}),
+            "previewWindow":if op=="configure" && s.enabled {id} else {""},"fields":fields,"new":item,"item":item,"json":!short}),
         );
     }
     let bad = || tr("forms.invalid_field").to_owned();
