@@ -22,6 +22,23 @@ pub fn ours(bytes: &[u8]) -> bool {
     open(bytes).is_some_and(|(root, _)| root["asset"]["generator"] == OURS)
 }
 
+/// Width, height and depth in centimetres of a model already tidied here, without rebuilding it.
+pub fn size(bytes: &[u8]) -> Option<[f64; 3]> {
+    let (mut root, numbers) = open(bytes)?;
+    if root["asset"]["generator"] != OURS {
+        return None;
+    }
+    let roots = scene_roots(&root)?;
+    let mut walk = Bounds::new(numbers);
+    let mut any = false;
+    for at in roots {
+        any |= walk.node(&mut root, at, Pose::NONE, 0, false)?;
+    }
+    let side: [f64; 3] = std::array::from_fn(|k| walk.high[k] - walk.low[k]);
+    let most = side.into_iter().fold(0., f64::max);
+    (any && most.is_finite() && most > 0.).then(|| side.map(|n| n * (SIDE / most) * 100.))
+}
+
 pub struct Model {
     pub bytes: Vec<u8>,
     /// Width, height and depth in centimetres, the largest one 10.
@@ -36,43 +53,58 @@ impl Pose {
     const NONE: Pose = Pose([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]]);
 
     fn turn(&self, p: [f64; 3]) -> [f64; 3] {
-        std::array::from_fn(|k| (0..3).map(|axis| self.0[axis][k] * p[axis]).sum())
+        let [x, y, z, _] = self.0;
+        [
+            x[0] * p[0] + y[0] * p[1] + z[0] * p[2],
+            x[1] * p[0] + y[1] * p[1] + z[1] * p[2],
+            x[2] * p[0] + y[2] * p[1] + z[2] * p[2],
+        ]
     }
 
     fn at(&self, p: [f64; 3]) -> [f64; 3] {
-        let p = self.turn(p);
-        std::array::from_fn(|k| p[k] + self.0[3][k])
+        let [x, y, z] = self.turn(p);
+        let o = self.0[3];
+        [x + o[0], y + o[1], z + o[2]]
     }
 
     fn child(&self, node: &Value) -> Option<Pose> {
-        let numbers = |key: &str, usual: &[f64]| -> Option<Vec<f64>> {
-            match &node[key] {
-                Value::Null => Some(usual.to_vec()),
-                list => {
-                    let list: Vec<f64> = list.as_array()?.iter().map(Value::as_f64).collect::<Option<_>>()?;
-                    (list.len() == usual.len() && list.iter().all(|n| n.is_finite())).then_some(list)
-                }
-            }
-        };
         let own = if node["matrix"].is_null() {
-            let (t, r, s) = (
-                numbers("translation", &[0.; 3])?,
-                numbers("rotation", &[0., 0., 0., 1.])?,
-                numbers("scale", &[1.; 3])?,
-            );
-            let (x, y, z, w) = (r[0], r[1], r[2], r[3]);
+            let t = numbers(node, "translation", [0.; 3])?;
+            let [x, y, z, w] = numbers(node, "rotation", [0., 0., 0., 1.])?;
+            let s = numbers(node, "scale", [1.; 3])?;
             Pose([
                 [1. - 2. * (y * y + z * z), 2. * (x * y + w * z), 2. * (x * z - w * y)].map(|n| n * s[0]),
                 [2. * (x * y - w * z), 1. - 2. * (x * x + z * z), 2. * (y * z + w * x)].map(|n| n * s[1]),
                 [2. * (x * z + w * y), 2. * (y * z - w * x), 1. - 2. * (x * x + y * y)].map(|n| n * s[2]),
-                [t[0], t[1], t[2]],
+                t,
             ])
         } else {
-            let m = numbers("matrix", &[0.; 16])?;
+            let m = numbers(node, "matrix", [0.; 16])?;
             Pose(std::array::from_fn(|row| std::array::from_fn(|k| m[row * 4 + k])))
         };
         let [x, y, z, origin] = own.0;
         Some(Pose([self.turn(x), self.turn(y), self.turn(z), self.at(origin)]))
+    }
+}
+
+fn numbers<const N: usize>(node: &Value, key: &str, usual: [f64; N]) -> Option<[f64; N]> {
+    match &node[key] {
+        Value::Null => Some(usual),
+        list => {
+            let list = list.as_array()?;
+            if list.len() != N {
+                return None;
+            }
+            let mut out = [0.; N];
+            for (dst, val) in out.iter_mut().zip(list) {
+                let n = val.as_f64()?;
+                if !n.is_finite() {
+                    return None;
+                }
+                *dst = n;
+            }
+            Some(out)
+        }
     }
 }
 
@@ -183,12 +215,15 @@ fn picture_of(root: &Value, material: &Value, map: &str) -> Option<usize> {
 
 /// Leaves out the pictures the add-on can't use. Only the one with the colours is worth stopping for.
 fn pictures(root: &mut Value, numbers: &[u8]) -> Result<(), String> {
-    let size = |root: &Value, picture: usize| -> Option<(u32, u32)> {
-        let image = root["images"].get(picture)?;
-        let view = root["bufferViews"].get(image["bufferView"].as_u64()? as usize)?;
-        let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
-        sides(numbers.get(start..start.checked_add(view["byteLength"].as_u64()? as usize)?)?)
-    };
+    let sizes: Vec<Option<(u32, u32)>> = list(root, "images")
+        .iter()
+        .map(|image| {
+            let view = root["bufferViews"].get(image["bufferView"].as_u64()? as usize)?;
+            let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+            sides(numbers.get(start..start.checked_add(view["byteLength"].as_u64()? as usize)?)?)
+        })
+        .collect();
+    let size = |picture: usize| sizes.get(picture).copied().flatten();
     // What each material has under it, over all the parts that wear it.
     let mut bare = BTreeSet::new();
     let mut flat = BTreeSet::new();
@@ -212,7 +247,7 @@ fn pictures(root: &mut Value, numbers: &[u8]) -> Result<(), String> {
             let material = &root["materials"][at];
             let Some(used) = material.pointer(map) else { continue };
             let fits = picture_of(root, material, map)
-                .and_then(|picture| size(root, picture))
+                .and_then(size)
                 .is_some_and(|(w, h)| w <= PICTURE_SIDE && h <= PICTURE_SIDE);
             let good = fits
                 && !bare.contains(&at)
@@ -233,7 +268,7 @@ fn pictures(root: &mut Value, numbers: &[u8]) -> Result<(), String> {
             .collect();
         let points: u64 = used
             .iter()
-            .filter_map(|picture| size(root, *picture))
+            .filter_map(|picture| size(*picture))
             .map(|(w, h)| u64::from(w) * u64::from(h))
             .sum();
         if used.len() <= PICTURES && points <= PIXELS {
@@ -249,9 +284,8 @@ fn pictures(root: &mut Value, numbers: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Goes over the parts that show, keeps only those, and gives every point where it ends up.
-struct Walk<'a> {
-    root: &'a mut Value,
+/// Goes over the parts that show, keeps only those when `prune` is set, and gives every point where it ends up.
+struct Bounds<'a> {
     numbers: &'a [u8],
     low: [f64; 3],
     high: [f64; 3],
@@ -260,68 +294,114 @@ struct Walk<'a> {
     nodes: usize,
 }
 
-impl Walk<'_> {
+impl<'a> Bounds<'a> {
+    fn new(numbers: &'a [u8]) -> Self {
+        Self {
+            numbers,
+            low: [f64::MAX; 3],
+            high: [f64::MIN; 3],
+            points: 0,
+            triangles: 0,
+            nodes: 0,
+        }
+    }
+
     /// Whether something shows from this node on. A skeleton's bones, lights and cameras go.
-    fn node(&mut self, at: usize, pose: Pose, depth: usize) -> Option<bool> {
+    fn node(&mut self, root: &mut Value, at: usize, pose: Pose, depth: usize, prune: bool) -> Option<bool> {
         self.nodes += 1;
         if depth > 64 || self.nodes > 20_000 {
             return None;
         }
-        let node = self.root["nodes"].get(at)?.clone();
-        let pose = pose.child(&node)?;
+        let node = root["nodes"].get(at)?;
+        let pose = pose.child(node)?;
+        let mesh = node["mesh"].as_u64().map(|m| m as usize);
+        let children: Vec<usize> = list(node, "children")
+            .iter()
+            .map(|c| c.as_u64().map(|n| n as usize))
+            .collect::<Option<_>>()?;
         let mut shows = false;
-        if let Some(mesh) = node["mesh"].as_u64() {
-            let parts = self.root["meshes"].get(mesh as usize)?["primitives"]
-                .as_array()?
-                .clone();
+        if let Some(mesh) = mesh {
+            let parts = root["meshes"].get(mesh)?["primitives"].as_array()?;
             shows = !parts.is_empty();
-            for part in &parts {
-                self.part(part, pose)?;
+            for part in parts {
+                self.part(root, part, pose)?;
             }
         }
         let mut kept = Vec::new();
-        for child in list(&node, "children") {
-            if self.node(child.as_u64()? as usize, pose, depth + 1)? {
-                kept.push(child.clone());
+        for child in children {
+            if self.node(root, child, pose, depth + 1, prune)? {
+                if prune {
+                    kept.push(Value::from(child));
+                }
+                shows = true;
             }
         }
-        shows |= !kept.is_empty();
-        let node = self.root["nodes"][at].as_object_mut()?;
-        node.retain(|key, _| matches!(key.as_str(), "mesh" | "matrix" | "translation" | "rotation" | "scale"));
-        if !kept.is_empty() {
-            node.insert("children".into(), kept.into());
+        if prune {
+            let node = root["nodes"][at].as_object_mut()?;
+            node.retain(|key, _| matches!(key.as_str(), "mesh" | "matrix" | "translation" | "rotation" | "scale"));
+            if !kept.is_empty() {
+                node.insert("children".into(), kept.into());
+            }
         }
         Some(shows)
     }
 
-    fn part(&mut self, part: &Value, pose: Pose) -> Option<()> {
-        let of = self.root["accessors"].get(part["attributes"]["POSITION"].as_u64()? as usize)?;
+    fn part(&mut self, root: &Value, part: &Value, pose: Pose) -> Option<()> {
+        let of = root["accessors"].get(part["attributes"]["POSITION"].as_u64()? as usize)?;
         let count = of["count"].as_u64()? as usize;
         self.points += count;
         self.triangles += match part["indices"].as_u64() {
-            Some(at) => self.root["accessors"].get(at as usize)?["count"].as_u64()? as usize / 3,
+            Some(at) => root["accessors"].get(at as usize)?["count"].as_u64()? as usize / 3,
             None => count / 3,
         };
         if self.points > 8_000_000 {
             return None;
         }
-        let view = self.root["bufferViews"].get(of["bufferView"].as_u64()? as usize)?;
+        let view = root["bufferViews"].get(of["bufferView"].as_u64()? as usize)?;
         let start = (view["byteOffset"].as_u64().unwrap_or(0) + of["byteOffset"].as_u64().unwrap_or(0)) as usize;
         let step = view["byteStride"].as_u64().unwrap_or(12) as usize;
+        if count == 0 {
+            return Some(());
+        }
+        let last = start.checked_add((count - 1).checked_mul(step)?)?.checked_add(12)?;
+        let slice = self.numbers.get(start..last)?;
         for n in 0..count {
-            let at = start.checked_add(n.checked_mul(step)?)?;
-            let bytes = self.numbers.get(at..at.checked_add(12)?)?;
-            let point: [f64; 3] =
-                std::array::from_fn(|k| f64::from(f32::from_le_bytes(bytes[k * 4..k * 4 + 4].try_into().unwrap())));
-            for (k, value) in pose.at(point).into_iter().enumerate() {
-                if !value.is_finite() {
-                    return None;
-                }
-                self.low[k] = self.low[k].min(value);
-                self.high[k] = self.high[k].max(value);
+            let bytes = &slice[n * step..n * step + 12];
+            let point = [
+                f64::from(f32::from_le_bytes(bytes[0..4].try_into().unwrap())),
+                f64::from(f32::from_le_bytes(bytes[4..8].try_into().unwrap())),
+                f64::from(f32::from_le_bytes(bytes[8..12].try_into().unwrap())),
+            ];
+            let [x, y, z] = pose.at(point);
+            if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+                return None;
             }
+            self.low = [self.low[0].min(x), self.low[1].min(y), self.low[2].min(z)];
+            self.high = [self.high[0].max(x), self.high[1].max(y), self.high[2].max(z)];
         }
         Some(())
+    }
+}
+
+fn scene_roots(root: &Value) -> Option<Vec<usize>> {
+    let scene = root["scene"].as_u64().unwrap_or(0) as usize;
+    match root["scenes"].get(scene) {
+        Some(scene) => list(scene, "nodes")
+            .iter()
+            .map(|at| at.as_u64().map(|n| n as usize))
+            .collect(),
+        None => {
+            let nodes = list(root, "nodes");
+            let mut child = vec![false; nodes.len()];
+            for node in nodes {
+                for at in list(node, "children").iter().filter_map(Value::as_u64) {
+                    if let Some(slot) = child.get_mut(at as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            Some((0..nodes.len()).filter(|&at| !child[at]).collect())
+        }
     }
 }
 
@@ -387,31 +467,11 @@ pub fn tidy(bytes: &[u8]) -> Result<Model, String> {
             one.remove("extras");
         }
     }
-    let scene = root["scene"].as_u64().unwrap_or(0) as usize;
-    let roots: Vec<Value> = match root["scenes"].get(scene) {
-        Some(scene) => list(scene, "nodes").to_vec(),
-        None => (0..list(&root, "nodes").len())
-            .filter(|at| {
-                !list(&root, "nodes")
-                    .iter()
-                    .any(|n| list(n, "children").iter().any(|c| *c == *at))
-            })
-            .map(Value::from)
-            .collect(),
-    };
-    let mut walk = Walk {
-        root: &mut root,
-        numbers,
-        low: [f64::MAX; 3],
-        high: [f64::MIN; 3],
-        points: 0,
-        triangles: 0,
-        nodes: 0,
-    };
+    let roots = scene_roots(&root).ok_or_else(bad)?;
+    let mut walk = Bounds::new(numbers);
     let mut kept = Vec::new();
     for at in roots {
-        let at = at.as_u64().ok_or_else(bad)? as usize;
-        if walk.node(at, Pose::NONE, 0).ok_or_else(bad)? {
+        if walk.node(&mut root, at, Pose::NONE, 0, true).ok_or_else(bad)? {
             kept.push(Value::from(at));
         }
     }

@@ -85,7 +85,7 @@ fn recover() {
             .map(str::to_owned)
             .filter(|file| dir.join(file).exists());
         let size = match &file {
-            Some(file) if regular(&dir.join(file), MAX_ASSET).ok()? => sides_of(file, fs::read(dir.join(file)).ok()?),
+            Some(file) if regular(&dir.join(file), MAX_ASSET).ok()? => sides_of(file, &fs::read(dir.join(file)).ok()?),
             _ => None,
         };
         let from = note["from"]
@@ -109,12 +109,30 @@ fn recover() {
     }
 }
 
-/// The sides of a file already kept. One put here by hand may hang anywhere in its file: only our own can be seated.
-fn sides_of(file: &str, data: Vec<u8>) -> Option<[f64; 3]> {
-    if file.to_lowercase().ends_with(".glb") && !model::ours(&data) {
-        return None;
+fn is_glb(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
+}
+
+fn picture_size(data: &[u8]) -> Result<[f64; 3], String> {
+    let Some((w, h)) = model::sides(data).filter(|(w, h)| *w > 0 && *h > 0) else {
+        return Err(tr("face.make.unknown").into());
+    };
+    if w > model::PICTURE_SIDE || h > model::PICTURE_SIDE {
+        return Err(trf("face.make.large", &[("side", &model::PICTURE_SIDE.to_string())]));
     }
-    measured(file, data).ok()?.1
+    let most = f64::from(w.max(h));
+    Ok([PICTURE * f64::from(w) / most, PICTURE * f64::from(h) / most, 0.])
+}
+
+/// The sides of a file already kept. One put here by hand may hang anywhere in its file: only our own can be seated.
+fn sides_of(file: &str, data: &[u8]) -> Option<[f64; 3]> {
+    if is_glb(file) {
+        model::size(data)
+    } else {
+        picture_size(data).ok()
+    }
 }
 
 fn number(value: &Value) -> Option<f64> {
@@ -216,18 +234,11 @@ fn place(art: &mut Value, to: [f64; 7]) {
 
 /// How large a file is and where it goes. A model is made into one the add-on takes on the way.
 fn measured(name: &str, data: Vec<u8>) -> Result<(Vec<u8>, Option<[f64; 3]>), String> {
-    if name.to_lowercase().ends_with(".glb") {
+    if is_glb(name) {
         let model = model::tidy(&data)?;
         return Ok((model.bytes, Some(model.size)));
     }
-    let Some((w, h)) = model::sides(&data).filter(|(w, h)| *w > 0 && *h > 0) else {
-        return Err(tr("face.make.unknown").into());
-    };
-    if w > model::PICTURE_SIDE || h > model::PICTURE_SIDE {
-        return Err(trf("face.make.large", &[("side", &model::PICTURE_SIDE.to_string())]));
-    }
-    let most = f64::from(w.max(h));
-    let size = [PICTURE * f64::from(w) / most, PICTURE * f64::from(h) / most, 0.];
+    let size = picture_size(&data)?;
     Ok((data, Some(size)))
 }
 
@@ -844,7 +855,7 @@ async fn start(engine: &Rc<Engine>, req: &Value) -> Result<(), String> {
                 .map_err(|_| tr("face.asset"))?;
             std::io::Write::write_all(&mut fs::File::create(session.draft.0.join(file)).map_err(io)?, &data)
                 .map_err(io)?;
-            session.size = sides_of(file, data);
+            session.size = sides_of(file, &data);
             session.file = Some(file.clone());
         }
         match id.strip_prefix("own:") {
@@ -899,7 +910,7 @@ fn shared(path: &Path) -> Result<(), String> {
     if let Some((file, data)) = look.file {
         std::io::Write::write_all(&mut fs::File::create(session.draft.0.join(&file)).map_err(io)?, &data)
             .map_err(io)?;
-        session.size = sides_of(&file, data);
+        session.size = sides_of(&file, &data);
         session.file = Some(file);
     }
     SESSION.with_borrow_mut(|slot| *slot = Some(session));
