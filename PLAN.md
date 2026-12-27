@@ -398,6 +398,8 @@ For every item:
   own looks, both languages.
 - [x] Measured and tested on drawn heads on Linux, with software and integrated graphics.
 - [x] Drawn, failing, recovering and measured with Direct3D 11 on the Windows laptop.
+- [x] Every camera picture is shown only with the face found in it, on stream and in the preview, checked with a person's film
+  played as a webcam.
 - [ ] By hand on Windows: in a whole OBS, with the real compiler's build (docs/TESTING.md).
 - [ ] With a real camera and real people: glasses, beards, darker rooms, moving fast.
 - [x] As quick as the computer allows, with the choice left to the user: Automatic, Never delay, Lightest or Always exact.

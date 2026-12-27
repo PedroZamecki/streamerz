@@ -502,6 +502,26 @@ after OBS had restarted left the filter on the camera; the microphone of Advance
 Not run: a real camera in a dark room, a real microphone, the walk `face` (it rightly refuses to install the add-on
 while an OBS is open), and anything of this on Windows, where it is only type-checked.
 
+### No delay between a look and the face (1.17.0), on Linux with an i7-1355U and Iris Xe
+
+A film of a person who moves the head as fast as they can was played to the filter as a webcam would (30 pictures a second at
+720p, 313 different ones). It is a private film and is in no repository. A drawn head does the same in the tests. The add-on
+had predicted where the head would be in the window's preview, instead of waiting for the picture's own answer.
+
+| Command | Result |
+|---|---|
+| `face-test clip FILM TRUTH`, the window's preview | Every picture has its own tracking: 0.5 ms behind, 6 px at worst, 30.4 pictures a second. Before: 19 to 40 ms, 74 to 125 px, 22 to 25 a second |
+| The same on stream: Automatic, Always exact, Never delay | 317 of 317 pictures in each, 0.4 ms, 5.4 px at worst, nothing held back |
+| The same with the graphics card and the processor busy | Every picture in all three. Before, Never delay had none of its own in 302 of 317 |
+| On the processor alone | Always exact: all, 67 ms later. Automatic: all but the first 5 |
+| A private OBS on the real card with three heavy pages and the film as its camera | 150 of 150 pictures; 11 ms of 33 a picture; in one run the camera was held back 33 ms |
+| The processor in `latency 30 automatic 30`, old and new in turns, twice | 2.4 and 2.5 s, now 2.6 and 2.6 s, of 9.3 |
+| `ctest` (18, with the moving head as a webcam, on stream and in the preview), Python 10 | Passed |
+| `face-test sync`, `sync dynamic`, `cameras hiccup` | The sound moves with the picture to the sample; an old 1 of 1600 was lost. No delay before a camera's next picture |
+| `face-page.py` in English and dark, Portuguese and light, `--camera` | Passed, looked at |
+| `journeys.py run`, all 16, the ones over 200 ms again alone | Passed, looked at. OBS was open here, so they ran in a process space of their own |
+| `floating-web.py` on Hyprland, Sway, Sway at 150%, X11 with and without a compositor | Passed |
+
 ## Desktop journeys, 2026-12-26
 
 Run `cargo build --profile fast --features dev-ui` and
