@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks the floating windows on Windows, in under a minute. Needs Python 3.10, nothing else.
+"""Checks the floating windows on Windows, in about three minutes. Needs Python 3.10, nothing else.
 
     python dev/windows-floating.py floating.exe --app Streamerz.exe --out pictures
 
@@ -523,10 +523,11 @@ def ideal(scale):
 
 
 # What happens in the page is said in its colours, which is all this test can see of it.
-PAGE = """<!doctype html><style>body{margin:0;height:2000px;font:20px sans-serif}div,input{position:fixed}
+PAGE = """<!doctype html><style>html,body{background:white}body{margin:0;height:2000px;font:20px sans-serif}div,input{position:fixed}
 #a,#c{top:20px;width:80px;height:60px}#a{left:20px;background:#f00}#c{left:200px;background:#00f}
 #b{left:20px;top:100px;width:120px;font-size:20px}#e{left:200px;top:100px;width:40px;height:24px;background:#f00}
-@media(prefers-color-scheme:dark){#e{background:#0f0}}#d{left:0;right:0;top:150px;height:20px;background:#222}</style>
+@media(prefers-color-scheme:dark){#e{background:#0f0}}#d{left:0;right:0;top:150px;height:20px;background:#222}
+#custom{left:270px;top:100px;width:40px;height:24px;background:red}</style><div id=custom class="chat-line__message"></div>
 <div id=a></div><input id=b><div id=c></div><div id=e></div><div id=d></div>
 <script>a.onclick=()=>a.style.background=a.style.background?'#ff0':'#0f0';
 b.oninput=()=>{if(b.value=='rose')c.style.background='#ff0'};
@@ -553,7 +554,7 @@ def web(binary, env, folder, out):
     app = Surface(binary, env)
     opts = dict(content="web", locked=False, x=32, y=32, width=400, height=300, excludeCapture=False)
     shows = dict(url=page.as_uri(), zoom=100, transparent=True, muted=True, opacity=100, reloadSeconds=0,
-                 css="", script="")
+                 chat="twitch", css="#custom{background:lime}", script="")
 
     def send(**changes):
         opts.update(changes)
@@ -577,8 +578,7 @@ def web(binary, env, folder, out):
         while not any("page" in e or "unavailable" in e for e in app.events) and time.monotonic() < end:
             pump(.05)
         if {"unavailable": "engine"} in app.events:
-            print("NOT AVAILABLE: this Windows has no WebView2. The app says to install it.")
-            return
+            raise RuntimeError("This Windows has no WebView2. Install it and run the check again.")
         assert {"page": "ready"} in app.events, app.events
         chat, also = find("Streamerz Chat", None), find("Streamerz Page", None)
         assert chat and also, "a window is missing"
@@ -589,6 +589,14 @@ def web(binary, env, folder, out):
         until("the page isn't on the screen", lambda: sample(left) == red)
         until("the page isn't see-through", lambda: sample(empty) == dark)
         until("the page isn't told that dark is preferred", lambda: sample(on(220, 112)) == green)
+        until("custom CSS lost to the chat style", lambda: sample(on(280, 112)) == green)
+        shows["transparent"] = False
+        send()
+        until("the page stayed see-through", lambda: sample(empty) == 0xFFFFFF)
+        picture(out, "web-opaque", chat, scale, opts, also)
+        shows["transparent"] = True
+        send()
+        until("the page stayed opaque", lambda: sample(empty) == dark)
         user.DestroyWindow(w.HWND(mark))
         until("the page keeps what was behind it", lambda: sample(empty) == 0xFFFFFF)
         picture(out, "web-open", chat, scale, opts, also)
@@ -698,8 +706,7 @@ def chats(binary, env, folder, out):
             if turn == 1:
                 pump(1)
                 if {"unavailable": "engine"} in app.events:
-                    print("NOT AVAILABLE: this Windows has no WebView2. The app says to install it.")
-                    return
+                    raise RuntimeError("This Windows has no WebView2. Install it and run the check again.")
             ready(turn)
             pump(1.2)  # It made itself again by now.
             see(f"{chat}-open", chat)
@@ -852,7 +859,7 @@ def attempt(name, check):
 def in_app(args):
     script = Path(__file__).resolve().with_name("windows-floating-app.py")
     run = sp.run([sys.executable, "-X", "utf8", str(script), str(args.app.resolve()), "--out", str(args.out or "pictures")],
-                 stdout=sp.PIPE, stderr=sp.STDOUT, encoding="utf-8", errors="replace", timeout=240)
+                 stdout=sp.PIPE, stderr=sp.STDOUT, encoding="utf-8", errors="replace", timeout=360)
     print(run.stdout, flush=True)
     assert run.returncode == 0, "see above"
 
@@ -864,6 +871,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path)
     parser.add_argument("--only", choices=["chat", "web", "chats", "app"])
     args = parser.parse_args()
+    if args.only == "app" and not args.app:
+        parser.error("--only app needs --app Streamerz.exe")
     result = None
     if args.out:
         args.out.mkdir(parents=True, exist_ok=True)
