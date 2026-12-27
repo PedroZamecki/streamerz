@@ -334,22 +334,28 @@ They never send input to the current desktop. Build with `cargo build --profile 
 - `python3 -P dev/floating.py` measures both renderers. See [Performance](PERFORMANCE.md#floating-chat).
 - `python3 -P dev/floating-motion.py` (17 seconds) drags and pulls the window with a virtual hand in a hidden Hyprland
   at 125%, films every frame, and fails when it trails the pointer more than a native window does.
-- `python3 -P dev/floating-web.py` (20 seconds) uses a web page by hand on hidden Hyprland, Sway and X11 desktops:
-  see-through, a click, typing, the wheel, clicks that pass while locked, and no processor time once it is still.
+- `python3 -P dev/floating-web.py` (a minute) uses a web page by hand on hidden Hyprland, Sway and X11 desktops:
+  see-through, a click, typing, the wheel, clicks that pass while locked, and no processor time once it is still. Then
+  pages made as the chats of Twitch, YouTube and Kick are (`dev/floating_pages.py`), one with sound and video, and the
+  preview that keeps clear of the form. `--only chats` or `--only run` does half.
   `--costs` measures a still and a moving page. Needs WebKitGTK 4.1 and wtype.
 - The scenario runner includes `tests/scenarios/floating-chat.json`. It needs no display.
 
 ### Windows check
 
-Build the small program here with `cargo xwin build --profile fast -p streamerz-floating --example floating
---features streamerz-floating/test-support --target x86_64-pc-windows-msvc --target-dir target/xwin`. Put it in a folder
-with `dev/windows-floating.py`, `dev/floating.py` and `assets` (its `badges`, `fonts` and `icons`), and take that to
-Windows 10 version 2004 or later with Python 3. There, on a clear main screen, run `python windows-floating.py
-floating.exe` and leave the mouse and keyboard alone for a minute. It opens a white window, clicks only on that and on
-the chat, and prints each step that passed: see-through, focus, clicks, fades, floods, a moving emote, locking, dragging,
-coming back above a topmost game, and whether this Windows keeps the chat out of captures. Then a web page: see-through,
-a click, typing, the wheel, locked, and its processes ending with it. It says how many points each window trails the
-mouse, next to the best any window can do, and what each costs.
+`dev/windows-floating-bundle.sh` builds both programs here and makes `target/windows-floating`, a folder with everything the
+check needs. Take it to Windows 10 version 2004 or later with Python 3 and, on a clear main screen, run in it:
+
+    python -X utf8 windows-floating.py floating.exe --app Streamerz.exe --out pictures
+
+Leave the mouse and keyboard alone until it says Done, in about three minutes. It opens a white window, clicks only on that and
+on the window under test, and says each step that passed: see-through, focus, clicks, fades, floods, a moving emote,
+locking, dragging, coming back above a topmost game, and whether this Windows keeps the chat out of captures. Then a web
+page: see-through, dark, a click, typing, the wheel, locked, and its processes ending with it. Then pages made as the chats
+of Twitch, YouTube and Kick are, one with sound, and the preview that keeps clear of the form. It says how many points each
+window trails the mouse, next to the best any window can do, and what each costs. At last Streamerz itself, with settings in
+a temporary folder and without the mouse: a window called Chat, a second one, a wrong address and every other mistake, the
+form with its preview, and Quit. `--only chat`, `web`, `chats` or `app` does one part. `pictures/result.txt` has all it said.
 
 For the hardware check use a disposable profile. Set the two displays to different scales
 (for example 100% and 150%), with one attached to each GPU if available. Choose each display
@@ -373,6 +379,24 @@ removes its child process.
 | `dev/hidden.py` (release build) | 6.6 MB alone, 13.6 MB with OBS, 6.7 MB with Kick only, 0.00% idle |
 | `dev/crash.py` (release build) | Back with OBS within 0.4 s, stays closed after the fourth |
 | Not run yet | `--release` packaging, the editor on Windows, live accounts, signing, GitHub-only checks |
+
+### Floating windows: names, mistakes, see-through chats (1.17.0), on Linux with an i7-1355U and Iris Xe
+
+| What | Result |
+|---|---|
+| `cargo test --workspace`, clippy, `cargo fmt --check`, `dev/locale.py check`, the script checks of `dev/check.py` | Passed: 2390 tests, 21 ignored |
+| `target/release/Streamerz --scenario tests/scenarios` | 196 of 196 passed |
+| `cargo xwin check --workspace --tests` | Passed |
+| `dev/floating-web.py` on Hyprland at 125%, Sway, Sway at 150%, X11 with and without a compositor | Passed. A still page costs 0 to 0.4% |
+| Public pop-out chats of Twitch, YouTube and Kick, signed out, judged by eye | See-through, readable on light and dark, and only the messages when locked. They stay so as the page changes |
+| `dev/journeys.py run windows` on the five desktops | Passed. On a quiet computer at most one answer in a walk takes over 200 ms (213 to 227), as before |
+| `dev/journeys.py run windows-kinds` and `windows-recovery` on X11, Sway and Hyprland | Passed, with more slow answers while something was compiling. Each desktop has a D-Bus of its own: no page complains about it. A computer without GStreamer's plugins gets one line saying what to install |
+| `dev/ui-smoke.py`, with `--locale pt_BR`, and `dev/mcp_smoke.py` | Passed, 133 tools |
+| `dev/windows-floating-app.py`, 6 runs, three at a time | Passed |
+| `Streamerz.exe` under stock Wine, over its WebSocket | Chat, then Chat 2, and 13 mistakes that say the field and what to do. Stock Wine can't draw the window |
+| `dev/hidden.py` (release build) before and after | 6.4 and 6.4 MB alone, 13.3 and 13.5 with OBS, 6.4 and 6.6 with Kick only, 0.00% idle |
+| `dev/crash.py` (release build) | Back with OBS within 0.5 s, stays closed after the fourth |
+| Not run yet | The Windows check with these pages, the Flatpak, chats while signed in, text inside a page's own frames. Dragging with a tablet or a virtual machine's pointer on Hyprland doesn't move a window |
 
 ### Face filters (1.17.0), on Linux with an i7-1355U and Iris Xe unless it says so
 
