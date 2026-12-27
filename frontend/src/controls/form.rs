@@ -306,7 +306,27 @@ fn sub_route(route: &str, suffix: &str) -> String {
     format!("{}:{suffix}", route.strip_suffix(":save").unwrap_or(route))
 }
 
+/// A floating window beside the form or question that is about it, for as long as this is kept.
+pub struct Preview(String);
+impl Preview {
+    pub fn open(id: &str) -> Self {
+        let preview = Self(id.to_owned());
+        preview.show(json!({}));
+        preview
+    }
+    /// How it would look. Nothing is saved.
+    fn show(&self, appearance: Value) {
+        send(json!({"request": "FrontendFloatingPreview", "window": self.0, "appearance": appearance}));
+    }
+}
+impl Drop for Preview {
+    fn drop(&mut self) {
+        send(json!({"request": "FrontendFloatingPreview", "window": self.0}));
+    }
+}
+
 pub struct Form {
+    preview: Option<Preview>,
     pub model: Value,
     fields: Vec<Field>,
     route: String,
@@ -771,6 +791,33 @@ impl Form {
                 | Field::Button(_) => {}
             }
         }
+        // Closing with Escape, the title bar, Cancel or a successful save all put the window back.
+        let preview = model["previewWindow"].as_str().map(Preview::open);
+        if preview.is_some() {
+            subscriptions.push(cx.subscribe(&cx.entity(), |form, _, _: &Edited, cx| {
+                let mut values = json!({});
+                for change in form.changes(cx) {
+                    let index = change["field"].as_u64().unwrap_or_default() as usize;
+                    if !form.shown(index, cx) {
+                        continue;
+                    }
+                    let field = &form.model["fields"][index];
+                    let Some(key) = field["key"].as_str() else { continue };
+                    let v = &change["value"];
+                    values[key] = if let Some(options) = field["values"].as_array() {
+                        let at = v.as_u64().unwrap_or_default() as usize;
+                        options.get(at).cloned().unwrap_or_default()
+                    } else if let Some(n) = v.as_f64() {
+                        (n.round() as u64).into()
+                    } else {
+                        v.clone()
+                    };
+                }
+                if let Some(preview) = &form.preview {
+                    preview.show(values);
+                }
+            }));
+        }
         // A type that has no form opens as JSON.
         let json_editor = (model["jsonOnly"] == true).then(|| {
             cx.new(|cx| {
@@ -783,6 +830,7 @@ impl Form {
             fields,
             route,
             json_editor,
+            preview,
             error: None,
             pending: false,
             busy_button: None,

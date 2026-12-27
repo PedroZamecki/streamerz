@@ -150,20 +150,20 @@ impl Window {
     }
     /// False: Windows refuses to keep it out of captures.
     unsafe fn rules(&mut self, chat: &Chat) -> bool {
-        if self.had == Some((chat.locked, chat.capture)) {
+        if self.had == Some((chat.through(), chat.capture)) {
             return true;
         }
         let style = WS_EX_TOOLWINDOW
             | WS_EX_LAYERED
             | WS_EX_NOACTIVATE
             | WS_EX_TOPMOST
-            | if chat.locked { WS_EX_TRANSPARENT } else { 0 };
+            | if chat.through() { WS_EX_TRANSPARENT } else { 0 };
         SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style as isize);
         let rule = if chat.capture { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
         if SetWindowDisplayAffinity(self.hwnd, rule) == 0 && chat.capture {
             return false;
         }
-        self.had = Some((chat.locked, chat.capture));
+        self.had = Some((chat.through(), chat.capture));
         true
     }
     unsafe fn show(&mut self, chat: &Chat, screen: &RECT, damage: &[Area]) -> Result {
@@ -272,7 +272,7 @@ pub(crate) fn run(mut chat: Chat) -> Result {
         };
         RegisterClassW(&class);
         if chat.paint.web {
-            chat.web = Web::open();
+            chat.web = Web::open(chat.page["id"].as_str().unwrap_or_default());
             if chat.web.is_none() {
                 return webview::missing();
             }

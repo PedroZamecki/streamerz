@@ -38,6 +38,7 @@ macro_rules! call {
 
 const ENVIRONMENT_10: GUID = GUID::from_u128(0xEE0EB9DF_6F12_46CE_B53F_3F47B9C928E0);
 const CONTROLLER_2: GUID = GUID::from_u128(0xC979903E_D4CA_4228_92EB_47EE3FA96EAB);
+const WEBVIEW_13: GUID = GUID::from_u128(0xF75F09A8_667E_4983_88D6_C8773F315E84);
 const WEBVIEW_8: GUID = GUID::from_u128(0xE9632730_6E1E_43AB_B7B8_7B2C9E62E094);
 const FAILED_2: GUID = GUID::from_u128(0x4DAB9422_46FA_4C3E_A5D2_41D2071D3680);
 const OPTIONS: GUID = GUID::from_u128(0x2FDE08A8_1E9A_4766_8C05_95A9CEB9D1C5);
@@ -234,6 +235,9 @@ struct Page {
     wanted: RefCell<Value>,
     had: RefCell<Value>,
     script: RefCell<Vec<u16>>,
+    /// How often that script was given, and whether the page waits for it to be loaded.
+    given: Cell<u32>,
+    waiting: Cell<bool>,
     size: Cell<(i32, i32)>,
     waits: Cell<u32>,
     locked: Cell<bool>,
@@ -272,6 +276,40 @@ impl Page {
             call!(view, 29, script.as_ptr() => PCWSTR, null_mut() => Com);
         }
     }
+    /// What runs before every page: of all that was asked for, only the last stays.
+    unsafe fn give(&'static self) {
+        let view = self.view.get();
+        let forget = move |id: &[u16]| {
+            if !id.is_empty() {
+                call!(view, 28, id.as_ptr() => PCWSTR);
+            }
+        };
+        forget(&self.script.take());
+        let turn = self.given.get() + 1;
+        self.given.set(turn);
+        let source = wide(&injected(&self.had.borrow()));
+        let done = handler(
+            SCRIPT_ADDED,
+            move |_, id| {
+                // SAFETY: the page is never freed. The name of the script is given for the time of the call.
+                unsafe {
+                    let id = wide(&read(id as PCWSTR));
+                    if self.given.get() != turn {
+                        return forget(&id);
+                    }
+                    self.script.replace(if id.len() > 1 { id } else { Vec::new() });
+                    if self.waiting.take() {
+                        self.load();
+                    }
+                }
+            },
+            |then| call!(view, 27, source.as_ptr() => PCWSTR, then => Com),
+        );
+        if done != OK && self.waiting.take() {
+            self.load();
+        }
+    }
+
     unsafe fn fit(&self) {
         let controller = self.controller.get();
         if !controller.is_null() {
@@ -292,6 +330,17 @@ impl Page {
         if controller.is_null() || o.is_null() || o == had {
             return;
         }
+        if had["transparent"] != o["transparent"] {
+            if let Some(v13) = other(view, &WEBVIEW_13) {
+                let mut profile: Com = null_mut();
+                if call!(v13, 3 + 102, &mut profile => *mut Com) == OK && !profile.is_null() {
+                    // Dark, or as Windows is.
+                    call!(profile, 3 + 6, if o["transparent"] == true { 2 } else { 0 } => i32);
+                    release(profile);
+                }
+                release(v13);
+            }
+        }
         if let Some(sound) = other(view, &WEBVIEW_8) {
             call!(sound, 3 + 78 + 3, i32::from(o["muted"] == true) => i32);
             release(sound);
@@ -307,34 +356,14 @@ impl Page {
             every => SetTimer(self.hwnd, RELOAD, every as u32 * 1000, None) as i32,
         };
         self.had.replace(o.clone());
-        if ["url", "css", "script", "opacity"]
-            .iter()
-            .all(|key| had[*key] == o[*key])
-        {
-            return;
-        }
-        self.waits.set(0);
-        let old = self.script.take();
-        if !old.is_empty() {
-            call!(view, 28, old.as_ptr() => PCWSTR);
-        }
-        let source = wide(&injected(&o));
-        let done = handler(
-            SCRIPT_ADDED,
-            |_, id| {
-                // SAFETY: the page is never freed. The name of the script is given for the time of the call.
-                unsafe {
-                    let id = id as PCWSTR;
-                    if !id.is_null() {
-                        self.script.replace(wide(&read(id)));
-                    }
-                    self.load();
-                }
-            },
-            |then| call!(view, 27, source.as_ptr() => PCWSTR, then => Com),
-        );
-        if done != OK {
-            self.load();
+        if ["url", "css", "script"].iter().any(|key| had[*key] != o[*key]) {
+            self.waits.set(0);
+            self.waiting.set(true);
+            self.give();
+        } else if crate::backdrop::changed(&had, &o) {
+            self.give();
+            let now = wide(&crate::backdrop::script(&o));
+            call!(view, 29, now.as_ptr() => PCWSTR, null_mut() => Com);
         }
     }
 
@@ -422,21 +451,16 @@ impl Page {
     }
 }
 
-/// The user's look and script, for the page itself and not what it holds.
+/// Our look, and the user's look and script, for the page itself and not what it holds.
 fn injected(o: &Value) -> String {
-    let mut css = o["css"].as_str().unwrap_or_default().to_owned();
-    let opacity = o["opacity"].as_u64().unwrap_or(100).min(100);
-    if opacity < 100 {
-        css.push_str(&format!("\nhtml{{opacity:{}!important}}", opacity as f32 / 100.));
-    }
-    let script = o["script"].as_str().unwrap_or_default();
     format!(
-        "if(window===window.top){{const css={},script={};\
+        "{};if(window===window.top){{const css={},script={};\
          const go=()=>{{if(css){{const s=document.createElement('style');s.textContent=css;\
          document.documentElement.appendChild(s)}}if(script)(0,eval)(script)}};\
          document.readyState==='loading'?document.addEventListener('DOMContentLoaded',go,{{once:true}}):go()}}",
-        json!(css),
-        json!(script)
+        crate::backdrop::script(o),
+        json!(o["css"].as_str().unwrap_or_default()),
+        json!(o["script"].as_str().unwrap_or_default())
     )
 }
 
@@ -477,13 +501,16 @@ pub struct Web {
 }
 impl Web {
     /// None: WebView2 isn't there.
-    pub unsafe fn open() -> Option<Self> {
+    /// `name` is this window's part of the browser it shares with the others: whether pages are dark is said of all of it.
+    pub unsafe fn open(name: &str) -> Option<Self> {
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         let library = library()?;
         let start = GetProcAddress(library, c"CreateWebViewEnvironmentWithOptionsInternal".as_ptr().cast())?;
         type Start = unsafe extern "system" fn(bool, i32, PCWSTR, Com, Com) -> i32;
         let start: Start = std::mem::transmute(start);
 
+        let part: String = name.chars().filter(char::is_ascii_alphanumeric).take(48).collect();
+        let part: &'static [u16] = Vec::leak(wide(&format!("Window{part}")));
         let name = windows_sys::w!("Streamerz Page");
         let instance = GetModuleHandleW(null());
         let class = WNDCLASSW {
@@ -518,6 +545,8 @@ impl Web {
             wanted: RefCell::default(),
             had: RefCell::default(),
             script: RefCell::default(),
+            given: Cell::new(0),
+            waiting: Cell::new(false),
             size: Cell::new((1, 1)),
             waits: Cell::new(0),
             locked: Cell::new(false),
@@ -533,7 +562,7 @@ impl Web {
                 say(json!({"unavailable": "engine"}));
                 std::process::exit(0);
             }
-            control(page, environment);
+            control(page, environment, part);
         };
         for options in [first, null_mut()] {
             let done = handler(ENVIRONMENT_MADE, made, |then| {
@@ -642,7 +671,7 @@ impl Web {
 }
 
 /// The page's own part of the engine, private when the engine can.
-unsafe fn control(page: &'static Page, environment: Com) {
+unsafe fn control(page: &'static Page, environment: Com, name: &'static [u16]) {
     let made = move |failed: usize, controller: usize| {
         if (failed as i32) < 0 || controller == 0 {
             // Its processes did not start: this program is started again.
@@ -653,6 +682,7 @@ unsafe fn control(page: &'static Page, environment: Com) {
     if let Some(better) = other(environment, &ENVIRONMENT_10) {
         let mut options: Com = null_mut();
         if call!(better, 3 + 17, &mut options => *mut Com) == OK && !options.is_null() {
+            call!(options, 4, name.as_ptr() => PCWSTR);
             call!(options, 6, 1 => i32);
             let done = handler(
                 CONTROLLER_MADE,

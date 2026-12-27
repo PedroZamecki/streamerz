@@ -26,6 +26,8 @@ pub use windows::{bind, choices, control, request, windows};
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     pub id: String,
+    #[serde(skip)]
+    editing: bool,
     name: String,
     content: String,
     url: String,
@@ -35,6 +37,8 @@ pub struct Settings {
     zoom: u32,
     muted: bool,
     transparent: bool,
+    only_messages: bool,
+    channel_chat: bool,
     reload_seconds: u32,
     kinds: String,
     words: String,
@@ -92,8 +96,11 @@ impl Default for Settings {
             zoom: 100,
             muted: true,
             transparent: true,
+            only_messages: true,
+            channel_chat: false,
             reload_seconds: 0,
             id: CHAT.into(),
+            editing: false,
             name: String::new(),
             content: "chat".into(),
             kinds: String::new(),
@@ -228,6 +235,8 @@ pub struct Live {
     settings: watch::Sender<Settings>,
     shot: mpsc::Sender<oneshot::Sender<Value>>,
     info: Value,
+    /// What to install for sound and video in pages, where they have none.
+    no_media: Option<&'static str>,
 }
 pub fn settings(e: &Engine) -> Settings {
     e.config()
@@ -318,6 +327,9 @@ pub fn sync(e: &Rc<Engine>) {
     for s in windows.iter().filter(|s| s.enabled) {
         if let Some(running) = live.get(&s.id) {
             running.settings.send_if_modified(|had| {
+                if had.editing {
+                    return false;
+                }
                 if had == s {
                     return false;
                 }
@@ -331,6 +343,61 @@ pub fn sync(e: &Rc<Engine>) {
     drop(live);
     drop(config);
     e.hotkeys_sync();
+}
+
+/// The private renderer owns the preview. Never write a temporary position, URL,
+/// script, sound change or an incomplete form to the saved window.
+pub fn preview(e: &Engine, req: &Value) {
+    let Some(id) = req["window"].as_str() else { return };
+    let live = e.floating.borrow();
+    let Some(w) = live.get(id) else { return };
+    let Ok(saved) = selected(e, id) else { return };
+    let mut next = saved.clone();
+    if let Some(patch) = req["appearance"].as_object() {
+        let mut values = json!({});
+        for key in [
+            "zoom",
+            "opacity",
+            "transparent",
+            "onlyMessages",
+            "textSize",
+            "spacing",
+            "foreground",
+            "background",
+            "template",
+            "font",
+            "look",
+            "width",
+            "height",
+            "timestamps",
+            "avatars",
+            "badges",
+            "newestFirst",
+        ] {
+            if let Some(v) = patch.get(key) {
+                values[key] = v.clone();
+            }
+        }
+        next = saved.patch(&values).unwrap_or(saved);
+        next.editing = true;
+    }
+    w.settings.send_if_modified(|had| {
+        if *had == next {
+            return false;
+        }
+        *had = next;
+        true
+    });
+}
+
+pub fn end_previews(e: &Engine) {
+    for (id, w) in e.floating.borrow().iter() {
+        if w.settings.borrow().editing {
+            if let Ok(s) = selected(e, id) {
+                w.settings.send_replace(s);
+            }
+        }
+    }
 }
 
 fn error_key(id: &str) -> String {
@@ -406,6 +473,19 @@ fn start(e: &Rc<Engine>, options: Settings) -> Live {
         settings,
         shot,
         info: Value::Null,
+        no_media: None,
+    }
+}
+
+impl Live {
+    /// It is this computer that has no sound, whichever window and however often it opens: the log has it once, and
+    /// the row of each such window.
+    #[cfg(target_os = "linux")]
+    fn tell_media(&self, s: &Settings) {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        if let Some(package) = self.no_media.filter(|_| web::plays(s)) {
+            TOLD.call_once(|| crate::warn(trf("windows.no_media", &[("package", package)])));
+        }
     }
 }
 
@@ -564,6 +644,9 @@ fn style(e: &Engine) -> Value {
 fn config(s: &Settings, style: &Value, page: &Value) -> Value {
     let mut all = style.clone();
     all["settings"] = json!(s);
+    if s.editing {
+        all["editing"] = true.into();
+    }
     if let Some(settings) = all["settings"].as_object_mut() {
         for key in ["css", "script", "url", "overlay"] {
             settings.remove(key);
@@ -662,6 +745,15 @@ async fn session(
             line=output.next_line()=>{
                 let line=line?.ok_or("Floating chat closed")?;
                 let v:Value=serde_json::from_str(&line)?;
+                #[cfg(target_os="linux")]
+                if v["media"]==false{
+                    if let Some(w)=e.floating.borrow_mut().get_mut(&opts.id){
+                        w.no_media=Some(web::player());
+                        w.tell_media(&opts);
+                    }
+                    crate::host::changed();
+                    continue
+                }
                 if let Some(why) = v["unavailable"].as_str() {
                     return Ok(match why {"capture"=>Trouble::Denied,"engine"=>Trouble::Engine,_=>Trouble::Display});
                 }
@@ -697,6 +789,8 @@ async fn session(
             change=changes.changed()=>{
                 change?;
                 let next=changes.borrow_and_update().clone();
+                #[cfg(target_os="linux")]
+                if let Some(w)=e.floating.borrow().get(&next.id){w.tell_media(&next);}
                 again=next.feed()!=opts.feed();
                 page=match web::page(e,&next){Ok(page)=>page,Err(why)=>return Ok(why)};
                 opts=next;

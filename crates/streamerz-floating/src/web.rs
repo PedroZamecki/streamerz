@@ -39,6 +39,13 @@ macro_rules! library {
 }
 library! {
     gdk_set_allowed_backends: fn(Name);
+    gst_init_check: fn(Any, Any, Any) -> c_int;
+    gst_element_factory_find: fn(Name) -> Any;
+    gst_object_unref: fn(Any);
+    webkit_settings_set_enable_webaudio: fn(Any, c_int);
+    webkit_settings_set_enable_media: fn(Any, c_int);
+    gtk_settings_get_default: fn() -> Any;
+    webkit_web_view_run_javascript: fn(Any, Name, Any, Any, Any);
     gtk_init_check: fn(Any, Any) -> c_int;
     gtk_window_new: fn(c_int) -> Any;
     gtk_window_move: fn(Any, c_int, c_int);
@@ -116,11 +123,28 @@ const NEW_WINDOW: c_int = 1;
 /// Of one page, in MB. A page that wants more is stopped, and that is told.
 const MOST: u32 = 512;
 
+/// For a WebKit that can play nothing: a page is told so when it tries, as by a browser without the sound's format.
+/// `new Audio` is the one thing that starts the player whatever the settings say.
+const SILENT: &CStr = c"(() => {
+    const none = {
+        play() { this.dispatchEvent(new Event('error')); return Promise.reject(new DOMException('', 'NotSupportedError')); },
+        pause() {}, load() {}, canPlayType: () => '',
+    };
+    Object.assign(HTMLUnknownElement.prototype, none);
+    window.Audio = function (src) {
+        const audio = document.createElement('audio');
+        if (src) audio.src = src;
+        return audio;
+    };
+})()";
+
 /// What WebKit calls back into. It lives as long as the process.
 struct Page {
     library: Library,
     view: Any,
     url: RefCell<CString>,
+    /// Whether pages can play sound and video.
+    plays: bool,
     /// The page of now ended in an error, which WebKit follows with "finished".
     broken: Cell<bool>,
     waits: Cell<u32>,
@@ -311,6 +335,21 @@ impl Web {
                 nothing,
             );
             let settings = (l.webkit_web_view_get_settings)(view);
+            // WebKit plays everything through this one part of GStreamer, muted or not, and has no other way: without it
+            // a page with any video or sound stops for ever. Better a page without them.
+            let sink = if (l.gst_init_check)(null_mut(), null_mut(), null_mut()) != 0 {
+                (l.gst_element_factory_find)(c"autoaudiosink".as_ptr())
+            } else {
+                null_mut()
+            };
+            let plays = !sink.is_null();
+            if !plays {
+                (l.webkit_settings_set_enable_webaudio)(settings, 0);
+                (l.webkit_settings_set_enable_media)(settings, 0);
+                say(json!({"media": false}));
+            } else {
+                (l.gst_object_unref)(sink);
+            }
             (l.webkit_settings_set_hardware_acceleration_policy)(settings, policy());
             (l.set)(
                 settings,
@@ -332,6 +371,7 @@ impl Web {
                 library: l,
                 view,
                 url: RefCell::default(),
+                plays,
                 broken: Cell::new(false),
                 waits: Cell::new(0),
                 retry: Cell::new(0),
@@ -464,17 +504,18 @@ impl Web {
         let (page, l) = (self.page, &self.page.library);
         let on = |key: &str| o[key] == true;
         let text = |key: &str| CString::new(o[key].as_str().unwrap_or_default());
-        let mut css = o["css"].as_str().unwrap_or_default().to_owned();
-        let opacity = o["opacity"].as_u64().unwrap_or(100).min(100);
-        if opacity < 100 {
-            css.push_str(&format!("\nhtml{{opacity:{}!important}}", opacity as f32 / 100.));
-        }
         // Before the page, not after it: only a change of these loads it again.
-        let same = ["url", "css", "script", "opacity"]
-            .iter()
-            .all(|key| self.had[*key] == o[*key]);
+        let same = ["url", "css", "script"].iter().all(|key| self.had[*key] == o[*key]);
         // SAFETY: WebKit copies every text it is given.
         unsafe {
+            if self.had["transparent"] != o["transparent"] {
+                (l.set)(
+                    (l.gtk_settings_get_default)(),
+                    c"gtk-application-prefer-dark-theme".as_ptr(),
+                    c_int::from(on("transparent")),
+                    null::<c_char>(),
+                );
+            }
             (l.webkit_web_view_set_is_muted)(page.view, c_int::from(on("muted")));
             let back = if on("transparent") { [0.; 4] } else { [1.; 4] };
             (l.webkit_web_view_set_background_color)(page.view, &back);
@@ -487,18 +528,29 @@ impl Web {
             } else {
                 0
             };
+            if !same || crate::backdrop::changed(&self.had, o) {
+                let nothing = null_mut();
+                let backdrop = CString::new(crate::backdrop::script(o))?;
+                (l.webkit_user_content_manager_remove_all_scripts)(self.content);
+                let script = text("script")?;
+                // Whether it is only for the page itself and not what it holds, and only at its end.
+                for (source, top, end) in [(SILENT, 0, 0), (&backdrop, 1, 0), (&script, 1, 1)] {
+                    if source.is_empty() || (page.plays && top == 0) {
+                        continue;
+                    }
+                    let script = (l.webkit_user_script_new)(source.as_ptr(), top, end, nothing, nothing);
+                    (l.webkit_user_content_manager_add_script)(self.content, script);
+                }
+                if same {
+                    (l.webkit_web_view_run_javascript)(page.view, backdrop.as_ptr(), nothing, nothing, nothing);
+                }
+            }
             if !same {
                 (l.webkit_user_content_manager_remove_all_style_sheets)(self.content);
-                (l.webkit_user_content_manager_remove_all_scripts)(self.content);
+                let css = text("css")?;
                 if !css.is_empty() {
-                    let sheet =
-                        (l.webkit_user_style_sheet_new)(CString::new(css)?.as_ptr(), 1, 0, null_mut(), null_mut());
+                    let sheet = (l.webkit_user_style_sheet_new)(css.as_ptr(), 1, 0, null_mut(), null_mut());
                     (l.webkit_user_content_manager_add_style_sheet)(self.content, sheet);
-                }
-                let script = text("script")?;
-                if !script.is_empty() {
-                    let script = (l.webkit_user_script_new)(script.as_ptr(), 1, 1, null_mut(), null_mut());
-                    (l.webkit_user_content_manager_add_script)(self.content, script);
                 }
             }
         }

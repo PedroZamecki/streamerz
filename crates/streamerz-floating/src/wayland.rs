@@ -409,8 +409,8 @@ struct Surface {
     /// Where the clear pixel is.
     covers: (i32, i32, i32, i32),
     page: Option<(WlSurface, WlSubsurface)>,
-    /// What it was made for.
-    locked: bool,
+    /// What it was made for: locked, and a preview.
+    made: (bool, bool),
     /// The chat, and where it is on that sheet. What it is told counts from the sheet's next commit: all at once.
     surface: WlSurface,
     part: WlSubsurface,
@@ -604,7 +604,10 @@ pub(crate) fn run(chat: &mut Chat) -> Result<bool> {
             let frame = chat.frame();
             if frame.empty && page.is_none() {
                 (surface, buffers, state.ours) = (None, None, None);
-            } else if let Some(surface) = surface.as_mut().filter(|surface| surface.locked == chat.locked) {
+            } else if let Some(surface) = surface
+                .as_mut()
+                .filter(|surface| surface.made == (chat.locked, chat.editing))
+            {
                 show(chat, surface, &mut buffers, &frame, (&shm, &compositor, &q, &mut ids))?;
             } else if let Some(output) = output {
                 let new = |keys| match &chat.web {
@@ -704,7 +707,7 @@ fn open(
         layer,
         covers,
         page: None,
-        locked: chat.locked,
+        made: (chat.locked, chat.editing),
         surface,
         part,
         viewport,
@@ -751,7 +754,9 @@ fn show(
             surface.layer.set_size(covers.2 as u32, covers.3 as u32);
         }
         let clicks = compositor.create_region(q, ());
-        if !chat.locked && surface.page.is_some() {
+        if chat.editing {
+            clicks.add(0, 0, place.w, place.h);
+        } else if !chat.locked && surface.page.is_some() {
             clicks.add(0, 0, place.w, BAR);
             clicks.add(0, 0, EDGE, place.h);
             clicks.add(place.w - EDGE, 0, EDGE, place.h);

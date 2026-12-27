@@ -535,6 +535,10 @@ impl Frontend {
                         if handle_diag_request(&request, &mut crash_info) {
                             continue;
                         }
+                        if request["request"] == "FrontendFloatingPreview" {
+                            super::floating::preview(&engine,&request);
+                            continue;
+                        }
                         if request["request"] == "FrontendDevResult" {
                             if let Some(reply) = request["commandId"].as_u64().and_then(|id| pending.remove(&id)) {
                                 let _ = reply.send(request["result"].as_str().unwrap_or_default().to_owned());
@@ -591,6 +595,7 @@ impl Frontend {
         }
         .await;
 
+        super::floating::end_previews(&engine);
         drop(self.input);
         let result = finish_session(&mut self.child, pid, &mut self.output, result, &mut crash_info).await;
         // The overlay preview is drawn only by the window: it goes with it.
