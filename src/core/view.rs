@@ -2,6 +2,7 @@
 
 use crate::engine::Engine;
 use crate::i18n::{tr, trf};
+pub(super) use crate::model::s as text;
 use crate::model::Obj;
 use serde_json::{json, Value};
 use std::rc::Rc;
@@ -12,8 +13,16 @@ fn number(item: &Obj, key: &str) -> u64 {
 fn signed(item: &Obj, key: &str) -> i64 {
     item.get(key).and_then(Value::as_i64).unwrap_or(0)
 }
-pub(super) fn text<'a>(item: &'a Obj, key: &str) -> &'a str {
-    item.get(key).and_then(Value::as_str).unwrap_or_default()
+/// A row's or a section's state: how it goes (`Health`) and in words.
+pub(super) fn state(health: &str, text: &str) -> Value {
+    json!({"health": health, "text": text})
+}
+pub(super) fn button(id: &str, label: &str, icon: &str) -> Value {
+    json!({"id": id, "label": label, "icon": icon})
+}
+/// A row's buttons, side by side.
+pub(super) fn buttons(list: Vec<Value>) -> Value {
+    json!({"type": "buttons", "buttons": list})
 }
 pub(super) fn flag(item: &Obj, key: &str) -> bool {
     item.get(key).and_then(Value::as_bool).unwrap_or(false)
@@ -204,10 +213,7 @@ pub fn open_page(engine: &Rc<Engine>, domain: &str) {
 /// The model a request asks for, with no page-open effects.
 fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Value, String> {
     if domain == "log" {
-        return Ok(super::log::read(
-            request["level"].as_u64().unwrap_or(1) as usize,
-            request["search"].as_str().unwrap_or_default(),
-        ));
+        return Ok(super::log::read(request));
     }
     if domain == "chat" {
         return super::chat::read(engine, request);

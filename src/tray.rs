@@ -83,6 +83,18 @@ impl ksni::Tray for Tray {
                 ..Default::default()
             }
             .into(),
+            StandardItem {
+                label: tr("floating.toggle").into(),
+                activate: Box::new(|t: &mut Self| t.0.send(Msg::FloatingChat(false))),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: tr("floating.toggle_lock").into(),
+                activate: Box::new(|t: &mut Self| t.0.send(Msg::FloatingChat(true))),
+                ..Default::default()
+            }
+            .into(),
             CheckmarkItem {
                 label: tr("settings.software_render").into(),
                 checked: SOFTWARE.load(Ordering::Relaxed),
@@ -201,6 +213,10 @@ pub async fn run(ui: Sender) {
     std::thread::spawn(move || {
         watch_session_end();
         let open = MenuItem::new(tr("tray.show_hide"), true, None);
+        let floating = MenuItem::new(tr("floating.toggle"), true, None);
+        let lock = MenuItem::new(tr("floating.toggle_lock"), true, None);
+        let float_id = floating.id().clone();
+        let lock_id = lock.id().clone();
         let software = CheckMenuItem::new(
             tr("settings.software_render"),
             true,
@@ -213,12 +229,23 @@ pub async fn run(ui: Sender) {
             crate::warn(format!("no tray icon ({e})"));
             ui.send(Msg::NoTray);
         };
-        let menu_result = menu.append_items(&[&open, &software, &PredefinedMenuItem::separator(), &close]);
+        let menu_result = menu.append_items(&[
+            &open,
+            &floating,
+            &lock,
+            &software,
+            &PredefinedMenuItem::separator(),
+            &close,
+        ]);
         let (open_id, software_id, close_id) = (open.id().clone(), software.id().clone(), close.id().clone());
         let menu_ui = ui.clone();
         MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
             if e.id == open_id {
                 menu_ui.send(Msg::Toggle);
+            } else if e.id == float_id {
+                menu_ui.send(Msg::FloatingChat(false));
+            } else if e.id == lock_id {
+                menu_ui.send(Msg::FloatingChat(true));
             } else if e.id == software_id {
                 menu_ui.send(Msg::SoftwareRender);
             } else if e.id == close_id {

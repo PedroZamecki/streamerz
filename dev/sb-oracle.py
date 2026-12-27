@@ -1,5 +1,5 @@
 # Run test actions in the real Streamer.bot and print what their Log sub-actions wrote.
-# usage: oracle.py cases.json   (a list of {"name", "subActions": [...], "args": {...}, "wait": seconds})
+# usage: uv run --with websockets python -I dev/sb-oracle.py cases.json   (a list of {"name", "subActions": [...], "args": {...}, "wait": seconds})
 # Each case becomes an action "[SZT] name" (with its own sub-actions); the user's actions are kept.
 import json, sys, uuid, time, subprocess, os, glob, asyncio, base64, hashlib, websockets
 SB = os.path.expanduser('~/Games/streamerbot')

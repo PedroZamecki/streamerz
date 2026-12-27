@@ -54,3 +54,97 @@ Sets a live control of an overlay, as its Live tab and its dock do: the overlay'
 
 - A value the control doesn't take (a word for a slider, an option a choice doesn't have) is refused and said in the log; the control keeps its value.
 - An action run by Overlay Control Changed that sets a control doesn't fire the trigger again, so two actions can't set each other forever.
+
+## Show Floating Chat
+
+- Kind: sub-action
+- Code: 99882
+- Type: StreamerzShowFloatingChat
+- Category: Core/Overlays
+
+Show the saved chat window. It uses messages from Chat on this computer. This does not fire Floating Chat Changed.
+
+### Fields
+
+None.
+
+### Arguments
+
+None set.
+
+## Hide Floating Chat
+
+- Kind: sub-action
+- Code: 99883
+- Type: StreamerzHideFloatingChat
+- Category: Core/Overlays
+
+Close the floating window and keep its settings. This does not fire Floating Chat Changed.
+
+### Fields
+
+None.
+
+### Arguments
+
+None set.
+
+## Lock Floating Chat
+
+- Kind: sub-action
+- Code: 99884
+- Type: StreamerzLockFloatingChat
+- Category: Core/Overlays
+
+Set `operation` to `lock`, `unlock` or `toggle`. When locked, clicks reach the game. This does not fire Floating Chat Changed.
+
+### Fields
+
+| Field | Key | What it holds |
+| --- | --- | --- |
+| Operation | `operation` | `lock`, `unlock` or `toggle`. |
+
+### Arguments
+
+None set.
+
+## Floating Chat Look
+
+- Kind: sub-action
+- Code: 99885
+- Type: StreamerzFloatingChatLook
+- Category: Core/Overlays
+
+Set `look` to `default`, `compact` or `bubble`. This does not fire Floating Chat Changed.
+
+### Fields
+
+| Field | Key | What it holds |
+| --- | --- | --- |
+| Style | `look` | `default`, `compact` or `bubble`. |
+
+### Arguments
+
+None set.
+
+## Control Floating Window
+
+- Kind: sub-action
+- Code: 99886
+- Type: StreamerzFloatingWindow
+- Category: Core/Overlays
+
+Shows, hides, locks, moves or changes one of your floating windows (the Floating page). This does not fire Floating
+Window Changed.
+
+### Fields
+
+| Field | Key | What it holds |
+| --- | --- | --- |
+| Name | `window` | The window's name or id. |
+| Operation | `operation` | `show`, `hide`, `toggle`, `lock`, `unlock`, `toggleLock`, `center`, `set`, `load` or `reload`. |
+| Value | `value` | For `set`, the settings to change as JSON, like `{"width": 500}`. For `load`, the address of a web page. |
+
+### Arguments
+
+None set.

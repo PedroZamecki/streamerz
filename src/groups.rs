@@ -2,6 +2,7 @@
 //! settings), the commands and timers it uses, and files such as an overlay. Values live in
 //! `Config.action_group_variables` (read by actions as `%group.name%`); everything else about a group
 //! is its [`Meta`] in `Config.action_groups`. Both travel in an export, so a group is shared whole.
+use crate::engine::PLATFORMS;
 use crate::model::Obj;
 use crate::Config;
 use base64::Engine as _;
@@ -88,9 +89,6 @@ pub enum Kind {
     /// Any value, kept and shared but not shown in the form.
     Hidden,
 }
-
-/// The platforms a `platforms` setting picks from, in the order the form shows them.
-pub const PLATFORMS: [&str; 4] = ["twitch", "youtube", "kick", "tiktok"];
 
 impl Kind {
     /// Every kind, in the order the guide lists them (the guide's test goes through them, and the
@@ -1485,7 +1483,7 @@ fn store_files(meta: &mut Meta, was: &[File]) -> Result<(), String> {
         } else if let Ok(m) = std::fs::metadata(&path) {
             f.size = m.len();
         } else {
-            std::fs::write(&path, b"").map_err(failed)?;
+            crate::fileio::write_atomic(&path, b"").map_err(failed)?;
             f.size = 0;
         }
     }

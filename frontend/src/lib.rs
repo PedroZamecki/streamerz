@@ -7,6 +7,8 @@ mod controls;
 mod dev;
 mod diag;
 pub mod error;
+#[cfg(feature = "test-support")]
+pub mod floating;
 mod i18n;
 mod sidebar;
 mod theme;
@@ -94,11 +96,7 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
     diag::forward_gpui_log();
     (texts.choose)(ready["locale"].as_str().unwrap_or_default());
     i18n::init(texts.lookup).map_err(|error| Box::new(StreamerzError::from(error)))?;
-    diag::mark_ready(
-        ready["logDir"].as_str(),
-        ready["version"].as_str(),
-        ready["debugLog"].as_bool().unwrap_or(false),
-    );
+    diag::mark_ready(ready["logDir"].as_str(), ready["version"].as_str());
     let recovered_crash = ready["recoveredCrash"]
         .is_object()
         .then(|| ready["recoveredCrash"].clone());
@@ -261,9 +259,6 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                         #[cfg(not(feature = "test-support"))]
                         send(json!({"request": "FrontendDevResult", "commandId": value["commandId"], "result": "frontend instrumentation requires dev-ui"}));
                     } else if value["event"] == "core.changed" {
-                        if let Some(debug) = value["debugLog"].as_bool() {
-                            diag::set_debug(debug);
-                        }
                         if value["appearance"].is_object() {
                             cx.update(|cx| theme::follow(&value["appearance"], cx));
                         }
@@ -300,7 +295,7 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                         view.update(cx, |view, cx| {
                             let topics = value["topics"].as_array();
                             if status_may_change(topics.map(Vec::as_slice)) {
-                                view.request_status();
+                                view.status_changed(cx);
                             }
                             view.images_for_forms(topics, cx);
                             if topics.is_some_and(|topics| topics.iter().any(|topic| topic == "preview")) {

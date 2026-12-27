@@ -43,21 +43,20 @@ fn digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
     Ok(Some(Sha256::digest(fs::read(path)?).into()))
 }
 
+fn is_face(package: &Option<Package>) -> bool {
+    package.as_ref().is_some_and(|p| p.manifest.id == addons::FACE.id)
+}
+
 fn inspect(root: &Path, package: Option<Package>, binary: Option<&[u8]>, disabled: bool) -> io::Result<Plan> {
-    let file = |name: &str| {
-        root.join("plugins")
-            .join(name)
-            .join("bin/64bit")
-            .join(format!("{name}.{EXT}"))
-    };
-    let target = file("streamerz-obs");
-    let legacy = file("streamerz-profiler");
+    let face = is_face(&package);
+    let target = file(root, if face { "streamerz-face" } else { "streamerz-obs" });
+    let legacy = file(root, "streamerz-profiler");
     let backup = root.join("streamerz-backups");
     for dir in [target.parent().unwrap(), legacy.parent().unwrap(), &backup] {
         unlinked_dirs(root, dir)?;
     }
     let previous = digest(&target)?;
-    let profiler = digest(&legacy)?;
+    let profiler = if face { None } else { digest(&legacy)? };
     let current = previous.is_some() && previous == binary.map(|binary| Sha256::digest(binary).into());
     Ok(Plan {
         target,
@@ -92,19 +91,30 @@ pub fn detect() -> Result<Plan, &'static str> {
     plan(addons::stored(&addons::OBS))
 }
 
-/// What putting `package` in place would do. The setting root and, on Windows, the shared plugin root
-/// are distinct.
-pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
+/// Where the face filters go: beside the ordinary module, in a folder of their own.
+pub fn face_target() -> Result<PathBuf, String> {
+    let (_, root) = root(&Places::here(), None).map_err(tr)?;
+    Ok(file(&root, "streamerz-face"))
+}
+
+fn file(root: &Path, name: &str) -> PathBuf {
+    root.join("plugins")
+        .join(name)
+        .join("bin/64bit")
+        .join(format!("{name}.{EXT}"))
+}
+
+/// The one OBS here that `package` works with, and the folder its modules go in. On Windows those are not in its
+/// settings, but in a folder shared by everyone.
+fn root(places: &Places, package: Option<&Package>) -> Result<(super::Install, PathBuf), &'static str> {
     let native = cfg!(all(target_arch = "x86_64", any(target_os = "linux", windows)));
     if !native || crate::sandbox::flatpak() {
         return Err("module.unsupported");
     }
-    let places = Places::here();
-    let found = installs(&places);
-    let Some(obs) = found.first() else {
-        return Err("module.no_obs");
-    };
-    if found.len() != 1 || !matches!(obs.kind.as_str(), "native" | "windows") || !obs.root.is_absolute() {
+    let mut found = installs(places);
+    let one = found.len() == 1;
+    let obs = found.pop().ok_or("module.no_obs")?;
+    if !one || !matches!(obs.kind.as_str(), "native" | "windows") || !obs.root.is_absolute() {
         return Err("module.ambiguous");
     }
     let global = fs::read_to_string(obs.root.join("global.ini")).unwrap_or_default();
@@ -112,19 +122,11 @@ pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
         .and_then(|n| n.parse().ok())
         .unwrap_or_default();
     let max_major = package
-        .as_ref()
         .and_then(|package| package.manifest.obs.as_ref())
         .map_or(MAX_MAJOR, |obs| obs.max_major);
-    if !compatible(version, minimum(package.as_ref()), max_major) {
+    if !compatible(version, minimum(package), max_major) {
         return Err("module.incompatible");
     }
-    let disabled = fs::read(obs.root.join("plugin_manager/modules.json"))
-        .ok()
-        .and_then(|data| serde_json::from_slice::<Vec<serde_json::Value>>(&data).ok())
-        .is_some_and(|rows| {
-            rows.iter()
-                .any(|m| m["module_name"] == "streamerz-obs" && m["enabled"] == false)
-        });
     #[cfg(windows)]
     let root = std::env::var_os("ProgramData")
         .map(PathBuf::from)
@@ -133,6 +135,19 @@ pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
         .join("obs-studio");
     #[cfg(not(windows))]
     let root = obs.root.clone();
+    Ok((obs, root))
+}
+
+/// What putting `package` in place would do.
+pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
+    let places = Places::here();
+    let (obs, root) = root(&places, package.as_ref())?;
+    let face = is_face(&package);
+    let module = if face { "streamerz-face" } else { "streamerz-obs" };
+    let disabled = fs::read(obs.root.join("plugin_manager/modules.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice::<Vec<serde_json::Value>>(&data).ok())
+        .is_some_and(|rows| rows.iter().any(|m| m["module_name"] == module && m["enabled"] == false));
     // OBS 33 checks the short plugin layout first. Never install a second
     // copy where the earlier module would silently take precedence.
     #[cfg(target_os = "linux")]
@@ -143,7 +158,10 @@ pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
         .join("obs-studio");
     #[cfg(not(target_os = "linux"))]
     let modern = root.clone();
-    for name in ["streamerz-obs", "streamerz-profiler"] {
+    for name in [Some(module), (!face).then_some("streamerz-profiler")]
+        .into_iter()
+        .flatten()
+    {
         let path = modern.join("plugins").join(name).join(format!("{name}.{EXT}"));
         if unlinked(&path).map_err(|_| "module.unsafe")?.is_some() {
             return Err("module.ambiguous");
@@ -151,7 +169,7 @@ pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
     }
     let binary = package.as_ref().and_then(|package| package.file(None));
     let mut plan = inspect(&root, package, binary.as_deref(), disabled).map_err(|_| "module.unsafe")?;
-    if !plan.current {
+    if !face && !plan.current {
         plan.installed = plan.previous.and_then(|there| addons::version_of(&addons::OBS, &there));
     }
     Ok(plan)
@@ -209,7 +227,15 @@ impl Plan {
         };
         self.write(&binary).map_err(|_| tr("module.failed").to_owned())?;
         if let Some(package) = &self.package {
-            addons::placed(&addons::OBS, &package.manifest.version, &binary);
+            addons::placed(
+                if is_face(&self.package) {
+                    &addons::FACE
+                } else {
+                    &addons::OBS
+                },
+                &package.manifest.version,
+                &binary,
+            );
         }
         Ok(())
     }
@@ -225,7 +251,7 @@ impl Plan {
             drop(file);
             if digest(&tmp)? != Some(Sha256::digest(binary).into())
                 || digest(&self.target)? != self.previous
-                || digest(&self.legacy)? != self.profiler
+                || (!is_face(&self.package) && digest(&self.legacy)? != self.profiler)
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -276,6 +302,24 @@ mod tests {
         assert!(!compatible(33 << 24 | 2, "33.0.3", 33));
         assert!(!compatible(0, "32.0.0", 33));
         assert!(!compatible(34 << 24, "32.0.0", 33));
+    }
+
+    #[test]
+    fn installing_face_only_touches_its_own_binary() {
+        let root = std::env::temp_dir().join(crate::engine::uuid());
+        let main = inspect(&root, None, Some(b"obs"), false).unwrap();
+        main.write(b"obs").unwrap();
+        fs::create_dir_all(main.legacy.parent().unwrap()).unwrap();
+        fs::write(&main.legacy, b"legacy").unwrap();
+        let mut package = addons::fixture("1.0.0", "local");
+        package.manifest.id = addons::FACE.id.into();
+        let plan = inspect(&root, Some(package), Some(b"face"), false).unwrap();
+        assert_ne!(plan.target, main.target);
+        plan.write(b"face").unwrap();
+        assert_eq!(fs::read(plan.target).unwrap(), b"face");
+        assert_eq!(fs::read(main.target).unwrap(), b"obs");
+        assert_eq!(fs::read(main.legacy).unwrap(), b"legacy");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

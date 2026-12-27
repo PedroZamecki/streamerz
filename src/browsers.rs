@@ -65,7 +65,6 @@ fn intern_name(name: &str) -> &'static str {
 }
 
 impl Browser {
-    #[allow(dead_code)]
     pub fn is_firefox_based(&self) -> bool {
         self.engine == BrowserEngine::Firefox
     }
@@ -81,7 +80,6 @@ impl Browser {
     }
 
     /// Brand icon name for this browser (maps to brands/{name}.svg).
-    #[allow(dead_code)]
     pub fn icon(&self) -> &'static str {
         match self.name {
             "Google Chrome" => "googlechrome",
@@ -1014,51 +1012,17 @@ impl Browser {
             }
             if let Some(exe_name) = self.exe.file_name().and_then(|n| n.to_str()) {
                 let exe_path = self.exe.to_string_lossy();
-                let mut buf = vec![0u16; 4096];
-                use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-                use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-                    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-                };
-                use windows_sys::Win32::System::Threading::{
-                    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-                };
-                unsafe {
-                    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-                    if snap != INVALID_HANDLE_VALUE {
-                        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-                        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-                        if Process32FirstW(snap, &mut entry) != 0 {
-                            loop {
-                                let len = entry
-                                    .szExeFile
-                                    .iter()
-                                    .position(|&c| c == 0)
-                                    .unwrap_or(entry.szExeFile.len());
-                                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                                let mut image = None;
-                                if name.eq_ignore_ascii_case(exe_name) {
-                                    let process =
-                                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
-                                    if !process.is_null() {
-                                        let mut size = buf.len() as u32;
-                                        if QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut size) != 0 {
-                                            let n = (size as usize).min(buf.len());
-                                            image = Some(String::from_utf16_lossy(&buf[..n]));
-                                        }
-                                        CloseHandle(process);
-                                    }
-                                }
-                                if process_matches(&exe_path, &name, image.as_deref()) {
-                                    CloseHandle(snap);
-                                    return true;
-                                }
-                                if Process32NextW(snap, &mut entry) == 0 {
-                                    break;
-                                }
-                            }
-                        }
-                        CloseHandle(snap);
-                    }
+                let mut found = false;
+                crate::engine::processes::each_running(|pid, _, name| {
+                    let image = name
+                        .eq_ignore_ascii_case(exe_name)
+                        .then(|| crate::engine::processes::image(pid))
+                        .flatten();
+                    found = process_matches(&exe_path, &name, image.as_deref());
+                    !found
+                });
+                if found {
+                    return true;
                 }
             }
             false

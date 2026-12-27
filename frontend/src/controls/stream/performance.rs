@@ -7,8 +7,10 @@ fn sample_row(index: usize, sample: &Value) -> Value {
         name.push_str(&format!(" / {}", text(&sample["filter"])));
     }
     let ms = |v: &Value| {
-        v.as_f64()
-            .map_or_else(|| tr("studio.profile_unavailable").to_owned(), |n| format!("{n:.2}"))
+        v.as_f64().map_or_else(
+            || tr("studio.profile_unavailable").to_owned(),
+            |n| streamerz_common::fmt::shown_decimal(n, 2),
+        )
     };
     json!({"id":index.to_string(),"cells":[
         {"text":name,"health":if sample["heavy"]==true{"attention"}else{"up"}},
@@ -26,7 +28,10 @@ impl Sections {
                 "studio.stats",
                 &[
                     ("fps", &format!("{:.0}", num(&t["fps"]))),
-                    ("ms", &format!("{:.1}", num(&t["renderMs"]))),
+                    (
+                        "ms",
+                        &streamerz_common::fmt::shown_decimal(num(&t["renderMs"]).into(), 1),
+                    ),
                 ],
             );
             body = body.child(heading(&stats, cx));
@@ -51,7 +56,7 @@ impl Sections {
             json!({"key":"gpu","label":tr("studio.profile_gpu"),"width":104}),
         ];
         let rows = samples.iter().enumerate().map(|(i, s)| sample_row(i, s)).collect();
-        let budget = format!("{:.2}", num(&report["budgetMs"]));
+        let budget = streamerz_common::fmt::shown_decimal(num(&report["budgetMs"]).into(), 2);
         body = body.child(notice::note(&trf("studio.profile_budget", &[("ms", &budget)]), cx));
         if report["truncated"] == true {
             body = body.child(notice::note(tr("studio.profile_limit"), cx));

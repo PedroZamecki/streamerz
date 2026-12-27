@@ -1,8 +1,8 @@
 //! Platform tools: what Streamer.bot only offers as C# methods or not at all, and the sub-actions that
-//! act on every platform at once (PLAN.md, Version 1.9.0). Streamerz-only codes: 99450-99499 TikTok,
+//! act on every platform at once (PLAN.md). Streamerz-only codes: 99450-99499 TikTok,
 //! 99500-99599 Twitch, 99600-99649 Kick, 99650-99699 YouTube, 99720-99749 every platform.
 
-use super::{b, n, new_state, s, Ctx, Engine};
+use super::{b, n, new_state, s, Ctx, Engine, PLATFORMS};
 use crate::model::Obj;
 use serde_json::{json, Value};
 use std::rc::Rc;
@@ -11,9 +11,6 @@ thread_local! {
     /// What AutoMod holds now (see `Engine::note_held`).
     static HELD: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-
-/// The platforms a sub-action can reach, in the order they're tried.
-pub const PLATFORMS: [&str; 4] = ["twitch", "youtube", "kick", "tiktok"];
 
 /// The Helix query that says whose channel and who moderates it.
 const MODERATES: [(&str, &str); 2] = [
@@ -275,7 +272,7 @@ impl Engine {
         }
         let key = crate::rewards::key(platform, &reward);
         let mut counts = (0, 0);
-        self.change(|c| counts = c.rewards.redeemed(&key, &get("userId")));
+        self.change_values(|c| counts = c.rewards.redeemed(&key, &get("userId")));
         let mut out = args.clone();
         out.insert("counter".into(), counts.0.into());
         out.insert("userCounter".into(), counts.1.into());
@@ -1624,10 +1621,11 @@ impl Engine {
             .seen_id(platform, who)
             .ok_or_else(|| format!("{who} hasn't chatted this session"))?;
         let seen = self.chatter(platform, &id);
-        let get = |k: &str| seen.as_ref().and_then(|s| s.args.get(k).cloned()).unwrap_or_default();
-        let name = seen
-            .as_ref()
-            .and_then(|s| s.args.get("user").map(crate::vars::text))
+        let about = seen.as_ref().map(|s| s.args()).unwrap_or_default();
+        let get = |k: &str| about.get(k).cloned().unwrap_or_default();
+        let name = about
+            .get("user")
+            .map(crate::vars::text)
             .unwrap_or_else(|| who.to_string());
         let mut put = |k: &str, v: Value| drop(ctx.args.insert(k.into(), v));
         put("addTargetResult", true.into());

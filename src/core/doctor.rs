@@ -6,7 +6,12 @@
 //! the engine already holds and a few known local files (OBS's and Pear Desktop's own settings).
 //! Passwords found in those files never leave this module.
 
-use crate::{agents::Places, engine::Engine, model::Obj, Config};
+use crate::{
+    agents::Places,
+    engine::Engine,
+    model::{s, Obj},
+    Config,
+};
 use serde_json::{json, Value};
 #[cfg(test)]
 use std::path::Path;
@@ -57,44 +62,50 @@ fn fixes(mut item: Value, ui: Value, mcp: Value) -> Value {
     item
 }
 
-fn s<'a>(o: &'a Obj, key: &str) -> &'a str {
-    o.get(key).and_then(Value::as_str).unwrap_or_default()
-}
-
 fn on(o: &Obj, key: &str) -> bool {
     o.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// Every sub-action of `list`, nested ones (in Ifs, groups) too.
-fn walk<'a>(list: impl Iterator<Item = &'a Obj>, out: &mut Vec<&'a Obj>) {
+/// Visits every sub-action of `list`, nested ones (in Ifs, groups) too, without allocating a Vec.
+fn visit_subs<'a>(list: &'a [Obj], f: &mut impl FnMut(&'a Obj)) {
     for sub in list {
-        out.push(sub);
-        let kids = sub.get("subActions").and_then(Value::as_array);
-        walk(kids.into_iter().flatten().filter_map(Value::as_object), out);
+        f(sub);
+        if let Some(kids) = sub.get("subActions").and_then(Value::as_array) {
+            visit_sub_values(kids, f);
+        }
     }
 }
 
-fn subs(action: &crate::model::Action) -> Vec<&Obj> {
-    let mut out = Vec::new();
-    walk(action.sub_actions.iter(), &mut out);
-    out
+fn visit_sub_values<'a>(list: &'a [Value], f: &mut impl FnMut(&'a Obj)) {
+    for value in list {
+        if let Some(sub) = value.as_object() {
+            f(sub);
+            if let Some(kids) = sub.get("subActions").and_then(Value::as_array) {
+                visit_sub_values(kids, f);
+            }
+        }
+    }
 }
 
 /// The category of a sub-action type from `types.rs`: `OBS Studio/Scenes`, `Streamlabs Desktop`...
 fn sub_category(code: u32) -> &'static str {
     crate::types::SUB_ACTION_INFO
-        .iter()
-        .find(|info| info.0 == code)
-        .map(|info| info.2)
+        .binary_search_by_key(&code, |info| info.0)
+        .ok()
+        .map(|at| crate::types::SUB_ACTION_INFO[at].2)
         .unwrap_or_default()
 }
 
 /// The groups that have pages: the overlays.
 pub fn overlay_groups(c: &Config) -> Vec<String> {
-    crate::groups::all(c)
-        .into_iter()
+    let mut out: Vec<String> = c
+        .action_groups
+        .keys()
         .filter(|g| crate::groups::has_overlay(c, g))
-        .collect()
+        .cloned()
+        .collect();
+    out.sort();
+    out
 }
 
 /// The mistakes in how things refer to each other, which need no live state to find: an action that
@@ -109,16 +120,16 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
     let obs_ids: Vec<&str> = c.obs.connections.iter().map(|x| s(x, "id")).collect();
     let slobs_ids: Vec<&str> = c.slobs.connections.iter().map(|x| s(x, "id")).collect();
     // Who runs which action, besides its own triggers.
-    let mut run_targets = std::collections::HashSet::new();
-    let mut command_triggers = std::collections::HashSet::new();
-    let mut timer_triggers = std::collections::HashSet::new();
+    let mut run_targets: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut command_triggers: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut timer_triggers: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for action in actions {
-        for sub in subs(action) {
+        visit_subs(&action.sub_actions, &mut |sub| {
             let target = s(sub, "actionId");
             if !target.is_empty() {
-                run_targets.insert(target.to_owned());
+                run_targets.insert(target);
             }
-        }
+        });
         for t in action
             .triggers
             .iter()
@@ -126,10 +137,10 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
         {
             match crate::edit::kind(t) {
                 401 => {
-                    command_triggers.insert(s(t, "commandId").to_owned());
+                    command_triggers.insert(s(t, "commandId"));
                 }
                 701 => {
-                    timer_triggers.insert(s(t, "timerId").to_owned());
+                    timer_triggers.insert(s(t, "timerId"));
                 }
                 _ => {}
             }
@@ -141,11 +152,11 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
         .filter(|g| crate::groups::listed(c, g))
         .collect();
     for action in actions {
-        let target = json!({"what": "action", "id": action.id, "name": action.name});
+        let target = || json!({"what": "action", "id": action.id, "name": action.name});
         let patch = |field: &str| json!({"tool": "patch_entity", "what": "action", "id": action.id, "field": field});
         if action.enabled
             && action.triggers.is_empty()
-            && !run_targets.contains(&action.id)
+            && !run_targets.contains(action.id.as_str())
             && !connected.contains(action.group.as_str())
         {
             out.push(fixes(
@@ -159,7 +170,7 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
                         "It has no triggers and no other action or overlay runs it. Add a trigger, or run it from another action.",
                     ),
                     format!("action_no_triggers:{}", action.id),
-                    target.clone(),
+                    target(),
                 ),
                 json!({"page": "Actions", "itemId": action.id}),
                 patch("triggers"),
@@ -177,7 +188,7 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
                         "It has no sub-actions. Add a step, such as a chat message.",
                     ),
                     format!("action_no_subactions:{}", action.id),
-                    target.clone(),
+                    target(),
                 ),
                 json!({"page": "Actions", "itemId": action.id}),
                 patch("subActions"),
@@ -196,17 +207,17 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
                             "The queue this action uses no longer exists. Pick another queue, or the default one.",
                         ),
                         format!("action_missing_queue:{}", action.id),
-                        target.clone(),
+                        target(),
                     ),
                     json!({"page": "Actions", "itemId": action.id}),
                     json!({"tool": "patch_entity", "what": "action", "id": action.id, "patch": {"queue": crate::engine::DEFAULT_QUEUE}}),
                 ));
             }
         }
-        for sub in subs(action) {
-            let code = crate::edit::kind(sub) as u32;
+        visit_subs(&action.sub_actions, &mut |sub| {
             let wanted = s(sub, "actionId");
             if !wanted.is_empty() && !action_ids.contains(wanted) {
+                let code = crate::edit::kind(sub) as u32;
                 let blocker = code == 4;
                 out.push(fixes(
                     about(
@@ -227,15 +238,16 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
             }
             let connection = s(sub, "connectionId");
             if connection.is_empty() {
-                continue;
+                return;
             }
+            let code = crate::edit::kind(sub) as u32;
             let category = sub_category(code);
             let (app, known, kind) = if category.starts_with("OBS Studio") {
                 ("OBS Studio", &obs_ids, "obs_connection")
             } else if category.starts_with("Streamlabs Desktop") {
                 ("Streamlabs Desktop", &slobs_ids, "slobs_connection")
             } else {
-                continue;
+                return;
             };
             if !known.contains(&connection) {
                 out.push(fixes(
@@ -255,7 +267,7 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
                     json!({"tool": "get", "what": kind}),
                 ));
             }
-        }
+        });
         for t in &action.triggers {
             let (code, field, list, what) = match crate::edit::kind(t) {
                 401 => (401, "commandId", &command_ids, "command"),
@@ -286,11 +298,11 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
     // Commands.
     let mut aliases: std::collections::HashMap<String, Vec<(&str, &str)>> = Default::default();
     for command in &c.commands {
-        let (id, name) = (s(command, "id"), s(command, "name"));
-        let target = json!({"what": "command", "id": id, "name": name});
         if command.get("enabled").and_then(Value::as_bool) == Some(false) {
             continue;
         }
+        let (id, name) = (s(command, "id"), s(command, "name"));
+        let target = || json!({"what": "command", "id": id, "name": name});
         if s(command, "response").trim().is_empty() && !command_triggers.contains(id) {
             out.push(fixes(
                 about(
@@ -303,7 +315,7 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
                         "It has no reply and no action has a Command Triggered trigger for it. Give it a reply, or add the trigger to an action.",
                     ),
                     format!("command_does_nothing:{id}"),
-                    target.clone(),
+                    target(),
                 ),
                 json!({"page": "Commands", "itemId": id}),
                 json!({"tool": "patch_entity", "what": "command", "id": id, "field": "response"}),
@@ -321,7 +333,7 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
                         "No platform is ticked, so no chat message runs it. Tick the platforms it should answer on.",
                     ),
                     format!("command_no_sources:{id}"),
-                    target.clone(),
+                    target(),
                 ),
                 json!({"page": "Commands", "itemId": id}),
                 json!({"tool": "patch_entity", "what": "command", "id": id, "patch": {"sources": crate::core::quick::PLATFORMS.iter().map(|p| p.1).sum::<u64>()}}),
@@ -360,7 +372,7 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
     // Timers.
     for timer in c.timers.iter().filter(|t| on(t, "enabled")) {
         let (id, name) = (s(timer, "id"), s(timer, "name"));
-        let target = json!({"what": "timer", "id": id, "name": name});
+        let target = || json!({"what": "timer", "id": id, "name": name});
         if !timer_triggers.contains(id) {
             out.push(fixes(
                 about(
@@ -373,7 +385,7 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
                         "No action has a Timed Actions trigger for it. Add the trigger to an action, or turn the timer off.",
                     ),
                     format!("timer_runs_nothing:{id}"),
-                    target.clone(),
+                    target(),
                 ),
                 json!({"page": "Timers", "itemId": id}),
                 json!({"tool": "create_simple_automation", "trigger": {"timer": id}}),
@@ -391,7 +403,7 @@ pub fn structure(c: &Config, overlays: &[String]) -> Vec<Value> {
                         "Set how many seconds it waits between runs.",
                     ),
                     format!("timer_bad_interval:{id}"),
-                    target,
+                    target(),
                 ),
                 json!({"page": "Timers", "itemId": id}),
                 json!({"tool": "patch_entity", "what": "timer", "id": id, "patch": {"interval": 600}}),
@@ -449,22 +461,36 @@ fn service_category(service: &str) -> &'static str {
 /// everything); `selected` (service ids such as `obs`, `twitch`, `overlays`) also lists the services
 /// asked about that are not set up yet, so a step can say "Not set up" instead of nothing.
 pub fn doctor(engine: &Rc<Engine>, scope: &str, selected: &[String]) -> Result<Value, String> {
+    doctor_with_agents(engine, scope, selected, None)
+}
+
+/// Like [`doctor`], reusing an already-collected agent scan so callers do not read assistant configs twice.
+pub(super) fn doctor_with_agents(
+    engine: &Rc<Engine>,
+    scope: &str,
+    selected: &[String],
+    precomputed_agents: Option<&[crate::agents::Found]>,
+) -> Result<Value, String> {
     let scope = if scope.is_empty() { "all" } else { scope };
     if !SCOPES.contains(&scope) {
         return Err(format!("scope: one of {}", SCOPES.join(", ")));
     }
-    let server = crate::agents::Server::this(crate::core::read::mcp_url(
-        &engine.config().websockets.address,
-        engine.config().websockets.port.into(),
-        &engine.config().websockets.endpoint,
-    ));
-    let agents = if matches!(scope, "all" | "agents") {
-        crate::agents::found(&Places::here(), &server)
+    let owned_agents;
+    let agents: &[crate::agents::Found] = if !matches!(scope, "all" | "agents") {
+        &[]
+    } else if let Some(found) = precomputed_agents {
+        found
     } else {
-        Vec::new()
+        let server = crate::agents::Server::this(crate::core::read::own_mcp_url(&engine.config()));
+        owned_agents = crate::agents::found(&Places::here(), &server);
+        &owned_agents
     };
-    let report = crate::core::requirements::report(engine, "", None)?;
-    let mut result = checkup(engine, scope, selected, &report, &agents);
+    let report = if matches!(scope, "all" | "accounts" | "obs" | "automations" | "integrations") {
+        crate::core::requirements::report(engine, "", None)?
+    } else {
+        Value::Null
+    };
+    let mut result = checkup(engine, scope, selected, &report, agents, None);
     // OBS's own files: read only for a full or OBS checkup, never in tests (they'd read this computer's).
     if matches!(scope, "all" | "obs") && !cfg!(test) {
         let inv = crate::obs_setup::inventory::read(&Places::here());
@@ -536,6 +562,7 @@ fn checkup(
     selected: &[String],
     report: &Value,
     agents: &[crate::agents::Found],
+    known_overlays: Option<&[String]>,
 ) -> Value {
     let mut checks = Vec::new();
     if let Some(reason) = crate::secrets::locked_reason() {
@@ -686,8 +713,18 @@ fn checkup(
                 json!({"tool": "core_view", "domain": "spotify"}),
             ));
         }
-        let overlays = overlay_groups(&config);
-        checks.extend(structure(&config, &overlays));
+        let owned_overlays;
+        let overlays: &[String] = match known_overlays {
+            Some(list) => list,
+            None if matches!(scope, "all" | "automations" | "overlays") => {
+                owned_overlays = overlay_groups(&config);
+                &owned_overlays
+            }
+            None => &[],
+        };
+        if matches!(scope, "all" | "automations" | "obs" | "overlays") {
+            checks.extend(structure(&config, overlays));
+        }
         if !config.websockets.auto_start {
             checks.push(fixes(
                 check(
@@ -910,13 +947,9 @@ fn present(secret: &str) -> bool {
 /// and the checkup's totals.
 pub fn setup_overview(engine: &Rc<Engine>) -> Value {
     let places = Places::here();
-    let (server, workspace, setup_completed, servers, stream_apps, integrations, counts) = {
+    let (server, workspace, setup_completed, overlays, servers, stream_apps, integrations, counts) = {
         let c = engine.config();
-        let server = crate::agents::Server::this(crate::core::read::mcp_url(
-            &c.websockets.address,
-            c.websockets.port.into(),
-            &c.websockets.endpoint,
-        ));
+        let server = crate::agents::Server::this(crate::core::read::own_mcp_url(&c));
         let overlays = overlay_groups(&c);
         let setup_completed = c.setup_completed;
         let servers = json!({
@@ -961,6 +994,7 @@ pub fn setup_overview(engine: &Rc<Engine>) -> Value {
             server,
             c.workspace,
             setup_completed,
+            overlays,
             servers,
             stream_apps,
             integrations,
@@ -992,7 +1026,7 @@ pub fn setup_overview(engine: &Rc<Engine>) -> Value {
         let status = engine.cloud.status();
         json!({"signedIn": status.account.is_some(), "saved": engine.cloud.has_session()})
     };
-    let summary = checkup(engine, "all", &[], &report, &agents)["summary"].take();
+    let summary = checkup(engine, "all", &[], &report, &agents, Some(&overlays))["summary"].take();
     json!({
         "version": crate::brand::VERSION,
         "workspace": if workspace.is_automation() { "automation" } else { "moderation" },
@@ -1029,8 +1063,7 @@ pub fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
 /// A path's folder exists: for tests that make fake installs.
 #[cfg(test)]
 fn make(path: &Path, text: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
+    crate::fileio::write_atomic(path, text.as_bytes()).unwrap();
 }
 
 #[cfg(test)]

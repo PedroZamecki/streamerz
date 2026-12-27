@@ -771,7 +771,7 @@ pub(crate) async fn call_body(
     };
     let url = format!("{base}{path}");
     for attempt in 0..2 {
-        let response = crate::http::request(method, &url, &headers, payload)
+        let response = crate::http::call(method, &url, &headers, payload)
             .await
             .map_err(|e| (0, e))?;
         if (200..300).contains(&response.status) {

@@ -2,9 +2,10 @@
 //! WinRT speech on Windows), optional neural voices (`Streamerz-Voice` with Piper, Kokoro and
 //! Pocket TTS), and user-made voices (Kokoro mixes, Pocket TTS recordings and audio effects).
 use super::pages::{button, button_if, confirm, danger};
+use super::sounds::text;
 use super::view::{column, note};
 use crate::automation::schema::{F, W};
-use crate::engine::Engine;
+use crate::engine::{speech::number, Engine};
 use crate::i18n::{tr, trf};
 use crate::model::Obj;
 use crate::voice::neural;
@@ -659,7 +660,7 @@ pub fn preview(engine: &Rc<Engine>, form_kind: &str, value: &Value) -> Result<Va
             if item.get("consent").and_then(Value::as_bool) != Some(true) {
                 return Err(tr("voices.needs_consent").into());
             }
-            let path = text_field(&item, "recording");
+            let path = text(&item, "recording");
             if path.is_empty() {
                 return Err(tr("voices.needs_recording").into());
             }
@@ -1080,25 +1081,6 @@ pub fn external_form(engine: &Rc<Engine>, kind: &str) -> Option<Result<Value, St
     })))
 }
 
-fn number(item: &Obj, key: &str, or: f64) -> f64 {
-    item.get(key)
-        .and_then(|v| {
-            v.as_f64()
-                .or_else(|| v.as_str().and_then(|s| crate::fmt::parse_number(s.trim())))
-        })
-        .filter(|n| n.is_finite())
-        .unwrap_or(or)
-}
-
-fn text_field(item: &Obj, key: &str) -> String {
-    item.get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .trim_matches('"')
-        .to_string()
-}
-
 fn pick_effect(item: &Obj) -> String {
     match item.get("effect") {
         Some(Value::Number(n)) => match n.as_u64().unwrap_or(0) {
@@ -1114,7 +1096,7 @@ fn pick_effect(item: &Obj) -> String {
 }
 
 fn build_mix(item: &Obj, existing_id: Option<&str>) -> Result<crate::voice::CustomVoice, String> {
-    let name = text_field(item, "name");
+    let name = text(item, "name");
     if existing_id.is_none() && name.is_empty() {
         return Err(tr("voices.needs_name").into());
     }
@@ -1125,7 +1107,7 @@ fn build_mix(item: &Obj, existing_id: Option<&str>) -> Result<crate::voice::Cust
         ("voice3", "share3"),
         ("voice4", "share4"),
     ] {
-        let v = text_field(item, vk);
+        let v = text(item, vk);
         let share = number(item, sk, 0.0);
         if v.is_empty() || share <= 0.0 {
             continue;
@@ -1142,7 +1124,7 @@ fn build_mix(item: &Obj, existing_id: Option<&str>) -> Result<crate::voice::Cust
         return Err(tr("voices.mix_needs_two").into());
     }
     let lang = {
-        let l = text_field(item, "language");
+        let l = text(item, "language");
         if l.is_empty() {
             "en-US".into()
         } else {
@@ -1173,11 +1155,11 @@ fn build_effect(
     item: &Obj,
     existing_id: Option<&str>,
 ) -> Result<crate::voice::CustomVoice, String> {
-    let name = text_field(item, "name");
+    let name = text(item, "name");
     if existing_id.is_none() && name.is_empty() {
         return Err(tr("voices.needs_name").into());
     }
-    let base_voice = text_field(item, "baseVoice");
+    let base_voice = text(item, "baseVoice");
     if base_voice.is_empty() {
         return Err(tr("voices.needs_base").into());
     }
@@ -1206,14 +1188,14 @@ fn build_effect(
 }
 
 fn save_clone(engine: &Rc<Engine>, item: &Obj, existing: Option<&crate::voice::CustomVoice>) -> Result<Value, String> {
-    let name = text_field(item, "name");
+    let name = text(item, "name");
     if name.is_empty() {
         return Err(tr("voices.needs_name").into());
     }
     if item.get("consent").and_then(Value::as_bool) != Some(true) {
         return Err(tr("voices.needs_consent").into());
     }
-    let path = text_field(item, "recording");
+    let path = text(item, "recording");
     if path.is_empty() {
         return Err(tr("voices.needs_recording").into());
     }
@@ -1246,7 +1228,7 @@ fn save_clone(engine: &Rc<Engine>, item: &Obj, existing: Option<&crate::voice::C
 
 pub fn save_external(engine: &Rc<Engine>, kind: &str, item: Obj) -> Option<Result<Value, String>> {
     if let Some(voice) = kind.strip_prefix("voice_say:") {
-        let text = text_field(&item, "text");
+        let text = text(&item, "text");
         if text.is_empty() {
             return Some(Err(tr("voices.needs_text").into()));
         }
@@ -1305,7 +1287,7 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: Obj) -> Option<Resul
         };
         return Some(match existing.kind {
             crate::voice::CustomKind::Mix => {
-                if text_field(&item, "name").is_empty() {
+                if text(&item, "name").is_empty() {
                     return Some(Err(tr("voices.needs_name").into()));
                 }
                 build_mix(&item, Some(&existing.id)).map(|custom| {
@@ -1316,7 +1298,7 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: Obj) -> Option<Resul
             }
             crate::voice::CustomKind::Clone => save_clone(engine, &item, Some(&existing)),
             crate::voice::CustomKind::Effect => {
-                if text_field(&item, "name").is_empty() {
+                if text(&item, "name").is_empty() {
                     return Some(Err(tr("voices.needs_name").into()));
                 }
                 build_effect(engine, &item, Some(&existing.id)).map(|custom| {

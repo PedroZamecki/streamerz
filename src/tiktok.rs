@@ -218,7 +218,6 @@ pub enum TikTokStatus {
 pub enum TikTokCmd {
     Connect,
     Disconnect,
-    RefreshGifts,
 }
 
 /// Where one way of reading the live is.
@@ -401,18 +400,8 @@ impl Runner {
         {
             self.connect();
         }
-        let mut queued = None;
-        while let Some(cmd) = match queued.take() {
-            Some(cmd) => Some(cmd),
-            None => self.rx.recv().await,
-        } {
+        while let Some(cmd) = self.rx.recv().await {
             match cmd {
-                TikTokCmd::RefreshGifts => {
-                    queued = refresh_command(gifts::refresh(&self.engine), &mut self.rx).await;
-                    if queued.is_some() {
-                        gifts::invalidate();
-                    }
-                }
                 TikTokCmd::Connect if !self.engine.uses("tiktok") => {}
                 TikTokCmd::Connect => self.connect(),
                 TikTokCmd::Disconnect => {
@@ -603,23 +592,6 @@ fn reconnect_wait(base: u64, consecutive_errors: u32) -> u64 {
     }
     let shift = (consecutive_errors - 1).min(5);
     base.saturating_mul(1u64 << shift).min(60.max(base))
-}
-
-/// A catalog read must not delay Connect or Disconnect. Repeated refresh clicks share the read.
-async fn refresh_command(
-    refresh: impl std::future::Future<Output = Result<Value, String>>,
-    commands: &mut mpsc::UnboundedReceiver<TikTokCmd>,
-) -> Option<TikTokCmd> {
-    tokio::pin!(refresh);
-    loop {
-        tokio::select! {
-            _ = &mut refresh => return None,
-            command = commands.recv() => match command {
-                Some(TikTokCmd::RefreshGifts) => {},
-                command => return command,
-            },
-        }
-    }
 }
 
 /// How long each way waits before it is tried again, by how many times in a row it failed.
@@ -1083,7 +1055,7 @@ async fn live(
                                 let mut args = stream_info(false);
                                 args.insert("channel".into(), channel.into());
                                 engine.fire(T_TIKTOK_STREAM_OFFLINE, "TikTokStreamOffline", "TikTok", "tiktok", &args, |_| true);
-                                engine.emit("TikTok", "StreamOffline", || json!(args));
+                                engine.emit("TikTok", "StreamOffline", || &args);
                                 return Err(LiveEnd::Standby { never_live: false });
                             }
                             if joining && name == "chat" && is_prejoin_comment(&data, way_joined) {
@@ -1137,14 +1109,14 @@ fn joined(engine: &Rc<Engine>, channel: &str, room: u64, shared: &Shared) {
             &args,
             |_| true,
         );
-        engine.emit("TikTok", "StreamOnline", || json!(args));
+        engine.emit("TikTok", "StreamOnline", || &args);
         engine.reset_first_words(Some("tiktok"));
         crate::core::stream::tiktok_live_started(engine);
     }
     engine.fire(T_TIKTOK_CONNECTED, "TikTokConnected", "TikTok", "tiktok", &args, |_| {
         true
     });
-    engine.emit("TikTok", "Connected", || json!(args));
+    engine.emit("TikTok", "Connected", || &args);
 }
 
 /// Reuse the browser's existing device cookie instead of downloading an anonymous page each lookup.
@@ -1334,7 +1306,7 @@ fn disconnected(engine: &Rc<Engine>, channel: &str) {
         &args,
         |_| true,
     );
-    engine.emit("TikTok", "Disconnected", || json!(args));
+    engine.emit("TikTok", "Disconnected", || &args);
 }
 
 /// One TikTok event (TikTok-Live-Connector names and fields, as webcast.rs makes them): its
@@ -1427,7 +1399,7 @@ pub fn handle_tiktok_event(engine: &Rc<Engine>, channel: &str, event: &str, d: &
     engine.fire(kind, name, "TikTok", "tiktok", &args, |t| {
         event != "gift" || gifts::matches_args(t, &args)
     });
-    engine.emit("TikTok", ev, || json!(args));
+    engine.emit("TikTok", ev, || &args);
     if event == "chat" {
         let flag = |k: &str| d[k].as_bool().unwrap_or(false);
         engine.chat(&Chat {
@@ -1647,26 +1619,6 @@ pub mod tests {
             String::new()
         });
         assert_eq!(said, 2, "again for a new stream");
-    }
-
-    #[test]
-    fn disconnect_interrupts_a_slow_catalog_read_and_refresh_clicks_are_coalesced() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let (send, mut commands) = mpsc::unbounded_channel();
-                send.send(TikTokCmd::RefreshGifts).unwrap();
-                send.send(TikTokCmd::Disconnect).unwrap();
-                let next = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    refresh_command(std::future::pending(), &mut commands),
-                )
-                .await
-                .unwrap();
-                assert!(matches!(next, Some(TikTokCmd::Disconnect)));
-            });
     }
 
     #[test]

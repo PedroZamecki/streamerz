@@ -227,7 +227,9 @@ exec jq -r "$4" ref.json
             self.assertNotIn("sccache", text, f"{name} must not use sccache on GHA cache")
             self.assertNotIn("SCCACHE_GHA_ENABLED", text)
         self.assertIn('shared-key: "linux-lint"', lint)
-        self.assertIn("voice -> voice/target", lint)
+        # The cache action reads the target folder from inside the workspace's own.
+        self.assertIn("voice -> target", lint)
+        self.assertNotIn("voice -> voice/target", lint)
         self.assertIn('shared-key: "linux-release"', build)
         self.assertIn('shared-key: "windows-release"', build)
         self.assertIn("Cache Streamerz-Voice (Linux)", build)

@@ -49,6 +49,13 @@ pub fn dispatch(message: &serde_json::Value, handle: AnyWindowHandle, view: &Ent
 fn run(command: &str, view: &Entity<Frontend>, window: &mut Window, cx: &mut App) -> String {
     let (name, argument) = command.split_once(' ').unwrap_or((command, ""));
     match name {
+        "floating-proof" if std::env::var_os("STREAMERZ_FLOAT_COMPARE").is_some() => {
+            crate::floating::proof::compare(cx)
+        }
+        "floating-only" if std::env::var_os("STREAMERZ_FLOAT_COMPARE").is_some() && cx.windows().len() == 2 => {
+            window.remove_window();
+            "ok".into()
+        }
         "page" => {
             let known = view
                 .read(cx)
@@ -257,6 +264,7 @@ fn run(command: &str, view: &Entity<Frontend>, window: &mut Window, cx: &mut App
             let cache = cache.read(cx);
             json!({"count": cache.len(), "bytes": cache.bytes()}).to_string()
         }
+        "shot" if view.read(cx).camera_on(cx) => "Stop the camera preview first".into(),
         "shot" => {
             let path = argument.trim();
             match window.render_to_image() {

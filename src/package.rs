@@ -11,7 +11,7 @@
 //! changes, [`install`] brings it in, [`pack`] and [`checks`] are for the person sharing.
 
 use crate::groups::{self, Meta};
-use crate::model::Obj;
+use crate::model::{s, Obj};
 use crate::Config;
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -309,9 +309,6 @@ fn isolate_conflicts(c: &Config, export: &mut Obj, group: &str) {
     fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
         v.get(k).and_then(Value::as_str).unwrap_or("")
     }
-    fn obj_str<'a>(o: &'a Obj, k: &str) -> &'a str {
-        o.get(k).and_then(Value::as_str).unwrap_or("")
-    }
 
     let mut ext_action_ids: HashSet<String> = c
         .actions
@@ -330,26 +327,26 @@ fn isolate_conflicts(c: &Config, export: &mut Obj, group: &str) {
     let mut ext_command_ids: HashSet<String> = c
         .commands
         .iter()
-        .filter(|o| obj_str(o, "group") != group && !own_commands.contains(obj_str(o, "id")))
-        .map(|o| obj_str(o, "id").to_string())
+        .filter(|o| s(o, "group") != group && !own_commands.contains(s(o, "id")))
+        .map(|o| s(o, "id").to_string())
         .collect();
     let mut ext_command_names: HashSet<String> = c
         .commands
         .iter()
-        .filter(|o| obj_str(o, "group") != group && !own_commands.contains(obj_str(o, "id")))
-        .map(|o| obj_str(o, "name").to_string())
+        .filter(|o| s(o, "group") != group && !own_commands.contains(s(o, "id")))
+        .map(|o| s(o, "name").to_string())
         .collect();
     let mut ext_timer_ids: HashSet<String> = c
         .timers
         .iter()
-        .filter(|o| obj_str(o, "group") != group && !own_timers.contains(obj_str(o, "id")))
-        .map(|o| obj_str(o, "id").to_string())
+        .filter(|o| s(o, "group") != group && !own_timers.contains(s(o, "id")))
+        .map(|o| s(o, "id").to_string())
         .collect();
     let mut ext_timer_names: HashSet<String> = c
         .timers
         .iter()
-        .filter(|o| obj_str(o, "group") != group && !own_timers.contains(obj_str(o, "id")))
-        .map(|o| obj_str(o, "name").to_string())
+        .filter(|o| s(o, "group") != group && !own_timers.contains(s(o, "id")))
+        .map(|o| s(o, "name").to_string())
         .collect();
 
     let pick_name = |base: &str, taken: &mut HashSet<String>| -> String {
@@ -1672,7 +1669,7 @@ mod tests {
         m.files.push(text_file("notes.txt", "token oauth:abcdef"));
         groups::set_meta(&mut c, "Wheel", m).unwrap();
         c.actions.actions[0].sub_actions =
-            vec![serde_json::from_value(json!({"type": 6, "command": "calc.exe"})).unwrap()];
+            vec![serde_json::from_value(json!({"type": 6, "command": "calc.exe"})).unwrap()].into();
         let found = checks(&c, "Wheel").join("\n");
         for part in [
             "version",
@@ -1732,7 +1729,7 @@ mod tests {
             // A program inside has to be confirmed.
             e.change(|c| {
                 c.actions.actions[0].sub_actions =
-                    vec![serde_json::from_value(json!({"type": 6, "command": "calc.exe"})).unwrap()]
+                    vec![serde_json::from_value(json!({"type": 6, "command": "calc.exe"})).unwrap()].into()
             });
             let risky = ask(json!({"request": "StreamerzTemplateExport", "group": "Wheel"}))
                 .await

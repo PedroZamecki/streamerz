@@ -5,7 +5,7 @@ Verifies compatibility across sibling repositories when present:
 1. Extension protocol schema and manifest CSP rules (streamerz-extension)
 2. Kick VPS relay routes, env vars, deployment files and copy rules (streamerz-web/vps-relay)
 3. Add-ons: each repository's release key is pinned here and its releases speak this Streamerz's protocol
-4. Web Studio format-1 .streamerz overlay packages against desktop importer rules (streamerz-web)
+4. Format-1 .streamerz overlays downloaded from an account against desktop importer rules (streamerz-web)
 
 Missing sibling repositories are skipped gracefully (useful in isolated CI) unless
 --strict-missing is passed. Any contract mismatch fails strictly with a non-zero exit code.
@@ -30,14 +30,11 @@ ROOT = Path(__file__).resolve().parent.parent
 
 MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 
-EXPECTED_STUDIO_KINDS = (
+EXPECTED_WEB_KINDS = (
     "clock",
     "goal",
     "now-playing",
     "starting-soon",
-    "alert-card",
-    "multi-chat",
-    "camera-frame",
 )
 
 # Exact 36 setting kinds from src/groups.rs and docs/OVERLAYS.md.
@@ -458,7 +455,7 @@ def check_vps_relay_contract(web_dir: Path | None) -> CheckResult:
     return CheckResult("kick-vps-relay", "PASS", "routes, env vars, Dockerfile, systemd unit and copy clean")
 
 
-# --- 3. Web Studio -> Desktop Overlay Format-1 Contract ---
+# --- 3. Overlays of an account -> Desktop Overlay Format-1 Contract ---
 
 
 def valid_file_name(segment: str) -> bool:
@@ -690,23 +687,24 @@ def validate_format1_zip(
     return errors
 
 
-def check_studio_format1_contract(web_dir: Path | None) -> CheckResult:
+def check_web_format1_contract(web_dir: Path | None) -> CheckResult:
     if web_dir is None:
-        return CheckResult("studio-format1", "SKIP", "streamerz-web sibling repo not found")
-    templates_js = web_dir / "src" / "lib" / "templates.js"
-    if not templates_js.is_file():
-        return CheckResult("studio-format1", "SKIP", f"templates.js not found in {web_dir}")
+        return CheckResult("web-format1", "SKIP", "streamerz-web sibling repo not found")
+    if not (web_dir / "src/lib/overlay-model.js").is_file():
+        return CheckResult("web-format1", "SKIP", f"overlay-model.js not found in {web_dir}")
     if not (web_dir / "node_modules" / "fflate").is_dir():
-        return CheckResult("studio-format1", "SKIP", f"node_modules/fflate not installed in {web_dir}")
+        return CheckResult("web-format1", "SKIP", f"node_modules/fflate not installed in {web_dir}")
 
     node_script = (
-        "import { KINDS, createDraft, buildManifest, packageOverlay } from './src/lib/templates.js';"
+        "import { readFileSync } from 'node:fs';"
+        "import { FONT_FILES, packageOverlay } from './src/lib/templates.js';"
+        "import { KINDS, TITLES } from './src/lib/overlay-model.js';"
+        # The fonts the site puts in every package.
+        "const fonts = Object.fromEntries(FONT_FILES.map((name) => [name, readFileSync('public/studio-fonts/' + name)]));"
         "const out = { kinds: KINDS, packages: {} };"
         "for (const kind of KINDS) {"
-        "  const draft = createDraft(kind);"
-        "  const zip = packageOverlay(draft);"
+        "  const zip = packageOverlay({ id: 'contract', template_kind: kind, title: TITLES[kind], config: {} }, fonts);"
         "  out.packages[kind] = {"
-        "    manifest: buildManifest(draft),"
         "    zipBase64: Buffer.from(zip).toString('base64')"
         "  };"
         "}"
@@ -721,24 +719,24 @@ def check_studio_format1_contract(web_dir: Path | None) -> CheckResult:
             timeout=30,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return CheckResult("studio-format1", "FAIL", "Failed to execute Node template generator", [str(exc)])
+        return CheckResult("web-format1", "FAIL", "Failed to execute Node template generator", [str(exc)])
 
     if proc.returncode != 0:
         err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        return CheckResult("studio-format1", "FAIL", "Node template generator failed", [err_msg])
+        return CheckResult("web-format1", "FAIL", "Node template generator failed", [err_msg])
 
     try:
         payload = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        return CheckResult("studio-format1", "FAIL", "Invalid JSON from Node template generator", [str(exc)])
+        return CheckResult("web-format1", "FAIL", "Invalid JSON from Node template generator", [str(exc)])
 
     errors: list[str] = []
     kinds = payload.get("kinds") or []
     packages = payload.get("packages") or {}
 
-    missing_kinds = [k for k in EXPECTED_STUDIO_KINDS if k not in kinds]
+    missing_kinds = [k for k in EXPECTED_WEB_KINDS if k not in kinds]
     if missing_kinds:
-        errors.append(f"templates.js missing expected Studio template kinds: {', '.join(missing_kinds)}")
+        errors.append(f"overlay-model.js misses kinds an account may hold: {', '.join(missing_kinds)}")
 
     validated_count = 0
     for kind in kinds:
@@ -753,8 +751,8 @@ def check_studio_format1_contract(web_dir: Path | None) -> CheckResult:
         validated_count += 1
 
     if errors:
-        return CheckResult("studio-format1", "FAIL", f"{len(errors)} issue(s) across {validated_count} template(s)", errors)
-    return CheckResult("studio-format1", "PASS", f"{validated_count} Studio templates validated against format-1 rules")
+        return CheckResult("web-format1", "FAIL", f"{len(errors)} issue(s) across {validated_count} template(s)", errors)
+    return CheckResult("web-format1", "PASS", f"{validated_count} overlays validated against format-1 rules")
 
 
 # --- 4. Add-ons Contract ---
@@ -805,10 +803,49 @@ def check_addons_contract(obs_dir: Path | None, extension_dir: Path | None) -> C
     return CheckResult("add-ons", "PASS", "release keys pinned, protocols agree")
 
 
+# --- 5. Face filters ---
+
+
+def validate_face(repo: Path, root: Path = ROOT) -> list[str]:
+    """The looks, the places and the words of the face filters are the same on both sides."""
+    ours = (root / "crates/streamerz-common/src/faces.rs").read_text(encoding="utf-8")
+    table = ours[ours.index("\nlooks! {"):ours.index("COLOURED")]
+    looks = {name: line[0] for line in re.findall(r'^    "(\w+)": (.+);$', table, re.M) for name in re.findall(r'"(\w+)"', line[1])}
+    made = {}
+    for path in (repo / "face/looks").glob("*.json"):
+        look = json.loads(path.read_text(encoding="utf-8"))
+        made[look["id"]] = look["group"]
+    errors = [f"{name}: {looks.get(name)} here, {made.get(name)} in the module" for name in sorted(looks.keys() | made.keys())
+              if looks.get(name) != made.get(name)]
+    face = (root / "src/core/face.rs").read_text(encoding="utf-8")
+    places = re.findall(r'"(\w+)"', re.search(r"PLACES: &\[&str\] = &\[(.*?)\];", face, re.S)[1])
+    theirs = re.findall(r'\{"(\w+)", \{\d', (repo / "face/look.h").read_text(encoding="utf-8"))
+    if sorted(places) != sorted(theirs):
+        errors.append(f"places: {sorted(set(places) ^ set(theirs))}")
+    words = [(word, int(bit)) for word, bit in re.findall(r'\("(\w+)", (\d+), \d+, "Obs', face)]
+    names = re.findall(r'"(\w+)"', re.search(r"names\[\] = \{(.*?)\}", (repo / "face/tracking.h").read_text(encoding="utf-8"))[1])
+    if words != [(word, 1 << at) for at, word in enumerate([*names, "found", "lost"])]:
+        errors.append(f"words: {words} here, {names} in the module")
+    return errors
+
+
+def check_face_contract(obs_dir: Path | None) -> CheckResult:
+    if obs_dir is None or not (obs_dir / "face/looks").is_dir():
+        return CheckResult("face-filters", "SKIP", "sibling repo not found, or without the face filters")
+    try:
+        errors = validate_face(obs_dir)
+    except (OSError, TypeError, KeyError, ValueError) as exc:
+        errors = [f"can't be read: {exc}"]
+    if errors:
+        return CheckResult("face-filters", "FAIL", f"{len(errors)} issue(s)", errors)
+    return CheckResult("face-filters", "PASS", "looks, places and words agree")
+
+
 def run_all_contracts(
     web_dir: Path | None = None,
     extension_dir: Path | None = None,
     strict_missing: bool = False,
+    obs_dir: Path | None = None,
 ) -> list[CheckResult]:
     resolved_ext = find_sibling_repo(
         "streamerz-extension",
@@ -826,13 +863,15 @@ def run_all_contracts(
         "streamerz-obs",
         preferred_subpaths=("scripts/component.py",),
         env_var="STREAMERZ_OBS_DIR",
+        override=obs_dir,
     )
     # If preferred web_dir has vps-relay but not node_modules, keep them cleanly resolvable.
     results = [
         check_extension_contract(resolved_ext),
         check_vps_relay_contract(resolved_web),
-        check_studio_format1_contract(resolved_web),
+        check_web_format1_contract(resolved_web),
         check_addons_contract(resolved_obs, resolved_ext),
+        check_face_contract(resolved_obs),
     ]
     if strict_missing:
         for res in results:

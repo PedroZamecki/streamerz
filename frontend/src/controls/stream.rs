@@ -7,6 +7,10 @@ mod feed;
 mod lighter;
 #[path = "stream/live.rs"]
 pub(crate) mod live;
+#[path = "stream/maker.rs"]
+mod maker;
+#[path = "stream/mirror.rs"]
+mod mirror;
 #[path = "stream/performance.rs"]
 mod performance;
 #[path = "stream/transitions.rs"]
@@ -32,6 +36,8 @@ const NARROW_BAR: f32 = 1000.;
 
 #[derive(Default)]
 pub(super) struct Studio {
+    maker: Option<Box<maker::Maker>>,
+    mirror: Option<Box<mirror::Mirror>>,
     tab: String,
     right: String,
     canvas: String,
@@ -1020,10 +1026,10 @@ impl Sections {
                 })
             })
             .clone();
-        if table.read(cx).delegate().model != model || table.read(cx).delegate().fit != width {
+        if table.read(cx).delegate().model.as_ref() != &model || table.read(cx).delegate().fit != width {
             table.update(cx, |table, cx| {
                 let rows = table.delegate_mut();
-                rows.model = model;
+                rows.model = model.into();
                 rows.fit = width;
                 rows.layout();
                 let selected = list(&rows.model["rows"]).iter().position(|r| r["selected"] == true);
@@ -2015,7 +2021,10 @@ impl Sections {
                                 .flex_shrink_0()
                                 .text_size(px(FONT_CAPTION))
                                 .text_color(theme::quiet(cx))
-                                .child(trf("studio.db", &[("value", &format!("{db:.1}"))])),
+                                .child(trf(
+                                    "studio.db",
+                                    &[("value", &streamerz_common::fmt::shown_decimal(f64::from(db), 1))],
+                                )),
                         ),
                 )
                 .child(

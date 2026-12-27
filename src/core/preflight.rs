@@ -830,12 +830,21 @@ pub async fn discover_all(engine: &Engine) -> Vec<(String, Inventory)> {
             .map(|c| (c.id, c.name))
             .collect()
     };
-    let mut out = Vec::with_capacity(targets.len());
     let prefs = engine.config().obs_output_prefs.clone();
-    for (id, name) in targets {
-        if let Ok(mut inv) = outputs::discover(obs.as_ref(), &id).await {
-            outputs::apply_prefs(&mut inv, &prefs);
-            out.push((name, inv));
+    let results = futures_util::future::join_all(targets.into_iter().map(|(id, name)| {
+        let obs = obs.clone();
+        async move { (id.clone(), name, outputs::discover(obs.as_ref(), &id).await) }
+    }))
+    .await;
+    let mut out = Vec::with_capacity(results.len());
+    for (id, name, found) in results {
+        match found {
+            Ok(mut inv) => {
+                outputs::apply_prefs(&mut inv, &prefs);
+                outputs::seen_outputs(engine, &id, &inv);
+                out.push((name, inv));
+            }
+            Err(_) => outputs::forget_streaming(&id),
         }
     }
     out
@@ -1835,8 +1844,6 @@ mod tests {
 
             let inv = Inventory {
                 connection_id: "main".into(),
-                canvases: vec![],
-                capabilities: vec![],
                 outputs: vec![
                     make_output("main", "obs", "main", "Main stream", Some("twitch")),
                     make_output("main", "aitum-multistream", "Kick", "Kick", Some("kick")),
@@ -1856,6 +1863,7 @@ mod tests {
                     ),
                     make_output("main", "aitum-multistream", "TikTok", "TikTok", Some("tiktok")),
                 ],
+                ..Inventory::default()
             };
 
             let report = evaluate_inventories(&engine, &[("Studio".into(), inv)], None);
@@ -1878,12 +1886,11 @@ mod tests {
             set_output_choice(&engine, "main", "aitum-multistream", "Kick", 5).unwrap();
             let inv2 = Inventory {
                 connection_id: "main".into(),
-                canvases: vec![],
-                capabilities: vec![],
                 outputs: vec![
                     make_output("main", "obs", "main", "Main stream", Some("twitch")),
                     make_output("main", "aitum-multistream", "Kick", "Kick", Some("kick")),
                 ],
+                ..Inventory::default()
             };
             let report2 = evaluate_inventories(&engine, &[("Studio".into(), inv2)], None);
             assert!(report2.ready);
@@ -1968,9 +1975,8 @@ mod tests {
             // A required output on that platform is held back too.
             let inv = Inventory {
                 connection_id: "main".into(),
-                canvases: vec![],
-                capabilities: vec![],
                 outputs: vec![make_output("main", "aitum-multistream", "Kick", "Kick", Some("kick"))],
+                ..Inventory::default()
             };
             let report = evaluate_inventories(&engine, &[("Studio".into(), inv)], None);
             assert_eq!(report.outputs[0].status, "blocked");

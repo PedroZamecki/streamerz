@@ -1,9 +1,14 @@
 # Developing Streamerz
 
-Rules for commits, branches and releases are in `CLAUDE.md` (also `AGENTS.md`); the plan is `PLAN.md`,
-and what's covered is `COVERAGE.md`.
+The project's rules (commits, branches, releases, recovery, writing) are in [AGENTS.md](AGENTS.md), and the plan,
+with the reason of each decision, in [PLAN.md](PLAN.md). Also:
 
-The required pattern for UI work is in `docs/UI.md`.
+- [COVERAGE.md](COVERAGE.md): what is built of Streamer.bot.
+- [docs/UI.md](docs/UI.md): the required pattern for UI work.
+- [docs/RECOVERY.md](docs/RECOVERY.md): what can go wrong in each part and how it comes back.
+- [docs/TESTING.md](docs/TESTING.md): the layers of tests, and a table of every script in `dev/`.
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md): what the program costs, why, and how to measure it.
+- [docs/SIGNING.md](docs/SIGNING.md): how the releases are signed.
 
 ## Setup
 
@@ -27,11 +32,12 @@ cargo build --release
 ### Fast builds and testing
 
 Full release builds use LTO. For day-to-day iteration, `.cargo/config.toml` and `Cargo.toml` provide a
-`[profile.fast]` (`opt-level = 1`, incremental, line-table debug info):
+`fast` profile: our own crates aren't optimized (that alone took most of the build), the dependencies are, and
+builds are incremental with line-table debug info. Never measure speed or memory on it, only on a release build:
 
 ```
 cargo fcheck                  # fast type-check
-cargo fbuild                  # fast optimized dev binary -> target/fast/Streamerz
+cargo fbuild                  # dev binary -> target/fast/Streamerz
 cargo frun                    # build & run target/fast/Streamerz
 cargo ftest                   # run all tests
 cargo ftest twitch::tests     # run only matching unit tests
@@ -312,15 +318,15 @@ STREAMERZ_SAMPLES=/tmp/sbsamples cargo test real_samples
 ## The real Streamer.bot as a test oracle
 
 Behaviour the docs don't spell out (field values, formatting, flow) is checked against the real
-Streamer.bot (`~/Games/streamerbot`, under Wine through Lutris): test actions are written into its
-`actions.json`, it's restarted, each is run with `DoAction` over its WebSocket, and its log shows what
+Streamer.bot (`~/Games/streamerbot`, under the system's Wine: Lutris's Proton crashes it at start): test actions are written into its
+`actions.json`, it's restarted (`dev/sb.sh`), each is run with `DoAction` over its WebSocket, and its log shows what
 their Log sub-actions printed. Back up its `data/` first and put it back after; nothing from it goes in
 the repo.
 
 ```
 cp -a ~/Games/streamerbot/data /tmp/sb-data-backup
-uv run --with websockets python -I oracle.py cases.json
-/tmp/sbx/sb.sh stop; rm -rf ~/Games/streamerbot/data; cp -a /tmp/sb-data-backup ~/Games/streamerbot/data
+uv run --with websockets python -I dev/sb-oracle.py cases.json
+dev/sb.sh stop; rm -rf ~/Games/streamerbot/data; cp -a /tmp/sb-data-backup ~/Games/streamerbot/data
 ```
 
 `cases.json` is a list of `{"name", "subActions", "args", "triggers", "queue": "Q", "run": false, "wait"}`;
@@ -346,138 +352,8 @@ on an HTTP error); Run a Program's lines are output0..N split on `\n` (keeping `
 broadcaster skips cooldowns and permissions, so those follow the docs. The cases also accept `commands`,
 `groups` and `timers`, written into commands.json, users.dat and settings.json.
 
-`oracle.py`:
-
-```python
-# Run test actions in the real Streamer.bot and print what their Log sub-actions wrote.
-# usage: oracle.py cases.json   (a list of {"name", "subActions": [...], "args": {...}, "wait": seconds})
-# Each case becomes an action "[SZT] name" (with its own sub-actions); the user's actions are kept.
-import json, sys, uuid, time, subprocess, os, glob, asyncio, base64, hashlib, websockets
-SB = os.path.expanduser('~/Games/streamerbot')
-cases = json.load(open(sys.argv[1]))
-def sid(): return str(uuid.uuid4())
-def fill(subs, parent=None):
-    for i, s in enumerate(subs):
-        s.setdefault('id', sid()); s.setdefault('weight', 0.0); s.setdefault('parentId', parent)
-        s.setdefault('enabled', True); s['index'] = i
-        # base fields last, as Streamer.bot writes them
-        for k in ('id', 'weight', 'type', 'parentId', 'enabled', 'index'):
-            s[k] = s.pop(k)
-        if 'subActions' in s: fill(s['subActions'], s['id'])
-def stop():
-    subprocess.run(['pkill', '-f', 'Streamer.bot.exe'])
-    for _ in range(30):
-        if subprocess.run(['pgrep', '-f', 'Streamer.bot.exe'], capture_output=True).returncode: return
-        time.sleep(1)
-    subprocess.run(['pkill', '-9', '-f', 'Streamer.bot.exe']); time.sleep(2)
-def start():
-    subprocess.Popen(['setsid', 'lutris', 'lutris:rungameid/1'], env=dict(os.environ, LUTRIS_SKIP_INIT='1'),
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(90):
-        time.sleep(2)
-        if b':8080 ' in subprocess.run(['ss', '-ltn'], capture_output=True).stdout: time.sleep(4); return
-    sys.exit('Streamer.bot did not start')
-subprocess.run(['/tmp/sbx/sb.sh', 'stop'])
-path = f'{SB}/data/actions.json'
-data = json.load(open(path, encoding='utf-8-sig'))
-data['actions'] = [a for a in data['actions'] if not a['name'].startswith('[SZT]')]
-names = []
-ids = {c['name']: sid() for c in cases}
-ids['Q'] = sid()
-ids['G'] = sid()
-ids['C'] = sid()
-ids['C2'] = sid()
-ids['C3'] = sid()
-ids['C4'] = sid()
-ids['T'] = sid()
-ids['WC'] = sid()
-ids['WS'] = sid()
-data['queues'] = [q for q in data['queues'] if not q.get('name','').startswith('szt')] + [{'id': ids['Q'], 'name': 'sztQ', 'blocking': True}]
-def refs(o):
-    if isinstance(o, dict): return {k: refs(v) for k, v in o.items()}
-    if isinstance(o, list): return [refs(v) for v in o]
-    if isinstance(o, str) and o.startswith('@') and o[1:] in ids: return ids[o[1:]]
-    return o
-for c in cases:
-    c['subActions'] = refs(c['subActions'])
-    fill(c['subActions'])
-    name = '[SZT] ' + c['name']; names.append(name)
-    data['actions'].append({"id": ids[c['name']], "queue": ids[c["queue"]] if c.get("queue") else "00000000-0000-0000-0000-000000000000", "enabled": True,
-        "excludeFromHistory": False, "excludeFromPending": False, "name": name, "group": "SZT", "alwaysRun": False,
-        "randomAction": c.get('random', False), "concurrent": c.get('concurrent', False), "triggers": refs(c.get("triggers", [])),
-        "subActions": c['subActions'], "collapsedGroups": []})
-open(path, 'w', encoding='utf-8-sig').write(json.dumps(data, ensure_ascii=False, separators=(',', ':')))
-for fname, key in (('users.dat', 'groups'), ('commands.json', 'commands')):
-    extra = [refs(x) for c in cases for x in c.get(key, [])]
-    if extra:
-        fp = f'{SB}/data/{fname}'
-        dd = json.load(open(fp, encoding='utf-8-sig'))
-        dd[key] = [x for x in dd[key] if not x.get('name', '').startswith('szt')] + extra
-        open(fp, 'w', encoding='utf-8-sig').write(json.dumps(dd, ensure_ascii=False, separators=(',', ':')))
-wsc = [refs(x) for c in cases for x in c.get('ws_clients', [])]
-wss = [refs(x) for c in cases for x in c.get('ws_servers', [])]
-if wsc or wss:
-    fp = f'{SB}/data/settings.json'
-    dd = json.load(open(fp, encoding='utf-8-sig'))
-    dd['websockets']['connections'] += wsc
-    dd['websockets']['servers'] += wss
-    open(fp, 'w', encoding='utf-8-sig').write(json.dumps(dd, ensure_ascii=False, separators=(',', ':')))
-tim = [refs(x) for c in cases for x in c.get('timers', [])]
-if tim:
-    fp = f'{SB}/data/settings.json'
-    dd = json.load(open(fp, encoding='utf-8-sig'))
-    dd['timedActions']['timers'] = [x for x in dd['timedActions']['timers'] if not x.get('name','').startswith('szt')] + tim
-    open(fp, 'w', encoding='utf-8-sig').write(json.dumps(dd, ensure_ascii=False, separators=(',', ':')))
-subprocess.run(['/tmp/sbx/sb.sh', 'start'])
-log = max(glob.glob(f'{SB}/logs/log_*.log'), key=os.path.getmtime)
-pos = os.path.getsize(log)
-def pw():
-    return json.load(open(f'{SB}/data/settings.json', encoding='utf-8-sig'))['websockets']['authPassword']
-async def run():
-    async with websockets.connect('ws://127.0.0.1:8080/') as ws:
-        a = json.loads(await ws.recv()).get('authentication')
-        if a:
-            h = lambda x: base64.b64encode(hashlib.sha256(x.encode()).digest()).decode()
-            await ws.send(json.dumps({"request": "Authenticate", "id": "a", "authentication": h(h(pw() + a['salt']) + a['challenge'])})); await ws.recv()
-        for c, name in zip(cases, names):
-            if c.get('run') is False: continue
-            for m in c.get('say', []):
-                await ws.send(json.dumps({"request": "SendMessage", "id": "say", "platform": "twitch", "bot": False, "internal": False, "message": m}))
-                print('say', m, await ws.recv())
-                await asyncio.sleep(2.5)
-            if c.get('say'): continue
-            await ws.send(json.dumps({"request": "DoAction", "id": name, "action": {"name": name}, "args": c.get('args', {})}))
-            await ws.recv()
-            await asyncio.sleep(c.get('wait', 0.7))
-        for r in cases[-1:] and json.loads(json.dumps(sys.argv[2:])):
-            await ws.send(r); print('>>', (await ws.recv())[:2000])
-asyncio.run(run())
-time.sleep(1)
-with open(log, encoding='utf-8', errors='replace') as f:
-    f.seek(pos); out = f.read()
-for line in out.splitlines():
-    if 'SZT' in line or 'ERR' in line or 'WRN' in line: print(line[:400])
-```
-
-`sb.sh` (don't run `pkill -f` with these patterns from a shell whose own command line contains them):
-
-```bash
-#!/bin/bash
-# Stop or start the real Streamer.bot (Lutris/Wine).
-if [ "$1" = stop ]; then
-  pkill -f 'Streamer.bot.exe'; pkill -f 'lutris-wrapper Streamer.bot'
-  for i in $(seq 1 30); do pgrep -f 'Streamer.bot.exe' >/dev/null || break; sleep 1; done
-  pkill -9 -f 'Streamer.bot.exe'
-  pkill -9 -x winedevice.exe; WINEPREFIX=$HOME/Games/streamerbot/prefix/pfx wineserver -k 2>/dev/null
-  sleep 2
-  for i in $(seq 1 30); do pgrep -f 'lutris' >/dev/null || break; sleep 1; done
-  sleep 2
-else
-  (env -u VIRTUAL_ENV -u PYTHONHOME -u PYTHONPATH PATH=/usr/local/bin:/usr/bin:/bin LUTRIS_SKIP_INIT=1 setsid lutris lutris:rungameid/1 >/tmp/sb-launch.log 2>&1 &)
-  for i in $(seq 1 90); do sleep 2; ss -ltn | grep -q ':8080 ' && break; done
-  sleep 4
-fi
-```
+`dev/sb-probe.py` answers another question: which arguments a trigger passes. It sets the triggers up, does
+something and prints the arguments of each run; its header has the format.
 
 ## Servers side by side
 
@@ -707,25 +583,18 @@ print("\n".join(l for l in open(f'{D}/log.txt').read().splitlines() if "OBS" in 
 
 ## Driving the window in tests
 
-Never drive the window on the desktop someone is using: focusing it sends their keys to streamerz. Run it
-in its own X server on a hidden Hyprland workspace instead; it has its own pointer and keyboard focus.
-`dbus-run-session` hides the tray from the desktop's bar, so the window shows and closing it quits.
+Never drive the window on the desktop someone is using: focusing it sends their keys to Streamerz. Run it on a
+hidden X display with a number of its own (99 or above; `Xvfb :99 -screen 0 1600x1000x24`), without Wayland, and
+start a build with `--features dev-ui`:
 
 ```
-hyprctl eval 'hl.window_rule({ match = { class = "org.freedesktop.Xwayland" }, workspace = "special:szt silent" })'
-(setsid Xwayland :99 -geometry 1200x800 -noreset >/dev/null 2>&1 &)
-cd /tmp/szform  # a copy of the binary and a throwaway streamerz.json
-(DISPLAY=:99 WAYLAND_DISPLAY= setsid dbus-run-session ./Streamerz >/dev/null 2>&1 &)
-DISPLAY=:99 xdotool mousemove 130 108 click 1     # a click at window coordinates 130,108
-DISPLAY=:99 import -window root shot.png          # a screenshot
+cargo build --profile fast --features dev-ui
+env -u WAYLAND_DISPLAY DISPLAY=:99 STREAMERZ_DEV=1 dbus-run-session ./target/fast/Streamerz
 ```
 
-The window opens 1 px right and 20 px down on that screen: a click at window coordinates (x, y) is
-`mousemove x+1 y+20`. A pointer press held over a dropdown (the Show choice, say) keeps its menu open and
-makes the app look hung until the button is released.
-
-Without a window manager keys go to the window under the pointer, and windows open at 0,0: move the pointer
-onto a dialog (and click its input) before typing. Type long text in chunks.
+`dbus-run-session` keeps its tray icon off the desktop's bar. Drive it with the MCP `ui` tool: `shot` saves the
+window's own picture, `find TEXT` says where to click. `dev/ui-smoke.py` visits every page that way. The other
+checks of the window are in [docs/TESTING.md](docs/TESTING.md).
 
 ## Streamlabs Desktop (src/slobs.rs)
 
@@ -755,18 +624,14 @@ Streamer.bot showed the calls and enum values:
 
 ## The window and the engine
 
-The engine lives on the runtime thread and isn't `Send`; the window talks to it with closures
-(`UiCmd`): `tell` runs one there, `query` runs one and waits for its answer (history, pending, temporary
-globals, queue state). The engine never waits on the window, so `query` can't deadlock, but don't hold
-a `cfg.borrow()` across it. The engine calls `ui::changed()` after config changes, runs and temporary
-global writes; it only wakes the window while it's up, and the live tabs (Queues, History, Globals)
-only ask the engine when they're the tab on screen.
+The engine lives on the runtime thread and isn't `Send`. The window is another process (`Streamerz --frontend`,
+the `frontend/` crate) that the engine's process starts and talks to over pipes (`core/parent.rs`,
+`core/frontend.rs`): closing it gives its memory back, and a crash there doesn't stop the engine. It asks for
+page models and sends changes as requests (`core/requests.rs`), the same ones MCP uses.
 
-Never hold `cfg.borrow()` across `query`: the engine may be waiting to write the config (it does at
-the first start, for the instance id), and both threads stop for good.
-
-The tabs are filled when the window opens, not when it's built: filling a list measures its text,
-which opens the display and loads fontconfig and harfbuzz, about 14 MB, even with the window hidden.
+The engine calls `host::changed()` after a change to the config, a run or a global. That only marks what is
+stale while a window is open; the page on screen asks again, and nothing else does. Another thread that
+needs the engine sends it a closure (`engine::UiCmd`).
 
 Streamer.bot splits multi-line text (command aliases) on `\r\n` only: `!a\n!b` is one alias `!a!b`
 there. Its text boxes write `\r\n`, and so do the forms' multi-line fields.
@@ -792,21 +657,13 @@ mkdir -p /tmp/rtdl && cd /tmp/rtdl && V=$(rustc -V | cut -d' ' -f2) && for c in 
 
 ## Memory and CPU
 
-Every PR measures the hidden window (start hidden, wait a few seconds):
-
-```
-pid=$(pgrep -x Streamerz); grep VmRSS /proc/$pid/status
-t1=$(awk '{print $14+$15}' /proc/$pid/stat); sleep 30; t2=$(awk '{print $14+$15}' /proc/$pid/stat); echo $((t2-t1))
-```
-
-The second number is CPU ticks (1/100 s) used in 30 s idle. The tray can be toggled without clicking:
+`dev/hidden.py` measures the hidden window and `dev/busy.py` the same under a stream's load, both on a release
+build. [docs/PERFORMANCE.md](docs/PERFORMANCE.md) has the method, the numbers so far, what costs what, and what
+was tried and refused. The tray can be toggled without clicking:
 `busctl --user call org.kde.StatusNotifierItem-$pid-1 /StatusNotifierItem org.kde.StatusNotifierItem Activate ii 0 0`.
 
-`dev/emote-check.py BINARY hidden|visible` does it for emotes: it reads xqc's Twitch channel without a login,
-checks that a channel emote and a chatter's own 7TV emotes draw (screenshot in `/tmp/emotecheck`), and
-prints RSS and idle ticks. Run it under `dbus-run-session` with Xwayland on `:99`. 7TV is asked through its
-GraphQL API (names and ids: 60 KB for a 967-emote set, where REST is 2.4 MB and 5 s); a chatter's personal
-set is asked once the first time they appear.
+7TV is asked through its GraphQL API (names and ids: 60 KB for a 967-emote set, where REST is 2.4 MB and 5 s); a
+chatter's personal set is asked once, the first time they appear.
 
 ## Icons
 
@@ -857,7 +714,7 @@ The CLI can't send chat messages or chat notifications (subs, gifts, incoming ra
 way); `twitch::tests::events_fire_once_with_their_variables` covers those. Whether Twitch takes each
 subscription needs a real login: run with the real config and look for `Create sub` lines.
 
-## Hover details, the channel search, sorting
+## Hover details and the channel search
 
 The chat page (`frontend/src/controls/chat.rs`) draws the panel for an emote or a badge from what the core
 sends with the line (`core/chat.rs`), as a small panel inside the app's own window. The source's
@@ -867,9 +724,6 @@ icon comes from the picture's host (`cdn.7tv.app`, `betterttv.net`, `frankerface
 `/api/search`, and YouTube's results page filtered to channels (the data after `var ytInitialData = `).
 The Accounts page shows it, and the `search_channels` MCP tool calls the same. Banners come the same way:
 kick.com's `/api/v2/channels/<slug>` and the channel page's `imageBannerViewModel` for YouTube.
-
-`ui::sort_header` is a column-title row that sorts (the Community users use it); the list sorts itself in
-the header's callback.
 
 ## Crash reports
 
@@ -905,8 +759,6 @@ they cover: `cargo test --profile fast scenario_coverage -- --ignored` (writes
 `docs/reference` has a page per trigger and sub-action (format in its README). `cargo test docs` fails when
 one is missing, doubled, or breaks the writing rules. `cargo test --profile fast dump_types -- --ignored`
 writes `target/types.json`, every type with its category and fields, to write new pages from.
-
-## Spotify
 
 ## Ports
 

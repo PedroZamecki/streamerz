@@ -163,6 +163,92 @@ const MODS: [(i64, &str, &str, &str); 4] = [
     (META, "Win", "LOGO", "SUPER"),
 ];
 
+/// The form's check boxes for the modifiers: each one's key, name and bit.
+const BOXES: [(&str, &str, i64); 4] = [
+    ("ctrl", "Ctrl", CTRL),
+    ("alt", "Alt", ALT),
+    ("shift", "Shift", SHIFT),
+    ("win", "Win", META),
+];
+
+/// The mask the check boxes ticked in `value` make.
+pub fn mask_of(value: &Value) -> u64 {
+    let ticked = BOXES.iter().filter(|(key, ..)| value[*key] == true);
+    ticked.map(|(.., bit)| *bit as u64).sum()
+}
+
+/// How a Key Press trigger's form asks for its combination: the modifiers' check boxes over the list of
+/// keys. Returns what is drawn and its value.
+pub fn keys_field(code: i64, mask: i64) -> (Value, Value) {
+    use crate::i18n::tr;
+    let mut value = json!({"key": if code == 0 { String::new() } else { code.to_string() }});
+    let mut parts: Vec<Value> = BOXES
+        .iter()
+        .map(|(key, name, bit)| {
+            let on = norm(mask) & bit != 0;
+            value[*key] = on.into();
+            json!({"key": key, "label": name, "widget": {"kind": "bool"}, "value": on, "line": 0})
+        })
+        .collect();
+    let list: Vec<Value> = keys()
+        .iter()
+        .map(|k| json!({"id": k.code.to_string(), "label": k.name}))
+        .collect();
+    parts.push(
+        json!({"key": "key", "label": tr("field.key"), "widget": {"kind": "text"}, "value": value["key"],
+        "choices": list, "strict": true, "allowEmpty": code == 0, "line": 1}),
+    );
+    (json!({"kind": "parts", "parts": parts}), value)
+}
+
+/// The part of a trigger's form that says how it is caught here, with the button that allows reading
+/// the devices or takes it back.
+pub fn access_field(mouse: bool) -> Value {
+    use crate::i18n::tr;
+    let (note, fix) = access_note(mouse);
+    let mut field = json!({"widget": {"kind": "button"}, "note": note, "press": null, "tip": null});
+    #[cfg(not(windows))]
+    if let Some(fix) = fix {
+        let allow = fix == Fix::Allow;
+        field["widget"]["icon"] = if allow { "lock-open" } else { "lock" }.into();
+        field["buttonLabel"] = tr(if allow { "btn.allow_access" } else { "btn.remove_access" }).into();
+        field["busyLabel"] = tr("input.asking").into();
+        field["tip"] = crate::i18n::trf("input.allow_tip", &[("file", &kind(mouse).file())]).into();
+        field["press"] = json!({"wait": true, "request": {"request": "StreamerzInputAccess",
+            "mouse": mouse, "allow": allow}});
+    }
+    #[cfg(windows)]
+    let _ = fix;
+    field["label"] = tr("field.access").into();
+    field
+}
+
+#[cfg(not(windows))]
+fn kind(mouse: bool) -> crate::devinput::Kind {
+    if mouse {
+        crate::devinput::Kind::Mice
+    } else {
+        crate::devinput::Kind::Keyboards
+    }
+}
+
+/// `StreamerzInputAccess`, the form's button: asks for the password, then answers with the field as it
+/// is now. The devices are read as soon as they can be (`devinput::run` hears of it).
+#[cfg(not(windows))]
+pub async fn change_access(req: &Value) -> Result<Value, String> {
+    let (Some(mouse), Some(allow)) = (req["mouse"].as_bool(), req["allow"].as_bool()) else {
+        return Err("mouse and allow are true or false".into());
+    };
+    tokio::task::spawn_blocking(move || crate::devinput::grant(kind(mouse), allow))
+        .await
+        .map_err(|e| e.to_string())??;
+    let mut field = access_field(mouse);
+    if !allow {
+        field["note"] = crate::i18n::tr("input.removed").into();
+    }
+    Ok(json!({"field": field}))
+}
+
 /// "Ctrl+Shift+F14", as the form shows it.
 pub fn label(code: i64, mask: i64) -> String {
     let key = by_code(code).map_or_else(|| format!("key {code}"), |k| k.name.clone());
@@ -340,6 +426,14 @@ impl Engine {
                 Some((n("keyCode").filter(|c| *c != 0)?, norm(n("modifierMask").unwrap_or(0))))
             })
             .collect();
+        for s in c
+            .window
+            .floating_windows
+            .iter()
+            .filter(|s| s.enabled && s.key_code != 0)
+        {
+            combos.push((s.key_code, norm(s.modifier_mask)));
+        }
         combos.sort_unstable();
         combos.dedup();
         drop(c);
@@ -382,6 +476,21 @@ impl Engine {
     /// A combination was pressed: the Hotkey Press triggers for it.
     pub fn fire_hotkey(self: &Rc<Self>, code: i64, mask: i64) {
         let n = norm(mask);
+        let targets: Vec<_> = self
+            .config()
+            .window
+            .floating_windows
+            .iter()
+            .filter(|s| s.enabled && s.key_code != 0 && s.key_code == code && norm(s.modifier_mask) == n)
+            .map(|s| s.id.clone())
+            .collect();
+        for id in targets {
+            if let Err(error) =
+                crate::core::floating::request(self, &serde_json::json!({"window":id,"op":"toggleLock"}))
+            {
+                crate::warn(error);
+            }
+        }
         let mut args = Obj::new();
         args.insert("key".into(), code.into());
         args.insert("modifier".into(), mask.into());
@@ -392,7 +501,7 @@ impl Engine {
             let g = |k: &str| t.get(k).and_then(Value::as_i64).unwrap_or(0);
             g("keyCode") == code && norm(g("modifierMask")) == n
         });
-        self.emit("Inputs", "InputKeyPress", || json!(args));
+        self.emit("Inputs", "InputKeyPress", || &args);
     }
 
     /// A mouse button was clicked (SharpHook's numbers: 1 left, 2 right, 3 middle, 4 back, 5 forward).
@@ -407,7 +516,7 @@ impl Engine {
             matches!(t.get("button").and_then(Value::as_i64), None | Some(0))
                 || t.get("button").and_then(Value::as_i64) == Some(button)
         });
-        self.emit("Inputs", "InputMouseClick", || json!(args));
+        self.emit("Inputs", "InputMouseClick", || &args);
     }
 }
 
@@ -1096,6 +1205,17 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_modifier_has_its_check_box() {
+        for mask in 0..16 {
+            let (widget, value) = keys_field(65, mask);
+            assert_eq!(mask_of(&value), mask as u64);
+            assert_eq!(widget["parts"].as_array().map(Vec::len), Some(5));
+        }
+        // The right-hand keys count as the left ones.
+        assert_eq!(mask_of(&keys_field(65, 32).1), 2);
+    }
 
     #[cfg(not(windows))]
     #[test]

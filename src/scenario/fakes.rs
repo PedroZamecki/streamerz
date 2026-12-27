@@ -191,10 +191,6 @@ async fn twitch(f: Rc<Fakes>, mut rx: UnboundedReceiver<crate::twitch::TwitchCmd
             }
             C::Connect => drop(f.unit(P, "connect", json!({}))),
             C::Disconnect => drop(f.unit(P, "disconnect", json!({}))),
-            C::GetStatus(resp) => drop(resp.send(crate::twitch::TwitchStatus {
-                connected: true,
-                ..Default::default()
-            })),
         }
     }
 }
@@ -273,10 +269,6 @@ async fn kick(f: Rc<Fakes>, mut rx: UnboundedReceiver<crate::kick::KickCmd>) {
             }
             C::Connect => drop(f.unit(P, "connect", json!({}))),
             C::Disconnect => drop(f.unit(P, "disconnect", json!({}))),
-            C::GetStatus(resp) => drop(resp.send(crate::kick::KickStatus {
-                connected: true,
-                ..Default::default()
-            })),
         }
     }
 }
@@ -304,14 +296,6 @@ async fn youtube(f: Rc<Fakes>, mut rx: UnboundedReceiver<crate::youtube::YouTube
             C::LiveVideo(resp) => {
                 let v = f.answers[P]["liveVideo"].as_str().unwrap_or("video1").to_string();
                 drop(resp.send(v));
-            }
-            // {"id", "title"} of the next broadcast, or nothing scheduled.
-            C::NextBroadcast(resp) => {
-                let next = &f.answers[P]["nextBroadcast"];
-                let found = next["id"]
-                    .as_str()
-                    .map(|id| (id.to_owned(), next["title"].as_str().unwrap_or_default().to_owned()));
-                drop(resp.send(Ok(found)));
             }
             C::Api { path, resp } => {
                 drop(resp.send(f.call(P, &format!("GET {path}"), json!({}), json!({"items": []}))))
@@ -523,31 +507,6 @@ impl crate::ports::ObsPort for Obs {
         let r = self.0.call("obs", request_type, detail, json!({}));
         Box::pin(async move { r })
     }
-    fn send_batch<'a>(
-        &'a self,
-        connection_id: Option<&'a str>,
-        halt_on_failure: bool,
-        requests: Vec<Value>,
-    ) -> crate::ports::Fut<'a, Result<Vec<Value>, String>> {
-        let mut out = Vec::with_capacity(requests.len());
-        for r in &requests {
-            let t = r["requestType"].as_str().unwrap_or("");
-            let detail = json!({"connection": connection_id, "data": r["requestData"], "batch": true});
-            let (ok, data) = match self.0.call("obs", t, detail, json!({})) {
-                Ok(v) => (true, v),
-                Err(e) => (false, json!({"comment": e})),
-            };
-            out.push(json!({
-                "requestType": t,
-                "requestStatus": {"result": ok, "code": if ok { 100 } else { 600 }},
-                "responseData": data,
-            }));
-            if halt_on_failure && !ok {
-                break;
-            }
-        }
-        Box::pin(async move { Ok(out) })
-    }
     fn is_connected(&self, _: Option<&str>) -> bool {
         true
     }
@@ -720,8 +679,7 @@ pub fn event(e: &Rc<Engine>, ev: &Value) -> Result<(), String> {
         "obs" => {
             let o = e.config().obs.connections.first().cloned().unwrap_or_default();
             let info = crate::obs::ObsConnInfo::from_obj(&o);
-            let (mut a, mut b) = Default::default();
-            crate::obs::handle_obs_message(e, &info, &data.to_string(), &mut a, &mut b);
+            crate::obs::handle_obs_message(e, &info, &data.to_string(), &mut Default::default());
         }
         "streamlabsDesktop" => {
             let o = e.config().slobs.connections.first().cloned().unwrap_or_default();

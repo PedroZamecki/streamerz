@@ -4,6 +4,14 @@
 
 use std::sync::OnceLock;
 
+/// Text safe inside HTML or XML, attributes too.
+pub fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 /// What formatting needs from the OS locale. Patterns are .NET custom date/time patterns.
 pub struct Locale {
     dec: String,
@@ -209,6 +217,15 @@ pub fn locale() -> &'static Locale {
     } else {
         os_locale
     })
+}
+
+/// A measurement on screen, with the user's own decimal sign: "0.4" here is "0,4" in Brazil.
+pub fn shown_decimal(value: f64, places: usize) -> String {
+    decimal(value, places, &locale().dec)
+}
+
+fn decimal(value: f64, places: usize, dec: &str) -> String {
+    format!("{value:.places$}").replace('.', dec)
 }
 
 /// Parse an ungrouped number formatted in the user's locale.
@@ -1305,6 +1322,13 @@ mod tests {
         assert_eq!(super::hex(&all), old);
         assert_eq!(super::hex(&[]), "");
         assert_eq!(super::hex(&[0, 0xab, 0xff]), "00abff");
+    }
+
+    #[test]
+    fn measurements_use_the_locales_decimal_sign() {
+        assert_eq!(shown_decimal(0.44, 1), "0.4");
+        assert_eq!(decimal(5.96, 1, ","), "6,0");
+        assert_eq!(decimal(-12., 0, ","), "-12");
     }
 
     #[test]

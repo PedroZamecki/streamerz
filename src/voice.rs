@@ -208,6 +208,17 @@ pub fn missing() -> String {
 /// The command that installs espeak-ng here (by the distribution's family).
 #[cfg(not(windows))]
 pub fn install_command() -> String {
+    match distribution() {
+        "arch" => "sudo pacman -S espeak-ng",
+        "fedora" => "sudo dnf install espeak-ng",
+        "suse" => "sudo zypper install espeak-ng",
+        _ => "sudo apt install espeak-ng",
+    }
+    .into()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn distribution() -> &'static str {
     let release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let family = release
         .lines()
@@ -217,13 +228,13 @@ pub fn install_command() -> String {
         .join(" ");
     let has = |name: &str| family.split_whitespace().any(|w| w == name);
     if has("arch") {
-        "sudo pacman -S espeak-ng".into()
+        "arch"
     } else if has("fedora") || has("rhel") {
-        "sudo dnf install espeak-ng".into()
+        "fedora"
     } else if has("opensuse") || has("suse") {
-        "sudo zypper install espeak-ng".into()
+        "suse"
     } else {
-        "sudo apt install espeak-ng".into()
+        "debian"
     }
 }
 
@@ -301,7 +312,7 @@ pub async fn speak_with(
 }
 
 /// Speech as a WAV (system or installed neural voice, without custom presets).
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 pub async fn speak(text: &str, voice: &str, speed: f64, pitch: f64) -> Result<Vec<u8>, String> {
     speak_with(text, voice, speed, pitch, &Settings::default()).await
 }

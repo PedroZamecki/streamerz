@@ -653,6 +653,27 @@ test("danmaku and emote-wall: handle zero-width sources, fallback cleanup, and m
   assert.equal(h2.byId.wall.children.length, 0);
 });
 
+test("danmaku: a long message never runs into the short one ahead of it", () => {
+  const h = harness({ ids: ["sky"], settings: { platforms: ["twitch"], speed: 10, most: 40 } });
+  Object.assign(h.byId.sky, { clientWidth: 1000, clientHeight: 130 });
+  vm.runInContext(readExample("danmaku/files/index.html").script, h.ctx);
+  const line = h.streamerz.line;
+  let width = 0;
+  h.streamerz.line = l => { const el = line(l); el.offsetWidth = width; return el; };
+  const send = (wide) => {
+    width = wide;
+    h.emitChat({ platform: "twitch", user: "a", userId: "1", msgId: String(Math.random()), text: "hi" });
+    return h.byId.sky.children.at(-1).style.top;
+  };
+  // Two lanes: the short one takes a lane, and is clear of the edge two seconds later.
+  const short = send(100);
+  h.advance(2000);
+  // A long message would catch it before the left edge, so it takes the other lane.
+  assert.notEqual(send(1000), short);
+  // One as slow as it can follow in the same lane.
+  assert.equal(send(100), short);
+});
+
 test("now-playing: runs progress interval only while playing and ignores stale cover loads", () => {
   const { script } = readExample("now-playing/files/index.html");
   const h = harness({
@@ -675,6 +696,58 @@ test("now-playing: runs progress interval only while playing and ignores stale c
   // Null song payload does not throw.
   h.emitTopic("song", null);
   assert.equal(h.intervals.size, 0);
+});
+
+test("now-playing: moves the bar without a layout, and rests once Show for hides the card", () => {
+  const { html, script } = readExample("now-playing/files/index.html");
+  assert.match(html, /#bar \{[^}]*transition: transform/);
+  const h = harness({
+    ids: ["stage", "card", "back", "cover", "words", "label", "title", "artist", "album", "progress", "now", "track", "bar", "end"],
+    settings: { showFor: 3 },
+  });
+  h.byId.back.append(makeEl("i"), makeEl("i"));
+  for (const id of ["title", "artist", "album"]) h.byId[id].append(makeEl("span"));
+  vm.runInContext(script, h.ctx);
+  const song = { title: "One", artist: "A", playing: true, durationMs: 100000, positionMs: 25000, at: 1_000_000 };
+  h.emitTopic("song", song);
+  assert.equal(h.byId.bar.style.transform, "translateX(-75%)");
+  assert.equal(h.byId.bar.style.width, undefined);
+  assert.equal(h.intervals.size, 1);
+  h.advance(3000);
+  h.runDueTimers();
+  assert.ok(h.byId.card.classList.contains("away"));
+  assert.equal(h.intervals.size, 0, "no interval behind a hidden card");
+  h.emitTopic("song", { ...song, positionMs: 30000 });
+  assert.equal(h.intervals.size, 0, "a seek in the same song does not bring it back");
+  h.emitTopic("song", { ...song, title: "Two" });
+  assert.ok(!h.byId.card.classList.contains("away"));
+  assert.equal(h.intervals.size, 1, "the next song does");
+});
+
+test("clock: writes only when its text changes", () => {
+  const { script } = readExample("clock/files/index.html");
+  const h = harness({ ids: ["clock", "time", "label"], settings: { seconds: false } });
+  let text = "", writes = 0, now = 1_000_000;
+  h.ctx.Date = function () { return new Date(now); };
+  Object.defineProperty(h.byId.time, "textContent", { get: () => text, set: value => { text = value; writes++; } });
+  vm.runInContext(script, h.ctx);
+  const tick = [...h.intervals.values()][0].fn;
+  assert.equal(writes, 1);
+  tick();
+  assert.equal(writes, 1, "the same minute is not written again");
+  now += 60_000;
+  tick();
+  assert.equal(writes, 2);
+});
+
+test("only bars that move at an event animate their size", () => {
+  // A size that changes lays the page out for every frame: use a transform. These two move for an instant, at a
+  // new follower or a vote, and their look depends on the size.
+  const folder = new URL("../assets/examples/", import.meta.url);
+  const pages = readdirSync(folder, { recursive: true }).filter(name => /\.(html|css)$/.test(name));
+  const sized = pages.filter(name => [...readFileSync(new URL(name.replaceAll("\\", "/"), folder), "utf8").matchAll(/transition:([^;}]*)/g)]
+    .some(([, value]) => value.split(/,(?![^(]*\))/).some(one => /^\s*(width|height|top|left|right|bottom)\b/.test(one) && !one.includes("steps("))));
+  assert.deepEqual(sized.map(name => name.replaceAll("\\", "/")).sort(), ["goal/files/index.html", "poll/files/index.html"]);
 });
 
 test("countdown-to and starting-soon: schedule zero timers when idle or ended", () => {

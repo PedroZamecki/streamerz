@@ -52,7 +52,7 @@ impl EventEmitter<ViewChange> for List {}
 impl EventEmitter<super::sections::Navigate> for List {}
 
 pub struct List {
-    model: Value,
+    model: Rc<Value>,
     table: Option<Entity<TableState<Rows>>>,
     search: Option<Entity<InputState>>,
     /// The page's tabs (label, options, selected): drawn as a "Show" combo before the search.
@@ -212,6 +212,7 @@ impl Stack {
 }
 impl List {
     pub fn new(model: Value, route: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let model = Rc::new(model);
         let weak = cx.entity().downgrade();
         let action = Rc::new(move |action, row, window: &mut Window, cx: &mut App| {
             let _ = weak.update(cx, |list, cx| list.action(action, Some(row), window, cx));
@@ -657,7 +658,7 @@ impl List {
         } else {
             self.inline = None;
         }
-        self.model = model;
+        self.model = Rc::new(model);
         self.refresh(cx);
     }
     /// Whether the list shows its empty state (what to do first) instead of a table.
@@ -690,6 +691,7 @@ impl List {
                 })
                 .filter_map(|g| g["id"].as_str())
                 .collect();
+            let model = Rc::make_mut(&mut model);
             if let Some(rows) = model["rows"].as_array_mut() {
                 rows.retain(|row| {
                     if row["groupId"].as_str().is_some_and(|id| matched.contains(id)) {
@@ -863,7 +865,13 @@ impl List {
                     None => send(request),
                     Some((question, label)) => {
                         let danger = spec["danger"] == true;
+                        // What the question is about doesn't cover it.
+                        let aside = record
+                            .as_ref()
+                            .and_then(|row| row["previewWindow"].as_str())
+                            .map(super::form::Preview::open);
                         crate::controls::dialog::confirm(window, cx, label, question, danger, move |_, _| {
+                            let _ = &aside;
                             send(request.clone())
                         });
                     }
@@ -935,7 +943,7 @@ impl List {
                 super::notice::raise(err, window, cx);
             }
             if value["layout"].is_object() {
-                self.model["layout"] = value["layout"].clone();
+                Rc::make_mut(&mut self.model)["layout"] = value["layout"].clone();
             }
             self.refresh(cx);
             return failed.is_none() && !value["layout"].is_object();
@@ -1861,7 +1869,8 @@ impl Render for List {
             return body.into_any_element();
         } else if self.is_connections() {
             body = body.child(stack.column());
-            let rows = self.model["rows"].as_array().cloned().unwrap_or_default();
+            let model = self.model.clone();
+            let rows = model["rows"].as_array().map_or(&[][..], Vec::as_slice);
             if rows.is_empty() {
                 body = body.child(
                     super::notice::empty("plug", "", self.model["empty"].as_str().unwrap_or_default(), cx)
@@ -2123,7 +2132,8 @@ impl Render for List {
             return body.into_any_element();
         } else if self.is_cards() {
             body = body.child(stack.column());
-            let rows = self.model["rows"].as_array().cloned().unwrap_or_default();
+            let model = self.model.clone();
+            let rows = model["rows"].as_array().map_or(&[][..], Vec::as_slice);
             if rows.is_empty() {
                 let empty_icon = self.model["icon"].as_str().unwrap_or("folder");
                 let empty_model = self.model.clone();

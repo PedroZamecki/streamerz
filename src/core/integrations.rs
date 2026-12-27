@@ -5,6 +5,7 @@
 //! one table of inbound URLs (`kind: "endpoints"`) behind the shared HTTP server. A new service is one
 //! more card pushed in `cards`. Reading the page never starts a connection, and no card carries a secret.
 
+use super::view::{button, state};
 use crate::{
     donations::{auth::Provider, AuthMethod},
     engine::Engine,
@@ -79,14 +80,6 @@ fn http_state(config: &crate::Config) -> (&'static str, String) {
         (true, None) => ("up", tr("integrations.http.running").into()),
         (false, _) => ("off", tr("conns.off").into()),
     }
-}
-
-fn state(health: &str, text: &str) -> Value {
-    json!({"health": health, "text": text})
-}
-
-fn button(id: &str, label: &str, icon: &str) -> Value {
-    json!({"id": id, "label": label, "icon": icon})
 }
 
 fn settings_button(form: &str, service: &str) -> Value {
@@ -215,7 +208,7 @@ fn trace_snapshot(engine: &Engine, trace: &TestTrace) -> Value {
         let mut fail = 0usize;
         let mut err: Option<String> = None;
         for rec in history.iter() {
-            if rec.args.get("testCorrelationId").and_then(Value::as_str) == Some(trace.id.as_str()) {
+            if rec.arg("testCorrelationId").as_ref().and_then(Value::as_str) == Some(trace.id.as_str()) {
                 if rec.outcome.errors == 0 {
                     comp += 1;
                 } else {
@@ -1923,8 +1916,8 @@ mod tests {
             );
             crate::engine::tests::settle().await;
             assert!(engine.history().iter().any(|h| h.name == "SE Redeem"
-                && h.args["redemptionItem"] == "VIP Hat"
-                && h.args["redemptionAmount"] == 500.0));
+                && h.args()["redemptionItem"] == "VIP Hat"
+                && h.args()["redemptionAmount"] == 500.0));
             for prompt in super::super::prompts::list() {
                 let _ = super::super::prompts::answer(prompt.id, Value::Null);
             }

@@ -79,11 +79,20 @@ pub struct Frontend {
     /// When the page was last read for a change the core told of, and whether a read waits for its turn.
     changed_read: Option<std::time::Instant>,
     changed_waiting: bool,
+    /// The same for the connection summary.
+    status_read: Option<std::time::Instant>,
+    status_waiting: bool,
     /// The window state last sent to the core.
     last_window: Option<Value>,
     window_save_task: Option<Task<()>>,
     /// The navigation, drawn again only when it changes (not on every frame of the page).
     sidebar: Option<Entity<Sidebar>>,
+    /// The bottom status bar, drawn again only when status or window size changes.
+    status_bar: Option<Entity<StatusBar>>,
+    /// The last status update only touched the bottom bar: keep the active page cached for that frame.
+    status_tick: bool,
+    /// Last measured content room: a resize invalidates cached pages.
+    last_room: Size<Pixels>,
     /// Only allocated while enabled. The launcher owns the chat while it is open.
     assistant: Option<Entity<AiLauncher>>,
     /// The embedded assistant workspace shown on AI & MCP -> Assistant while enabled.
@@ -135,7 +144,7 @@ fn tall_page<T: Render>(view: &Entity<T>, kept: bool, room: Size<Pixels>, height
     .child(view.clone())
 }
 
-/// Reads for changes the core tells of come at most this often (see `page_changed`).
+/// Reads for changes the core tells of come at most this often (see `page_changed` and `status_changed`).
 const CHANGED_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long a read for a change waits: none if the last one was long enough ago.
@@ -145,6 +154,10 @@ fn changed_wait(last: Option<std::time::Instant>, now: std::time::Instant) -> Op
 }
 
 impl Frontend {
+    #[cfg(feature = "test-support")]
+    pub fn camera_on(&self, cx: &App) -> bool {
+        self.sections.as_ref().is_some_and(|s| s.read(cx).camera_on())
+    }
     #[cfg(feature = "test-support")]
     pub fn page_ready(&self) -> bool {
         !self.read_pending
@@ -208,9 +221,14 @@ impl Frontend {
             read_again: false,
             changed_read: None,
             changed_waiting: false,
+            status_read: None,
+            status_waiting: false,
             last_window: None,
             window_save_task: None,
             sidebar: None,
+            status_bar: None,
+            status_tick: false,
+            last_room: Default::default(),
             assistant: None,
             assistant_workspace: None,
             find_row: None,
@@ -424,7 +442,27 @@ impl Frontend {
         self.read_pending = true;
         self.reading_workspace = matches!(self.selected.as_str(), "Accounts" | "Integrations" | "Quick Configure")
             .then(|| self.view.clone());
-        send(self.read_for(&self.selected, format!("page:{}", self.generation), self.view.clone()));
+        let mut request = self.read_for(&self.selected, format!("page:{}", self.generation), self.view.clone());
+        // What is already on screen isn't sent again. The chat has its own way.
+        match self.selected.as_str() {
+            "Chat" => {}
+            "Log" if self.leaving => {}
+            "Log" => {
+                (request["look"], request["after"]) =
+                    (self.data["log"]["look"].clone(), self.data["log"]["next"].clone())
+            }
+            _ => request["print"] = self.held_print().into(),
+        }
+        send(request);
+    }
+    /// The number the page on screen came with, 0 when it is not the one wanted, or when a row is still to be
+    /// picked in it: "the same" would bring no rows to find it in.
+    fn held_print(&self) -> u64 {
+        let shown = self.data["domain"].as_str() == Some(self.selected.to_lowercase().replace(' ', "_").as_str());
+        self.data["print"]
+            .as_u64()
+            .filter(|_| shown && !self.leaving && self.find_row.is_none())
+            .unwrap_or(0)
     }
     /// The request that reads `page` (its model when the core has one).
     /// The page is read as a view model (the rest are plain reads, with nothing started on open).
@@ -534,17 +572,17 @@ impl Frontend {
         }
     }
     /// The chat streams: its view asks the core for what is new, with no full page read. Returns
-    /// whether the change was handled (settings changes still re-read the whole page).
+    /// whether the change was handled.
     pub fn chat_changed(&mut self, topics: Option<&Vec<Value>>, cx: &mut Context<Self>) -> bool {
         let (Some(chat), Some(topics)) = (self.chat.clone(), topics) else {
             return false;
         };
-        if self.selected != "Chat" || topics.iter().any(|topic| topic == "config") {
+        if self.selected != "Chat" {
             return false;
         }
         for topic in topics {
             match topic.as_str() {
-                Some("chat") => chat.update(cx, |chat, _| chat.refresh()),
+                Some("chat" | "config") => chat.update(cx, |chat, _| chat.refresh()),
                 Some("images") => chat.update(cx, |chat, cx| chat.images_arrived(cx)),
                 _ => {}
             }
@@ -552,7 +590,29 @@ impl Frontend {
         true
     }
     pub fn request_status(&self) {
-        send(json!({"request": "StreamerzCoreStatus", "id": "status"}));
+        let print = self.status["print"].as_u64().unwrap_or(0);
+        send(json!({"request": "StreamerzCoreStatus", "id": "status", "print": print}));
+    }
+    /// The connection summary may have changed (a log line, an action that ran): asked for now, and at most
+    /// every `CHANGED_EVERY` while more come, the last one always.
+    pub fn status_changed(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        let Some(wait) = changed_wait(self.status_read, now) else {
+            self.status_read = Some(now);
+            return self.request_status();
+        };
+        if std::mem::replace(&mut self.status_waiting, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, _| {
+                this.status_waiting = false;
+                this.status_read = Some(std::time::Instant::now());
+                this.request_status();
+            });
+        })
+        .detach();
     }
     fn show_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.entity().downgrade();
@@ -714,6 +774,51 @@ impl Frontend {
             .cached(StyleRefinement::default().w(px(width)).flex_shrink_0().h_full())
             .into_any_element()
     }
+    /// Copies the latest status/error into the bottom bar view, redrawing only the bar.
+    fn sync_status_bar(&self, cx: &mut Context<Self>) {
+        if let Some(bar) = &self.status_bar {
+            let health = self.status["health"].as_str().unwrap_or("off").to_owned();
+            let text = self.status["text"].as_str().unwrap_or_default().to_owned();
+            let error = self.status_error.clone();
+            bar.update(cx, |bar, cx| {
+                if bar.health != health || bar.text != text || bar.error != error {
+                    bar.health = health;
+                    bar.text = text;
+                    bar.error = error;
+                    cx.notify();
+                }
+            });
+        }
+    }
+    /// The bottom status bar as its own cached view so status ticks leave pages untouched.
+    fn status_bar(&mut self, small: bool, ask_room: bool, cx: &mut Context<Self>) -> AnyElement {
+        let owner = cx.entity().downgrade();
+        let bar = self.status_bar.get_or_insert_with(|| {
+            cx.new(|_| StatusBar {
+                owner,
+                health: self.status["health"].as_str().unwrap_or("off").to_owned(),
+                text: self.status["text"].as_str().unwrap_or_default().to_owned(),
+                error: self.status_error.clone(),
+                small,
+                ask_room,
+            })
+        });
+        if bar.read(cx).small != small || bar.read(cx).ask_room != ask_room {
+            bar.update(cx, |bar, cx| {
+                bar.small = small;
+                bar.ask_room = ask_room;
+                cx.notify();
+            });
+        }
+        bar.clone()
+            .cached(
+                StyleRefinement::default()
+                    .w_full()
+                    .h(px(theme::CONTROL_HEIGHT + 2. * theme::SPACE_SM))
+                    .flex_shrink_0(),
+            )
+            .into_any_element()
+    }
     pub fn select(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
         // "back": the page before this one (Done in Quick Configure), else the chat.
         if page == "back" {
@@ -804,6 +909,8 @@ impl Frontend {
     /// Lets go of the page shown, before the next one is built.
     fn drop_page(&mut self) {
         self.leaving = false;
+        // Nothing is shown: the next answer comes whole, whatever it says.
+        (self.data["print"], self.data["log"]) = Default::default();
         crate::controls::picture::page_left();
         self.lists.clear();
         self.list_subscriptions.clear();
@@ -882,6 +989,10 @@ impl Frontend {
             overlay.update(cx, |overlay, cx| overlay.leave(window, cx));
             return;
         }
+        if let Some(sections) = self.sections.clone().filter(|s| s.read(cx).making()) {
+            sections.update(cx, |sections, cx| sections.leave_maker(window, cx));
+            return;
+        }
         if let Some(target) = self.history.back() {
             self.navigate_to(&target, false, window, cx);
         }
@@ -893,7 +1004,7 @@ impl Frontend {
     }
     /// Keep a changed status without redrawing when the core returns the one already shown.
     fn take_status(&mut self, value: Value) -> bool {
-        if self.status == value {
+        if value["same"] == true || self.status == value {
             return false;
         }
         self.active_errors = crate::error::ActiveError::list_from_value(&value["activeErrors"]);
@@ -933,8 +1044,25 @@ impl Frontend {
             return;
         }
         if id == "status" {
+            let had_errors: Vec<_> = self
+                .active_errors
+                .iter()
+                .map(|e| (e.key.clone(), e.timestamp))
+                .collect();
+            let prev_errors = self.status["activeErrors"].clone();
             if self.take_status(value) {
-                cx.notify();
+                let now_errors: Vec<_> = self
+                    .active_errors
+                    .iter()
+                    .map(|e| (e.key.clone(), e.timestamp))
+                    .collect();
+                let banners_changed = had_errors != now_errors || self.status["activeErrors"] != prev_errors;
+                self.sync_status_bar(cx);
+                if banners_changed || window.has_active_dialog(cx) {
+                    cx.notify();
+                } else {
+                    self.status_tick = true;
+                }
             }
             return;
         }
@@ -945,7 +1073,8 @@ impl Frontend {
                 self.status_error = None;
                 window.push_notification(tr("ui.saved"), cx);
             }
-            cx.notify();
+            self.sync_status_bar(cx);
+            self.status_tick = true;
             return;
         }
         // A button of a settings form (a `button` setting, Play): what it did, or why it didn't.
@@ -1072,11 +1201,15 @@ impl Frontend {
             self.request_read();
             return;
         }
-        if let Some(kind) = answered_tab(&self.view["tab"], &value["tabs"]) {
+        let same = value["same"] == true;
+        if let Some(kind) = answered_tab(
+            &self.view["tab"],
+            if same { &self.data["tabs"] } else { &value["tabs"] },
+        ) {
             self.view["tab"] = kind.into();
         }
         // The same answer again (a change somewhere the page doesn't show): nothing to draw.
-        if !self.leaving && value == self.data {
+        if same {
             if std::mem::take(&mut self.read_again) {
                 self.request_read();
             }
@@ -1089,10 +1222,13 @@ impl Frontend {
             crate::controls::notice::raise(&err, window, cx);
         } else if value["domain"].as_str() == Some(self.selected.to_lowercase().replace(' ', "_").as_str()) {
             if value["log"].is_object() {
+                // What the next read asks from stays here; the page keeps the lines.
+                let model = value["log"].take();
+                value["log"] = json!({"look": model["look"], "next": model["next"]});
                 match &self.log {
-                    Some(log) => log.update(cx, |log, cx| log.update_model(value.clone(), window, cx)),
+                    Some(log) => log.update(cx, |log, cx| log.update_model(model, window, cx)),
                     None => {
-                        let log = cx.new(|cx| LogView::new(value.clone(), window, cx));
+                        let log = cx.new(|cx| LogView::new(model, window, cx));
                         self.log_subscription = Some(cx.subscribe(&log, |this, _, filter: &Filter, cx| {
                             this.log_filter = (filter.level, filter.search.clone());
                             this.request_read();
@@ -1103,11 +1239,12 @@ impl Frontend {
                 }
             }
             if value["actions"].is_object() {
+                let model = json!({"actions": value["actions"].take()});
                 match &self.actions {
-                    Some(actions) => actions.update(cx, |actions, cx| actions.update_model(value.clone(), window, cx)),
+                    Some(actions) => actions.update(cx, |actions, cx| actions.update_model(model, window, cx)),
                     None => {
                         let route = format!("actions:{}", self.generation);
-                        let actions = cx.new(|cx| ActionsPage::new(value.clone(), route, window, cx));
+                        let actions = cx.new(|cx| ActionsPage::new(model, route, window, cx));
                         self.actions_subscription =
                             Some(cx.subscribe_in(&actions, window, |this, _, opened: &Opened, _, _| {
                                 this.view["actionId"] = opened.0.clone().into();
@@ -1122,9 +1259,7 @@ impl Frontend {
                 }
             }
             if value["chat"].is_object() {
-                let lines = std::mem::replace(&mut value["chat"]["lines"], Value::Array(Vec::new()));
-                let mut model = value.clone();
-                model["chat"]["lines"] = lines;
+                let model = json!({"chat": value["chat"].take()});
                 match &self.chat {
                     Some(chat) => chat.update(cx, |chat, cx| chat.update_model(model, window, cx)),
                     None => {
@@ -1138,7 +1273,7 @@ impl Frontend {
                 }
             }
             if value["overlayGenerator"].is_object() {
-                let model = value["overlayGenerator"].clone();
+                let model = value["overlayGenerator"].take();
                 if let Some(draft_id) = model["draftId"].as_str().filter(|s| !s.is_empty()) {
                     self.view["overlay_generator"] = draft_id.into();
                 }
@@ -1181,7 +1316,7 @@ impl Frontend {
                 self.overlay_generator_subscription = None;
             }
             if value["overlay"].is_object() {
-                let model = value["overlay"].clone();
+                let model = value["overlay"].take();
                 match &self.overlay {
                     Some(overlay) => overlay.update(cx, |overlay, cx| overlay.update_model(model, window, cx)),
                     None => {
@@ -1219,24 +1354,29 @@ impl Frontend {
                 self.overlay = None;
                 self.overlay_subscription = None;
             }
+            // The page keeps what its own frame shows; the rest goes to what draws it.
+            let mut tables = value["tables"].take();
+            let mut frame = json!({});
+            for key in ["domain", "print", "tabs", "query", "banner", "guide", "log"] {
+                frame[key] = value[key].clone();
+            }
             if value["sections"].is_array() {
                 if value["appearance"].is_object() {
                     crate::theme::follow(&value["appearance"], cx);
                 }
+                let core_search = value["coreSearch"] == true;
                 match &self.sections {
-                    Some(sections) => {
-                        sections.update(cx, |sections, cx| sections.update_model(value.clone(), window, cx))
-                    }
+                    Some(sections) => sections.update(cx, |sections, cx| sections.update_model(value, window, cx)),
                     None => {
                         let route = format!("sections:{}", self.generation);
-                        let sections = cx.new(|cx| Sections::new(value.clone(), route, window, cx));
+                        let sections = cx.new(|cx| Sections::new(value, route, window, cx));
                         self.sections_subscription =
                             Some(
                                 cx.subscribe_in(&sections, window, |this, _, event: &Navigate, window, cx| {
                                     this.select(&event.0, window, cx);
                                 }),
                             );
-                        if value["coreSearch"] == true {
+                        if core_search {
                             self.query_subscription = Some(cx.subscribe(
                                 &sections,
                                 |this, _, query: &crate::controls::sections::Query, cx| {
@@ -1255,14 +1395,14 @@ impl Frontend {
             }
             let content_width = self.content_width(window);
             // A table the answer no longer has goes (a tabbed page sends only its shown tab's).
-            if let Some(tables) = value["tables"].as_array() {
+            if let Some(tables) = tables.as_array() {
                 self.lists
                     .retain(|list| tables.iter().any(|table| table["kind"] == list.read(cx).kind()));
                 self.list_subscriptions
                     .retain(|kind, _| tables.iter().any(|table| table["kind"] == kind.as_str()));
             }
-            for model in value["tables"].as_array().into_iter().flatten() {
-                let kind = model["kind"].as_str().unwrap_or_default();
+            for model in tables.as_array_mut().into_iter().flatten().map(Value::take) {
+                let kind = model["kind"].as_str().unwrap_or_default().to_owned();
                 let wanted = self.find_row.take_if(|id| {
                     let rows = model["rows"].as_array();
                     rows.is_some_and(|rows| rows.iter().any(|row| row["id"] == id.as_str()))
@@ -1272,13 +1412,13 @@ impl Frontend {
                         if let Some(id) = wanted {
                             list.pick(id, window, cx);
                         }
-                        list.update_model(model.clone(), window, cx);
+                        list.update_model(model, window, cx);
                         list.set_fit(content_width, cx);
                     });
                 } else {
                     let route = format!("list:{}:{kind}", self.generation);
                     let list = cx.new(|cx| {
-                        let mut list = List::new(model.clone(), route, window, cx);
+                        let mut list = List::new(model, route, window, cx);
                         if let Some(id) = wanted {
                             list.pick(id, window, cx);
                         }
@@ -1297,11 +1437,11 @@ impl Frontend {
                         this.request_read();
                         cx.notify();
                     });
-                    self.list_subscriptions.insert(kind.to_owned(), [nav_sub, view_sub]);
+                    self.list_subscriptions.insert(kind, [nav_sub, view_sub]);
                     self.lists.push(list);
                 }
             }
-            self.data = value;
+            self.data = frame;
             self.show_tabs(cx);
         }
         if std::mem::take(&mut self.read_again) {
@@ -1401,6 +1541,95 @@ fn page_title(navigation: &Value, selected: &str) -> (String, Option<String>) {
         .unwrap_or_else(|| (selected.to_owned(), None))
 }
 
+/// The bottom bar (Save, connection summary, Hide, Quit): its own view so status updates don't
+/// redraw the active page or the navigation sidebar.
+struct StatusBar {
+    owner: WeakEntity<Frontend>,
+    health: String,
+    text: String,
+    error: Option<crate::error::StreamerzError>,
+    small: bool,
+    ask_room: bool,
+}
+
+impl Render for StatusBar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (icon, color) = crate::controls::health::appearance(&self.health, cx);
+        let (status_text, status_tip) = if let Some(err) = &self.error {
+            (err.summary_line(), err.full_label())
+        } else {
+            (self.text.clone(), self.text.clone())
+        };
+        let small = self.small;
+        let show_owner = self.owner.clone();
+        let hide_owner = self.owner.clone();
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .gap(px(theme::SPACE_SM))
+            .px(px(theme::PAGE_PAD_X))
+            .py(px(theme::SPACE_SM))
+            .child(
+                Button::new("save")
+                    .h(px(theme::CONTROL_HEIGHT))
+                    .map(|button| bar_content(button, "save", tr("btn.save"), true, cx))
+                    .accessibility_label(tr("btn.save"))
+                    .tooltip(tr("ui.save_tooltip"))
+                    .on_click(|_, _, _| send(json!({"request": "StreamerzCoreSave", "id": "save"}))),
+            )
+            .child(
+                div()
+                    .id("connections-status")
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::SPACE_SM))
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .text_color(if self.error.is_none() { color } else { cx.theme().danger })
+                    .child(Icon::empty().path(format!("icons/{icon}.svg")).small())
+                    .child({
+                        div()
+                            .id("status-text")
+                            .truncate()
+                            .child(status_text)
+                            .when(!status_tip.is_empty(), |el| {
+                                el.tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(status_tip.clone()).build(window, cx)
+                                })
+                            })
+                    })
+                    .on_click(move |_, window, cx| {
+                        let _ = show_owner.update(cx, |this, cx| this.show_connections(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("hide")
+                    .h(px(theme::CONTROL_HEIGHT))
+                    .when(!small, |button| button.min_w(px(110.)))
+                    .map(|button| bar_content(button, "eye-off", tr("btn.hide"), small, cx))
+                    .accessibility_label(tr("btn.hide"))
+                    .on_click(move |_, window, cx| {
+                        let _ = hide_owner.update(cx, |this, cx| this.hide(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("quit")
+                    .h(px(theme::CONTROL_HEIGHT))
+                    .when(!small, |button| button.min_w(px(110.)))
+                    .map(|button| bar_content(button, "log-out", tr("btn.quit"), small, cx))
+                    .accessibility_label(tr("btn.quit"))
+                    .on_click(|_, _, _| send(json!({"request": "StreamerzCoreQuit", "id": "quit"}))),
+            )
+            // Room for the Ask AI button, which is drawn over the page so it can be dragged out.
+            .when(self.ask_room, |bar| {
+                let button = crate::controls::assistant::DOCKED;
+                bar.child(div().id("ask-ai-room").test_support().w(px(button)).flex_shrink_0())
+            })
+    }
+}
+
 /// The inside of a bottom bar button: a 14px icon and its label (the label hides when the window is small).
 fn bar_content(button: Button, icon: &'static str, label: &'static str, small: bool, cx: &App) -> Button {
     crate::controls::body::with_body(button, Some(icon), (!small).then(|| label.to_owned()), cx)
@@ -1417,14 +1646,19 @@ impl Render for Frontend {
         window.set_rem_size(px(16.));
         self.news_subscription
             .get_or_insert_with(|| cx.observe_self(|this, _| this.news = true));
+        let small = f32::from(window.viewport_size().width) < 700.;
+        let room = size(px(self.content_width(window)), window.viewport_size().height);
+        let resized = room != self.last_room;
+        self.last_room = room;
+        let status_tick = std::mem::take(&mut self.status_tick);
         let kept = !std::mem::take(&mut self.news)
-            && (self.drawer(cx).is_some()
+            && !resized
+            && (status_tick
+                || self.drawer(cx).is_some()
                 || self.assistant.as_ref().is_some_and(|a| a.read(cx).moves())
                 || self.sections.as_ref().is_some_and(|s| s.read(cx).is_live()));
         crate::controls::picture::keep_page(kept, cx);
         crate::controls::picture::trim_after_page_left(window, cx);
-        let small = f32::from(window.viewport_size().width) < 700.;
-        let room = size(px(self.content_width(window)), window.viewport_size().height);
         let (title, page_icon) = page_title(&self.navigation, &self.selected);
         let navigation = self.sidebar(window, cx);
         if let Some(drawer) = self.drawer(cx) {
@@ -1493,7 +1727,8 @@ impl Render for Frontend {
         if let Some(sections) = self.sections.clone().filter(|_| header_actions.is_none()) {
             header_actions = sections.update(cx, |sections, cx| sections.page_buttons(false, cx));
         }
-        if self.chat.is_none() && self.overlay.is_none() && self.overlay_generator.is_none() {
+        let making = self.sections.as_ref().is_some_and(|s| s.read(cx).making());
+        if self.chat.is_none() && self.overlay.is_none() && self.overlay_generator.is_none() && !making {
             head = head.child(crate::controls::page::header(
                 page_icon.as_deref(),
                 title,
@@ -1634,6 +1869,10 @@ impl Render for Frontend {
         }
         if let Some(sections) = &self.sections {
             sections.update(cx, |sections, cx| sections.set_fit(content_width, cx));
+            if let Some(camera) = sections.update(cx, |s, cx| s.camera_slot(cx)) {
+                head = head.child(camera);
+                head_parts += 1;
+            }
         }
         if self.tabs_in_head(&visible, cx)
             && self.data["tabs"].is_object()
@@ -1716,6 +1955,8 @@ impl Render for Frontend {
             body_view = Some(body().child(page_body(chat, kept)).into_any_element());
         } else if let Some(actions) = &self.actions {
             body_view = Some(body().child(page_body(actions, kept)).into_any_element());
+        } else if let Some(sections) = self.sections.as_ref().filter(|_| making) {
+            body_view = Some(body().child(sections.clone()).into_any_element());
         } else if let Some(sections) = &self.sections {
             let shown = !self.data["tabs"].is_object()
                 || (self.view["tab"] == self.data["tabs"]["selected"] && self.view["query"] == self.data["query"]);
@@ -1802,84 +2043,12 @@ impl Render for Frontend {
             content = content.child(head);
         }
         content = content.child(body_view.unwrap_or_else(|| div().flex_1().into_any_element()));
-        let (icon, color) = crate::controls::health::appearance(self.status["health"].as_str().unwrap_or("off"), cx);
-        let (status_text, status_tip) = if let Some(err) = &self.status_error {
-            (err.summary_line(), err.full_label())
-        } else {
-            let text = self.status["text"].as_str().unwrap_or_default().to_owned();
-            (text.clone(), text)
-        };
-        let bar = div()
-            .flex()
-            .items_center()
-            .gap(px(theme::SPACE_SM))
-            .px(px(theme::PAGE_PAD_X))
-            .py(px(theme::SPACE_SM))
-            .flex_shrink_0()
-            .child(
-                Button::new("save")
-                    .h(px(theme::CONTROL_HEIGHT))
-                    .map(|button| bar_content(button, "save", tr("btn.save"), true, cx))
-                    .accessibility_label(tr("btn.save"))
-                    .tooltip(tr("ui.save_tooltip"))
-                    .on_click(|_, _, _| send(json!({"request": "StreamerzCoreSave", "id": "save"}))),
-            )
-            .child(
-                div()
-                    .id("connections-status")
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::SPACE_SM))
-                    .flex_1()
-                    .min_w_0()
-                    .cursor_pointer()
-                    .text_color(if self.status_error.is_none() {
-                        color
-                    } else {
-                        cx.theme().danger
-                    })
-                    .child(Icon::empty().path(format!("icons/{icon}.svg")).small())
-                    .child({
-                        div()
-                            .id("status-text")
-                            .truncate()
-                            .child(status_text)
-                            .when(!status_tip.is_empty(), |el| {
-                                el.tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(status_tip.clone()).build(window, cx)
-                                })
-                            })
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.show_connections(window, cx))),
-            )
-            .child(
-                Button::new("hide")
-                    .h(px(theme::CONTROL_HEIGHT))
-                    .when(!small, |button| button.min_w(px(110.)))
-                    .map(|button| bar_content(button, "eye-off", tr("btn.hide"), small, cx))
-                    .accessibility_label(tr("btn.hide"))
-                    .on_click(cx.listener(|this, _, window, cx| this.hide(window, cx))),
-            )
-            .child(
-                Button::new("quit")
-                    .h(px(theme::CONTROL_HEIGHT))
-                    .when(!small, |button| button.min_w(px(110.)))
-                    .map(|button| bar_content(button, "log-out", tr("btn.quit"), small, cx))
-                    .accessibility_label(tr("btn.quit"))
-                    .on_click(|_, _, _| send(json!({"request": "StreamerzCoreQuit", "id": "quit"}))),
-            )
-            // Room for the Ask AI button, which is drawn over the page so it can be dragged out.
-            .when(
-                self.assistant_workspace.is_none()
-                    && self
-                        .assistant
-                        .as_ref()
-                        .is_some_and(|launcher| launcher.read(cx).docked()),
-                |bar| {
-                    let button = crate::controls::assistant::DOCKED;
-                    bar.child(div().id("ask-ai-room").test_support().w(px(button)).flex_shrink_0())
-                },
-            );
+        let ask_room = self.assistant_workspace.is_none()
+            && self
+                .assistant
+                .as_ref()
+                .is_some_and(|launcher| launcher.read(cx).docked());
+        let bar = self.status_bar(small, ask_room, cx);
         // Every downloaded picture in the window comes from one cache with a budget.
         let pictures = crate::controls::picture::cache(cx);
         let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
@@ -2467,6 +2636,47 @@ mod tests {
         .unwrap();
     }
 
+    // A page nothing changed on came whole up to four times a second, and the connections with every log line.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn what_is_on_screen_is_asked_for_by_its_number(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let (window, frontend) = open_wide(cx, 900.);
+        let asked = || crate::SENT.with_borrow_mut(std::mem::take);
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                frontend.select("Commands", window, cx);
+                let id = format!("page:{}", frontend.generation);
+                asked();
+                let page = |print: u64| json!({"id": id, "domain": "commands", "print": print, "tables": [
+                    {"kind": "command", "columns": [{"key": "name", "label": "Name"}], "rows": [{"id": "a", "cells": ["Hi"]}]}]});
+                frontend.apply(page(7), window, cx);
+                frontend.request_read();
+                assert_eq!(asked()[0]["print"], 7);
+                frontend.apply(json!({"id": id, "same": true}), window, cx);
+                assert!(!frontend.read_pending && frontend.lists.len() == 1);
+                assert_eq!(frontend.data["domain"], "commands");
+                // Another page: it comes whole, and so does this one when it is opened again.
+                frontend.select("Timers", window, cx);
+                assert_eq!(asked().iter().find(|sent| sent["domain"] == "timers").unwrap()["print"], 0);
+                frontend.select("Commands", window, cx);
+                assert_eq!(asked().iter().find(|sent| sent["domain"] == "commands").unwrap()["print"], 0);
+                // The connections: at once, then one more for however many changes come right after.
+                for _ in 0..5 {
+                    frontend.status_changed(cx);
+                }
+                assert_eq!(asked().iter().filter(|sent| sent["id"] == "status").count(), 1);
+                assert!(frontend.status_waiting);
+                assert!(frontend.take_status(json!({"id": "status", "text": "2 of 2", "print": 9})));
+                assert!(!frontend.take_status(json!({"id": "status", "same": true})));
+                assert_eq!(frontend.status["text"], "2 of 2");
+                frontend.request_status();
+                assert_eq!(asked()[0]["print"], 9);
+            })
+        })
+        .unwrap();
+    }
+
     // A tab whose answer came back the same as before showed its table under the old tab's name.
     #[cfg(feature = "test-support")]
     #[gpui_kit::test]
@@ -2538,8 +2748,8 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             frontend.update(cx, |frontend, cx| {
                 frontend.request_read();
-                let generation = frontend.generation;
-                frontend.apply(answer(generation, "hello"), window, cx);
+                let id = format!("page:{}", frontend.generation);
+                frontend.apply(json!({"id": id, "same": true}), window, cx);
                 assert!(!frontend.read_pending);
             })
         })
@@ -2775,6 +2985,75 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn status_updates_leave_the_active_page_cached(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"},
+            {"id": "Commands", "label": "Commands", "icon": "terminal", "view": true}]}]);
+        let (window, frontend) = open_with(cx, 1000., navigation);
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |this, cx| {
+                this.select("Commands", window, cx);
+                let gen = this.generation;
+                this.apply(
+                    json!({
+                        "id": format!("page:{gen}"),
+                        "domain": "commands",
+                        "tables": [{
+                            "kind": "command",
+                            "columns": [{"key": "name", "label": "Name"}],
+                            "rows": [{"id": "c1", "cells": ["!hello"]}]
+                        }]
+                    }),
+                    window,
+                    cx,
+                );
+                // The first status brings the list of errors, so the page is drawn with it once.
+                this.apply(
+                    json!({"id": "status", "health": "up", "text": "0 of 10 connected", "activeErrors": []}),
+                    window,
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let list = frontend.read_with(cx, |this, _| this.lists[0].clone());
+        let list_notified = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let count = list_notified.clone();
+        let _watch_list = cx.update(|cx| cx.observe(&list, move |_, _| count.set(count.get() + 1)));
+        let page_news = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let pcount = page_news.clone();
+        let _watch_app = cx.update(|cx| cx.observe(&frontend, move |_, _| pcount.set(pcount.get() + 1)));
+        cx.update_window(window, |_, window, cx| {
+            for i in 1..=10 {
+                frontend.update(cx, |this, cx| {
+                    this.apply(
+                        json!({"id": "status", "health": "up", "text": format!("{i} of 10 connected"), "activeErrors": []}),
+                        window,
+                        cx,
+                    );
+                });
+                window.draw(cx).clear(cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(page_news.get(), 0, "status text changes must not notify Frontend");
+        assert_eq!(
+            list_notified.get(),
+            0,
+            "status text changes must not notify the active page"
+        );
+        assert_eq!(
+            frontend.read_with(cx, |this, cx| this.status_bar.as_ref().unwrap().read(cx).text.clone()),
+            "10 of 10 connected"
+        );
     }
 
     #[test]

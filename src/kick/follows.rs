@@ -1780,11 +1780,11 @@ fn dispatch_signed_event(engine: &Rc<Engine>, uid: u64, event_type: &str, id: &s
                 return;
             }
             let gifter = &payload["gifter"];
-            let giftees: Vec<String> = payload["giftees"]
+            let giftees: Vec<&str> = payload["giftees"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|g| g["username"].as_str().map(str::to_owned))
+                .filter_map(|g| g["username"].as_str())
                 .collect();
             let count = giftees.len().max(1);
             let mut args = Obj::new();
@@ -1794,7 +1794,9 @@ fn dispatch_signed_event(engine: &Rc<Engine>, uid: u64, event_type: &str, id: &s
                 &json!({"id": gifter["user_id"], "username": gifter["username"], "slug": gifter["channel_slug"]}),
             );
             args.insert("gifts".into(), count.into());
+            args.insert("count".into(), count.into());
             args.insert("recipients".into(), json!(giftees));
+            kick_recipients(&mut args, &giftees);
             args.insert("messageId".into(), id.into());
             args.insert("eventSource".into(), "webhook".into());
             if count > 1 {
@@ -1807,7 +1809,7 @@ fn dispatch_signed_event(engine: &Rc<Engine>, uid: u64, event_type: &str, id: &s
                 );
             } else {
                 if let Some(first) = giftees.first() {
-                    args.insert("recipientUser".into(), first.clone().into());
+                    args.insert("recipientUser".into(), (*first).into());
                 }
                 kick(
                     engine,
@@ -1859,10 +1861,24 @@ fn dispatch_signed_event(engine: &Rc<Engine>, uid: u64, event_type: &str, id: &s
                 &mut args,
                 &json!({"id": sender["user_id"], "username": sender["username"], "slug": sender["channel_slug"]}),
             );
-            args.insert("giftName".into(), gift["name"].clone());
-            args.insert("giftId".into(), gift["gift_id"].clone());
-            args.insert("amount".into(), gift["amount"].clone());
-            args.insert("message".into(), payload["message"].clone());
+            let text = payload["message"]
+                .as_str()
+                .or_else(|| gift["message"].as_str())
+                .unwrap_or("");
+            crate::commands::input_args(text, text, &mut args);
+            for (key, value) in [
+                ("kicks.amount", &gift["amount"]),
+                ("kicks.name", &gift["name"]),
+                ("kicks.type", &gift["type"]),
+                ("kicks.tier", &gift["tier"]),
+                ("kicks.createdAt", &payload["created_at"]),
+                ("giftName", &gift["name"]),
+                ("giftId", &gift["gift_id"]),
+                ("amount", &gift["amount"]),
+            ] {
+                args.insert(key.into(), value.clone());
+            }
+            args.insert("message".into(), text.into());
             args.insert("messageId".into(), id.into());
             args.insert("eventSource".into(), "webhook".into());
             kick(engine, T_KICK_KICKS_GIFTED, "KickKicksGifted", "KicksGifted", &args);
@@ -2280,6 +2296,50 @@ pub(crate) mod tests {
     /// A test RSA key (2048 bits, PKCS#8): signs deliveries as Kick would.
     const TEST_KEY: &[u8] = include_bytes!("test-signing-key.pk8");
 
+    #[test]
+    fn webhook_events_say_everything_in_the_chat() {
+        let cfg = Arc::new(tokio::sync::watch::channel(crate::Config::default()).0);
+        let engine = Engine::new(cfg, |_| {});
+        let duda = json!({"user_id": 2, "username": "duda", "channel_slug": "duda"});
+        let kai = json!({"user_id": 3, "username": "Kai", "channel_slug": "kai"});
+        for (n, (event, payload)) in [
+            ("channel.subscription.new", json!({"subscriber": duda, "duration": 1})),
+            (
+                "channel.subscription.renewal",
+                json!({"subscriber": duda, "duration": 3}),
+            ),
+            ("channel.subscription.gifts", json!({"gifter": duda, "giftees": [kai]})),
+            (
+                "channel.subscription.gifts",
+                json!({"gifter": duda, "giftees": [kai, duda]}),
+            ),
+            (
+                "kicks.gifted",
+                json!({"sender": duda, "gift": {"amount": 100, "name": "Rocket", "message": "Go!"}}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            dispatch_signed_event(&engine, 1, event, &format!("say-{n}"), "", &payload);
+        }
+        let said: Vec<String> = engine
+            .chat_recent(10, true, true)
+            .iter()
+            .map(|line| line["event"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "subscribed",
+                "resubscribed: 3 months",
+                "gifted a sub to Kai",
+                "gifted 2 subs",
+                "sent 100 Kicks"
+            ]
+        );
+    }
+
     pub(crate) fn kick_signer() -> ring::signature::RsaKeyPair {
         ring::signature::RsaKeyPair::from_pkcs8(TEST_KEY).unwrap()
     }
@@ -2527,9 +2587,9 @@ pub(crate) mod tests {
             crate::engine::tests::settle().await;
             let history = engine.history();
             assert_eq!(history.len(), 1);
-            assert_eq!(history[0].args["user"], "Follower");
-            assert_eq!(history[0].args["userId"], 123);
-            assert_eq!(history[0].args["messageId"], id);
+            assert_eq!(history[0].args()["user"], "Follower");
+            assert_eq!(history[0].args()["userId"], 123);
+            assert_eq!(history[0].args()["messageId"], id);
         });
     }
 
@@ -2587,9 +2647,9 @@ pub(crate) mod tests {
             crate::engine::tests::settle().await;
             let history = engine.history();
             assert_eq!(history.len(), 4);
-            assert_eq!(history.iter().filter(|h| h.args["isTest"] == true).count(), 1);
+            assert_eq!(history.iter().filter(|h| h.args()["isTest"] == true).count(), 1);
             assert_eq!(
-                history.iter().filter(|h| h.args["followSource"] == "webhook").count(),
+                history.iter().filter(|h| h.args()["followSource"] == "webhook").count(),
                 1
             );
             let ready = crate::core::requirements::Readiness::capture(&engine);
@@ -2644,8 +2704,8 @@ pub(crate) mod tests {
                 .iter()
                 .map(|h| {
                     (
-                        h.args["userId"].to_string(),
-                        h.args["followSource"].as_str().unwrap().to_owned(),
+                        h.args()["userId"].to_string(),
+                        h.args()["followSource"].as_str().unwrap().to_owned(),
                     )
                 })
                 .collect();
@@ -2660,8 +2720,8 @@ pub(crate) mod tests {
             let recent = engine.kick_follows.recent_json(10);
             let fan701 = recent.iter().find(|r| r["userId"] == 701).unwrap();
             assert_eq!(fan701["sources"].as_array().unwrap().len(), 2);
-            let ran = history.iter().find(|h| h.args["userId"] == 701).unwrap();
-            assert_eq!(ran.args["eventKey"], fan701["eventKey"]);
+            let ran = history.iter().find(|h| h.args()["userId"] == 701).unwrap();
+            assert_eq!(ran.args()["eventKey"], fan701["eventKey"]);
             drop(history);
             // A fallback can't be the main source, Automatic or Off.
             assert!(request(&engine, "set_fallback", "auto").is_err());
@@ -2710,15 +2770,15 @@ pub(crate) mod tests {
                 history.len(),
                 2,
                 "{:?}",
-                history.iter().map(|h| &h.args).collect::<Vec<_>>()
+                history.iter().map(|h| h.args()).collect::<Vec<_>>()
             );
-            let real = history.iter().find(|h| h.args["isTest"] == false).unwrap();
-            assert_eq!(real.args["followSource"], "streamelements");
-            assert_eq!(real.args["userId"], 601);
-            let key = real.args["eventKey"].as_str().unwrap().to_owned();
+            let real = history.iter().find(|h| h.args()["isTest"] == false).unwrap();
+            assert_eq!(real.args()["followSource"], "streamelements");
+            assert_eq!(real.args()["userId"], 601);
+            let key = real.args()["eventKey"].as_str().unwrap().to_owned();
             assert!(key.starts_with("kick-follow-42-601-"), "{key}");
-            let test = history.iter().find(|h| h.args["isTest"] == true).unwrap();
-            assert!(test.args["eventKey"]
+            let test = history.iter().find(|h| h.args()["isTest"] == true).unwrap();
+            assert!(test.args()["eventKey"]
                 .as_str()
                 .unwrap()
                 .starts_with("kick-follow-test-42-"));
@@ -2761,8 +2821,8 @@ pub(crate) mod tests {
             crate::engine::tests::settle().await;
             let history = engine.history();
             assert_eq!(history.len(), 1);
-            assert_eq!(history[0].args["user"], "Follower");
-            assert_eq!(history[0].args["userId"], 123);
+            assert_eq!(history[0].args()["user"], "Follower");
+            assert_eq!(history[0].args()["userId"], 123);
         });
     }
 
@@ -2807,7 +2867,7 @@ pub(crate) mod tests {
                     let h=e.history();
                     assert_eq!(h.len(),16);
                     for id in 1..=16 {
-                        assert!(h.iter().any(|r|r.name=="Test" && r.args["userId"]==id && r.args["user"]==format!("Fan{id}") && r.args["broadcastUserId"]==42));
+                        assert!(h.iter().any(|r|r.name=="Test" && r.args()["userId"]==id && r.args()["user"]==format!("Fan{id}") && r.args()["broadcastUserId"]==42));
                     }
                 } => {}
             }
@@ -2998,8 +3058,8 @@ pub(crate) mod tests {
                 2,
                 "only the valid >64KiB kicks event and valid live event run"
             );
-            assert!(history.iter().any(|h| h.name == "Kicks" && h.args["amount"] == 500));
-            assert!(history.iter().any(|h| h.name == "Live" && h.args["isLive"] == true));
+            assert!(history.iter().any(|h| h.name == "Kicks" && h.args()["amount"] == 500));
+            assert!(history.iter().any(|h| h.name == "Live" && h.args()["isLive"] == true));
         });
     }
 

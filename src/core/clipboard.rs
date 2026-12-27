@@ -2,8 +2,6 @@
 
 use crate::model::Obj;
 
-pub const T_CLIPBOARD: u32 = 42001;
-
 /// What Streamer.bot passes: the formats, what they contain, and the text.
 pub fn args(text: bool, image: bool, content: &str) -> Obj {
     let mut formats: Vec<&str> = Vec::new();

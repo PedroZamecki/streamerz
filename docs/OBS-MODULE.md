@@ -165,3 +165,12 @@ returned token after one second. An existing session with results is read
 directly. OBS shares one set of profiler switches. Avoid opening or closing
 another profiler during the one-second sample. A dropped request automatically
 stops sampling on the first OBS video tick after four seconds.
+
+## Face filters (1.17.0)
+
+They are a plugin of their own, `streamerz-face`, in the same signed release: this module never loads it or knows of it,
+and Streamerz downloads it only after a yes. How to use it is in [Face filters](FACE-FILTERS.md).
+
+Streamerz speaks to it through obs-websocket (vendor `streamerz-face`, request `filter`): it says which looks go on which
+camera, and which words it waits to hear. What the answers hold is in the module's own `docs/PROTOCOL.md`. What is on
+isn't in the scene collection: Streamerz keeps it in memory, and puts it on again when OBS or a scene collection comes back.

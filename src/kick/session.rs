@@ -515,10 +515,10 @@ mod tests {
             crate::engine::tests::settle().await;
             let history = engine.history();
             assert_eq!(history.len(), 2);
-            assert_eq!(history[0].args["user"], "Fan501");
-            assert_eq!(history[0].args["userId"], 501);
-            assert_eq!(history[0].args["followersCount"], 601);
-            assert_eq!(history[1].args["userId"], 502);
+            assert_eq!(history[0].args()["user"], "Fan501");
+            assert_eq!(history[0].args()["userId"], 501);
+            assert_eq!(history[0].args()["followersCount"], 601);
+            assert_eq!(history[1].args()["userId"], 502);
             assert_eq!(asked.borrow().len(), 5, "two tokens, two renewals, then expiration");
         });
     }

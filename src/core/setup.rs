@@ -6,6 +6,7 @@
 //! that names every file. The steps reuse the Accounts, Integrations, Overlays and MCP actions as they
 //! are, so a fix here is the same fix as on its own page.
 
+use super::view::{button, state};
 use crate::{
     agents::{Places, State as AgentState},
     engine::Engine,
@@ -89,14 +90,6 @@ fn union(mut a: Vec<String>, b: Vec<String>) -> Vec<String> {
         }
     }
     a
-}
-
-fn state(health: &str, text: &str) -> Value {
-    json!({"health": health, "text": text})
-}
-
-fn button(id: &str, label: &str, icon: &str) -> Value {
-    json!({"id": id, "label": label, "icon": icon})
 }
 
 fn primary(mut b: Value) -> Value {
@@ -207,14 +200,21 @@ struct Obs {
 }
 
 fn obs(engine: &Rc<Engine>) -> Obs {
-    let local = super::doctor::obs_local(&Places::here());
-    let connections = engine
+    let connections: Vec<Value> = engine
         .config()
         .obs
         .connections
         .iter()
         .map(|item| super::connections::state_json(engine, "obs_connection", item))
         .collect();
+    let local = if connections
+        .iter()
+        .any(|c| c["connected"] == true || c["failure"]["text"].is_string())
+    {
+        super::doctor::ObsLocal::default()
+    } else {
+        super::doctor::obs_local(&Places::here())
+    };
     Obs { local, connections }
 }
 
@@ -395,12 +395,12 @@ fn status(step: &str, facts: &Facts, progress: &Progress, open: &str) -> (&'stat
 }
 
 /// The checkup, as the doctor reads it, for the steps and the assistant's tab.
-fn checkup(engine: &Rc<Engine>, progress: &Progress) -> Value {
+fn checkup(engine: &Rc<Engine>, progress: &Progress, found_agents: Option<&[crate::agents::Found]>) -> Value {
     let mut selected = progress.selected.clone();
     if !progress.skipped.iter().any(|s| s == "obs") && !selected.iter().any(|s| s == "obs") {
         selected.push("obs".into());
     }
-    super::doctor::doctor(engine, "all", &selected)
+    super::doctor::doctor_with_agents(engine, "all", &selected, found_agents)
         .unwrap_or_else(|error| json!({"checks": [], "summary": {}, "error": error}))
 }
 
@@ -513,7 +513,7 @@ fn step_lines(engine: &Rc<Engine>, step: &str, facts: &Facts, progress: &Progres
             }
         }
         _ => {
-            report = checkup(engine, progress);
+            report = checkup(engine, progress, None);
             lines.extend(check_lines(&report));
         }
     }
@@ -608,9 +608,8 @@ fn obs_lines(obs: &Obs) -> Vec<Value> {
 }
 
 /// The assistants found here and what Review would do for each.
-fn agents(engine: &Rc<Engine>, progress: &Progress) -> Vec<Value> {
-    let server = server(engine);
-    crate::agents::found(&Places::here(), &server)
+fn agents(found: &[crate::agents::Found], progress: &Progress) -> Vec<Value> {
+    found
         .iter()
         .map(|agent| {
             let id = agent.kind.id;
@@ -650,18 +649,8 @@ fn wants_guide(progress: &Progress, id: &str, guide: &str) -> bool {
     matches!(guide, "available" | "outdated") && progress.guides.get(id).copied().unwrap_or(true)
 }
 
-/// Where an assistant reaches this Streamerz.
-fn mcp_url(engine: &Rc<Engine>) -> String {
-    let config = engine.config();
-    super::read::mcp_url(
-        &config.websockets.address,
-        config.websockets.port.into(),
-        &config.websockets.endpoint,
-    )
-}
-
 fn server(engine: &Rc<Engine>) -> crate::agents::Server {
-    crate::agents::Server::this(mcp_url(engine))
+    crate::agents::Server::this(super::read::own_mcp_url(&engine.config()))
 }
 
 fn ai_sections(agents: &[Value], progress: &Progress, report: &Value) -> Vec<Value> {
@@ -749,9 +738,11 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
     // The guide (`guide`) is drawn above the tabs, so the sections are the steps alone.
     let mut sections = Vec::new();
     if tab == "ai" {
-        let agents = agents(engine, &progress);
+        let server = server(engine);
+        let found = crate::agents::found(&Places::here(), &server);
+        let agents = agents(&found, &progress);
         let report = if progress.ai_check {
-            checkup(engine, &progress)
+            checkup(engine, &progress, Some(&found))
         } else {
             Value::Null
         };
@@ -938,7 +929,13 @@ fn review_agent(engine: &Rc<Engine>, id: &str) -> Result<Value, String> {
     let plan = crate::agents::plan_setup(kind, &places, &server, true, guide);
     let update = agent.state == AgentState::Outdated;
     let question = super::prompts::confirm(
-        review_text(kind.name, &plan, &server.command, &mcp_url(engine), update),
+        review_text(
+            kind.name,
+            &plan,
+            &server.command,
+            &super::read::own_mcp_url(&engine.config()),
+            update,
+        ),
         tr("dialogs.cancel"),
         tr(if update {
             "setup.ai.apply_update"
@@ -1355,7 +1352,6 @@ mod tests {
     fn the_review_names_every_file_and_the_guide_switch_changes_the_plan() {
         use crate::agents::Planned;
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::i18n::set("en_US");
         let url = "ws://127.0.0.1:8080/";
         let command = "/opt/Streamerz/Streamerz";
         let plan = vec![

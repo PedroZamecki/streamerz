@@ -181,7 +181,7 @@ pub fn choices(engine: &Rc<Engine>) -> Vec<Choice> {
 }
 
 fn choices_in(config: &crate::Config) -> Vec<Choice> {
-    let server = crate::agents::Server::this(mcp_url(config));
+    let server = crate::agents::Server::this(super::read::own_mcp_url(config));
     let places = crate::agents::Places::here();
     let mut list: Vec<Choice> = crate::agents::found(&places, &server)
         .into_iter()
@@ -256,11 +256,6 @@ fn backend(engine: &Rc<Engine>, id: &str) -> Option<(String, Rc<dyn Backend>)> {
                 .agent
                 .map(|agent| (choice.name, Rc::new(agent) as Rc<dyn Backend>))
         })
-}
-
-fn mcp_url(config: &crate::Config) -> String {
-    let websocket = &config.websockets;
-    super::read::mcp_url(&websocket.address, websocket.port.into(), &websocket.endpoint)
 }
 
 // State
@@ -554,8 +549,9 @@ fn with_existing<T>(f: impl FnOnce(&mut Assistant) -> T) -> Option<T> {
     STATE.with_borrow_mut(|state| state.as_mut().map(f))
 }
 
-/// Whether anything of the assistant is held in memory (the tests check it is nothing while off).
-pub fn allocated() -> bool {
+/// Whether anything of the assistant is held in memory: nothing while off.
+#[cfg(test)]
+fn allocated() -> bool {
     STATE.with_borrow(Option::is_some)
 }
 

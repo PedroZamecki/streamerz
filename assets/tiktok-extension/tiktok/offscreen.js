@@ -6,11 +6,22 @@ const unsent = (message, code = "not_sent") => Object.assign(new Error(message),
 let next = 0;
 let readyResolve;
 const ready = new Promise(resolve => { readyResolve = resolve; });
+// The relayed live's frames go to the background on one open port, and its heartbeats and acks come back on
+// it. A message of its own for each costs the browser about three times the work.
+let port = null;
+function push(message) {
+  if (!port) {
+    port = chrome.runtime.connect({ name: "relay.v1" });
+    port.onMessage.addListener(request => frame.contentWindow?.postMessage({ streamerz: true, request }, origin));
+    // The worker stopped: the next frame wakes it, on a new port.
+    port.onDisconnect.addListener(() => { port = null; });
+  }
+  port.postMessage(message);
+}
 window.addEventListener("message", e => {
   if (e.source !== frame.contentWindow || e.origin !== origin || e.data?.streamerz !== true) return;
   if (e.data.ready) { readyResolve({ error: e.data.error, code: e.data.code }); return; }
-  // The relayed live's frames: straight on to the background, which sends them to Streamerz.
-  if (e.data.push) { chrome.runtime.sendMessage({ target: "bridge", push: e.data.push }).catch(() => {}); return; }
+  if (e.data.push) { push(e.data.push); return; }
   const p = pending.get(e.data.id);
   if (p) { clearTimeout(p.timer); pending.delete(e.data.id); p.resolve(e.data.result); }
 });

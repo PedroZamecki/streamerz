@@ -1,5 +1,6 @@
 //! Twitch chat protections, edited against a freshly checked snapshot.
 use super::moderation::account;
+use super::twitch_settings::{begin, finish, follow_account, ready, Held};
 use crate::{
     automation::schema::{F, W},
     engine::Engine,
@@ -32,65 +33,19 @@ const LABELS: [&str; 9] = [
     "moderation.chat_delay_seconds",
 ];
 
-#[derive(Default)]
-struct State {
-    account: String,
-    generation: u64,
-    busy: bool,
-    settings: Option<Value>,
-    error: String,
-}
-thread_local! { static STATE: RefCell<State> = RefCell::default(); }
+thread_local! { static STATE: RefCell<Held> = RefCell::default(); }
 
-fn begin(engine: &Rc<Engine>) -> Result<(u64, crate::twitch::TwitchHandle), String> {
-    let twitch = engine
-        .twitch()
-        .ok_or_else(|| tr("moderation.twitch_disconnected").to_string())?;
-    let key = account(engine);
-    if STATE.with_borrow(|s| s.account == key && s.busy) {
-        return Err(tr("moderation.working").into());
-    }
-    let generation = STATE.with_borrow_mut(|s| {
-        if s.account != key {
-            let generation = s.generation;
-            *s = State {
-                account: key,
-                generation,
-                ..State::default()
-            };
-        }
-        s.generation = s.generation.wrapping_add(1);
-        s.busy = true;
-        s.error.clear();
-        s.generation
+/// Takes what Twitch answered, and has the chat page show the same.
+fn taken(engine: &Engine, generation: u64, result: Result<Value, String>) {
+    let modes = result.as_ref().ok().and_then(|value| {
+        let modes = crate::twitch::twitch_chat_modes(value)?;
+        Some((modes, value["delay_available"] == true))
     });
-    crate::host::changed();
-    Ok((generation, twitch))
-}
-fn finish(engine: &Engine, generation: u64, result: Result<Value, String>) {
-    let key = account(engine);
-    let mut synced = None;
-    STATE.with_borrow_mut(|s| {
-        if s.account != key || s.generation != generation {
-            return;
+    if finish(&STATE, engine, generation, result) {
+        if let Some((modes, has_delay)) = modes {
+            engine.update_twitch_chat_settings(modes, has_delay);
         }
-        s.busy = false;
-        match result {
-            Ok(value) => {
-                synced = crate::twitch::twitch_chat_modes(&value).map(|m| (m, value["delay_available"] == true));
-                s.settings = Some(value);
-                s.error.clear();
-            }
-            Err(error) => {
-                s.settings = None;
-                s.error = error;
-            }
-        }
-    });
-    if let Some((modes, has_delay)) = synced {
-        engine.update_twitch_chat_settings(modes, has_delay);
     }
-    crate::host::changed();
 }
 fn normalize(response: &Value) -> Result<Value, String> {
     let v = &response["data"][0];
@@ -150,10 +105,10 @@ async fn get(twitch: &crate::twitch::TwitchHandle) -> Result<Value, String> {
     )
 }
 pub fn refresh(engine: &Rc<Engine>) -> Result<Value, String> {
-    let (generation, twitch) = begin(engine)?;
+    let (generation, twitch) = begin(&STATE, engine)?;
     let engine = engine.clone();
     tokio::task::spawn_local(async move {
-        finish(&engine, generation, get(&twitch).await);
+        taken(&engine, generation, get(&twitch).await);
     });
     Ok(json!({"accepted": true}))
 }
@@ -162,15 +117,7 @@ pub fn external_fields(kind: &str) -> Option<&'static [F]> {
 }
 pub fn external_form(engine: &Rc<Engine>, kind: &str) -> Option<Result<Value, String>> {
     external_fields(kind)?;
-    let key = account(engine);
-    let state = STATE.with_borrow(|s| {
-        if s.account == key && !s.busy {
-            s.settings.clone().map(|v| (s.generation, v))
-        } else {
-            None
-        }
-    });
-    let Some((generation, settings)) = state else {
+    let Some((generation, settings)) = ready(&STATE, engine) else {
         return Some(Err(tr("moderation.chat_refresh_first").into()));
     };
     if let Some(version) = kind.strip_prefix("moderation_chat_settings:") {
@@ -248,14 +195,14 @@ fn save(engine: &Rc<Engine>, item: &Obj) -> Result<Value, String> {
         .cloned()
         .ok_or_else(|| tr("moderation.chat_refresh_first").to_string())?;
     let key = account(engine);
-    if !STATE.with_borrow(|s| s.account == key && !s.busy && s.settings.as_ref() == Some(&baseline)) {
+    if !ready(&STATE, engine).is_some_and(|(_, settings)| settings == baseline) {
         return Err(tr("moderation.chat_refresh_first").into());
     }
     let body = changes(item, &baseline)?;
     if body.as_object().is_some_and(|body| body.is_empty()) {
         return Ok(json!({"unchanged": true}));
     }
-    let (generation, twitch) = begin(engine)?;
+    let (generation, twitch) = begin(&STATE, engine)?;
     let engine = engine.clone();
     tokio::task::spawn_local(async move {
         let result = async {
@@ -282,21 +229,12 @@ fn save(engine: &Rc<Engine>, item: &Obj) -> Result<Value, String> {
             )
         }
         .await;
-        finish(&engine, generation, result);
+        taken(&engine, generation, result);
     });
     Ok(json!({"accepted": true}))
 }
 pub fn table(engine: &Rc<Engine>) -> Value {
-    let key = account(engine);
-    STATE.with_borrow_mut(|s| {
-        if s.account != key {
-            *s = State {
-                account: key,
-                generation: s.generation.wrapping_add(1),
-                ..State::default()
-            };
-        }
-    });
+    follow_account(&STATE, engine);
     STATE.with_borrow(|s| {
         let rows: Vec<Value> = s.settings.as_ref().into_iter().flat_map(|settings| FIELDS.iter().zip(LABELS).filter_map(|((key, _, _), label)| {
             if key.starts_with("non_moderator") && settings["delay_available"] != true { return None; }
@@ -348,7 +286,7 @@ mod tests {
                 &json!({"twitch": {"GET chat/settings": {"$seq": [initial, changed]}}}),
                 None,
             );
-            STATE.with_borrow_mut(|s| *s = State::default());
+            STATE.with_borrow_mut(|s| *s = Held::default());
             refresh(&engine).unwrap();
             for _ in 0..10 {
                 tokio::task::yield_now().await;
@@ -367,7 +305,7 @@ mod tests {
                 .any(|call| call["call"] == "PATCH chat/settings"));
             assert_eq!(STATE.with_borrow(|s| s.error.clone()), tr("moderation.chat_changed"));
             crate::scenario::fakes::uninstall();
-            STATE.with_borrow_mut(|s| *s = State::default());
+            STATE.with_borrow_mut(|s| *s = Held::default());
         });
     }
 

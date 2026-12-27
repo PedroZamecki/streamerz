@@ -2,9 +2,14 @@
 
 use gpui_kit::{AssetSource, SharedString};
 use std::borrow::Cow;
+use streamerz_common::pack::Pack;
 
 #[path = "../../assets/lucide.rs"]
 mod lucide;
+
+/// Every icon of the kit (all of Lucide, and the ones its controls draw), for the names `lucide.rs` lacks: a template
+/// may ask for any. Each is read once for a size, then kept drawn by the graphics card.
+static ICONS: Pack = Pack(include_bytes!("../../assets/icons.pack"));
 
 /// The badges and logos the app is built with, by the path the window loads them from.
 const BUNDLED: &[(&str, &[u8])] = &[
@@ -387,10 +392,30 @@ impl AssetSource for Assets {
         if let Some((_, bytes)) = BUNDLED.iter().find(|(name, _)| *name == path) {
             return Ok(Some(fitted(bytes)));
         }
-        gpui_kit::assets::AllAssets.load(path)
+        if let Some(id) = path.strip_prefix("faces/").and_then(|name| name.strip_suffix(".webp")) {
+            if let Some(look) = streamerz_common::faces::look(id) {
+                return Ok(Some(Cow::Borrowed(look.picture)));
+            }
+        }
+        if path.is_empty() {
+            return Ok(None);
+        }
+        match path
+            .strip_prefix("icons/")
+            .and_then(|name| ICONS.get(name.strip_suffix(".svg")?))
+        {
+            Some(icon) => Ok(Some(Cow::Owned(icon))),
+            None => Err(std::io::Error::other(format!("no picture at \"{path}\"")).into()),
+        }
     }
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
-        let mut assets = gpui_kit::assets::AllAssets.list(path)?;
+        let mut assets: Vec<SharedString> = ICONS
+            .names()
+            .into_iter()
+            .map(|name| format!("icons/{name}.svg"))
+            .filter(|name| name.starts_with(path))
+            .map(SharedString::from)
+            .collect();
         assets.extend(
             BUNDLED
                 .iter()
@@ -463,5 +488,49 @@ mod tests {
         let text = std::str::from_utf8(&icon).unwrap();
         assert!(text.starts_with("<svg ") && text.ends_with("</svg>"), "{text}");
         assert!(crate::asset("brands/no-such-brand.svg").is_none());
+    }
+
+    /// `assets/icons.pack` is made here, from the kit's own icons:
+    /// `STREAMERZ_PACK_ICONS=1 cargo test --profile ci-test -p streamerz-frontend --features test-support icon_of_the_kit`
+    #[test]
+    fn every_icon_of_the_kit_is_drawn_as_the_kit_has_it() {
+        use gpui_kit::assets::AllAssets;
+        let mut icons: Vec<(String, Vec<u8>)> = AllAssets
+            .list("icons/")
+            .unwrap()
+            .into_iter()
+            .map(|path| {
+                let name = path.strip_prefix("icons/").unwrap().strip_suffix(".svg").unwrap();
+                (name.to_owned(), AllAssets.load(&path).unwrap().unwrap().into_owned())
+            })
+            .collect();
+        icons.sort();
+        assert!(icons.len() > 1800, "{}", icons.len());
+        if std::env::var_os("STREAMERZ_PACK_ICONS").is_some() {
+            // Small groups: reading one icon unpacks its whole group.
+            let groups: Vec<_> = icons
+                .chunks(32)
+                .map(|part| (part[0].0.clone(), part.to_vec()))
+                .collect();
+            let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/icons.pack");
+            return std::fs::write(file, streamerz_common::pack::pack(&groups)).unwrap();
+        }
+        for (name, bytes) in &icons {
+            let drawn = Assets.load(&format!("icons/{name}.svg")).unwrap().expect(name);
+            if super::lucide::ICONS.iter().any(|(own, _)| own == name) {
+                assert!(drawn.starts_with(b"<svg "), "{name}");
+            } else {
+                assert_eq!(drawn, *bytes, "{name}: assets/icons.pack is old, make it again");
+            }
+        }
+        let listed = Assets.list("icons/").unwrap();
+        assert!(listed
+            .iter()
+            .map(|path| path.as_ref())
+            .eq(icons.iter().map(|(name, _)| format!("icons/{name}.svg"))));
+        for missing in ["icons/no-such-icon.svg", "icons/anchor", "icons/.svg", "anchor.svg"] {
+            assert!(Assets.load(missing).is_err(), "{missing}");
+        }
+        assert!(Assets.load("").unwrap().is_none());
     }
 }

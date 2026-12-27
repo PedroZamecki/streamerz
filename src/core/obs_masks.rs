@@ -586,15 +586,7 @@ pub fn dir() -> PathBuf {
 
 /// Writes `bytes` to `path` through a temporary file in the same folder, so OBS never reads half a file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let temp = path.with_extension(format!("{}.tmp", crate::engine::uuid()));
-    std::fs::write(&temp, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&temp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&temp);
-        e.to_string()
-    })
+    crate::fileio::write_atomic(path, bytes).map_err(|e| e.to_string())
 }
 
 /// The mask file for a shape at a size: named by what it holds, so the same shape is written once and
@@ -1920,14 +1912,6 @@ mod tests {
                 }
             };
             Box::pin(async move { reply })
-        }
-        fn send_batch<'a>(
-            &'a self,
-            _: Option<&'a str>,
-            _: bool,
-            r: Vec<Value>,
-        ) -> crate::ports::Fut<'a, Result<Vec<Value>, String>> {
-            Box::pin(async move { Ok(r) })
         }
         fn is_connected(&self, _: Option<&str>) -> bool {
             true

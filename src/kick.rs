@@ -11,7 +11,7 @@ pub(crate) mod session;
 use crate::commands::Chat;
 use crate::engine::Engine;
 use crate::model::Obj;
-use crate::runner::{ask, ConnectionCommand, Handle, ReplyErrors};
+use crate::runner::{ask, signed_out, ConnectionCommand, Handle, ReplyErrors};
 use crate::Config;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -88,9 +88,8 @@ pub fn reward_removed(id: &str) {
     known_rewards(&json!({"data": []}));
 }
 
-/// Public Pusher app key used by kick.com (rotated 2026-10; a dead key answers `pusher:error` 4001).
+/// With the public app key kick.com uses (rotated 2026-10; a dead key answers `pusher:error` 4001).
 // ponytail: hardcoded; ask web.kick.com/api/v1/realtime/connection if it keeps rotating.
-pub const KICK_PUSHER_KEY: &str = "34bf7a0ff419a2a775b9";
 pub const KICK_PUSHER_URL: &str =
     "wss://ws-us2.pusher.com/app/34bf7a0ff419a2a775b9?protocol=7&client=js&version=7.6.0&flash=false";
 pub const KICK_API_BASE: &str = "https://api.kick.com/public/v1";
@@ -181,11 +180,6 @@ impl KickConfig {
     /// Whether the Custom VPS relay includes the `follows` group.
     pub fn relay_wants_follows(&self) -> bool {
         self.effective_relay_events().iter().any(|g| g == "follows")
-    }
-
-    /// Kick v1 webhook event names requested by the active Custom VPS relay groups.
-    pub fn relay_kick_event_names(&self) -> Vec<&'static str> {
-        follows::expand_relay_event_groups(&self.effective_relay_events())
     }
 
     /// The fallback for follows, when it is a source other than the main one (none for Automatic,
@@ -324,15 +318,6 @@ pub enum KickCmd {
         message_id: String,
         resp: oneshot::Sender<Result<(), String>>,
     },
-    GetStatus(oneshot::Sender<KickStatus>),
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct KickStatus {
-    pub connected: bool,
-    pub channel: String,
-    pub channel_id: Option<u64>,
-    pub chatroom_id: Option<u64>,
 }
 
 pub type KickHandle = Handle<KickCmd>;
@@ -549,14 +534,6 @@ impl KickHandle {
         })
         .await
     }
-
-    pub async fn get_status(&self) -> KickStatus {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        if self.tx.send(KickCmd::GetStatus(resp_tx)).is_err() {
-            return KickStatus::default();
-        }
-        resp_rx.await.unwrap_or_default()
-    }
 }
 
 pub fn start(engine: Rc<Engine>, cfg: &Arc<watch::Sender<Config>>) -> KickHandle {
@@ -703,16 +680,6 @@ impl Runner {
                 KickCmd::DeleteMessage { message_id, resp } => {
                     let res = delete_message(&self.engine, &self.cfg, &message_id).await;
                     let _ = resp.send(res);
-                }
-                KickCmd::GetStatus(resp) => {
-                    let c = self.cfg.borrow();
-                    let status = KickStatus {
-                        connected: self.connected.load(Ordering::Relaxed),
-                        channel: c.kick.channel.clone(),
-                        channel_id: c.kick.channel_id,
-                        chatroom_id: c.kick.chatroom_id,
-                    };
-                    let _ = resp.send(status);
                 }
             }
         }
@@ -927,18 +894,8 @@ fn monitor_pusher(
     connected: Arc<AtomicBool>,
     reader: impl Future<Output = ()>,
 ) -> impl Future<Output = ()> {
-    let mut config = cfg.subscribe();
-    let mut signed_in = config.borrow().kick.broadcaster.is_some();
+    let logout = signed_out(cfg, |c| c.kick.broadcaster.is_some());
     async move {
-        let logout = async {
-            let _ = config
-                .wait_for(|c| {
-                    let was_signed_in = signed_in;
-                    signed_in = c.kick.broadcaster.is_some();
-                    was_signed_in && !signed_in
-                })
-                .await;
-        };
         tokio::select! {
             biased;
             () = logout => disconnect_pusher(&engine, &connected),
@@ -965,7 +922,7 @@ fn disconnect_pusher(engine: &Rc<Engine>, connected: &AtomicBool) {
             &args,
             |_| true,
         );
-        engine.emit("Kick", "BroadcasterChatDisconnected", || json!(args));
+        engine.emit("Kick", "BroadcasterChatDisconnected", || &args);
     }
 }
 
@@ -1259,7 +1216,7 @@ async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Resu
         None => Vec::new(),
     };
     let url = api_url(path)?;
-    let r = crate::http::request(method, &url, &headers, &body).await?;
+    let r = crate::http::call(method, &url, &headers, &body).await?;
     api_answer(method, path, &r)
 }
 
@@ -1334,7 +1291,7 @@ pub async fn fetch_kick_user(token: &str) -> Result<(u64, String), String> {
         ("Authorization".into(), format!("Bearer {token}")),
         ("Accept".into(), "application/json".into()),
     ];
-    let resp = crate::http::request("GET", &url, &headers, b"").await?;
+    let resp = crate::http::read("GET", &url, &headers, b"").await?;
     if (200..300).contains(&resp.status) {
         let val = serde_json::from_slice::<Value>(&resp.body)
             .map_err(|e| format!("Invalid JSON from Kick users API: {e}"))?;
@@ -1386,7 +1343,7 @@ pub async fn run_pusher_loop_url(
             engine.set_chat_modes("kick", None);
             let url = format!("https://kick.com/api/v2/channels/{channel}");
             let headers = [("Accept".to_string(), "application/json".to_string())];
-            crate::http::request("GET", &url, &headers, b"")
+            crate::http::read("GET", &url, &headers, b"")
                 .await
                 .ok()
                 .filter(|r| r.status == 200)
@@ -1479,7 +1436,7 @@ pub async fn run_pusher_loop_url(
                     crate::emote_events::Abort(tokio::task::spawn_local(async move {
                         let h = [("Accept".to_string(), "application/json".to_string())];
                         let url = format!("https://kick.com/api/v2/channels/{channel}/rewards");
-                        if let Some(r) = crate::http::request("GET", &url, &h, b"")
+                        if let Some(r) = crate::http::read("GET", &url, &h, b"")
                             .await
                             .ok()
                             .filter(|r| r.status == 200)
@@ -1519,7 +1476,7 @@ pub async fn run_pusher_loop_url(
                     &args,
                     |_| true,
                 );
-                engine.emit("Kick", "BroadcasterChatConnected", || json!(args));
+                engine.emit("Kick", "BroadcasterChatConnected", || &args);
                 let broadcaster = cfg.borrow().kick.broadcaster.clone();
                 if let Some(b) = broadcaster {
                     let mut a = Obj::new();
@@ -1889,7 +1846,7 @@ async fn fetch_kick_recent_messages(
     }
     let url = format!("https://kick.com/api/v2/channels/{channel_id}/messages");
     let headers = [("Accept".to_string(), "application/json".to_string())];
-    let Ok(res) = crate::http::request("GET", &url, &headers, b"").await else {
+    let Ok(res) = crate::http::read("GET", &url, &headers, b"").await else {
         return (Vec::new(), None);
     };
     if res.status != 200 {
@@ -1954,21 +1911,20 @@ pub fn kick_pin(d: &Value) -> Option<crate::engine::chatlog::Pin> {
 /// Fire a Kick trigger and its WebSocket event.
 fn kick(engine: &Rc<Engine>, code: u32, name: &str, ev: &str, args: &Obj) {
     if code == T_KICK_REWARD_REDEMPTION {
-        let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        let (id, title) = (text("rewardId"), text("reward.title"));
+        let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         engine.fire(code, name, "Kick", "kick", args, |t| {
             crate::catalog::matches(
                 "kick.rewards",
                 t.get("rewardId").and_then(Value::as_str).unwrap_or(""),
-                &id,
-                &title,
+                text("rewardId"),
+                text("reward.title"),
             )
         });
-        engine.emit("Kick", ev, || json!(args));
+        engine.emit("Kick", ev, || args);
         return;
     }
     engine.fire(code, name, "Kick", "kick", args, |_| true);
-    engine.emit("Kick", ev, || json!(args));
+    engine.emit("Kick", ev, || args);
 }
 
 /// Streamer.bot's KickUser variables from a Kick user object (`id`, `username`, `slug`).
@@ -1984,6 +1940,22 @@ fn kick_user(args: &mut Obj, u: &Value) {
 }
 
 /// KickBroadcaster variables, from the account logged in (or the channel read).
+/// Who got a gifted sub: `recipient.` for one, `recipient.0.` and on for several.
+fn kick_recipients(args: &mut Obj, names: &[&str]) {
+    let mut add = |pre: &str, name: &str| {
+        args.insert(format!("{pre}userName"), name.into());
+        args.insert(format!("{pre}userLogin"), name.to_lowercase().into());
+        args.insert(format!("{pre}platform"), "kick".into());
+    };
+    if names.len() > 1 {
+        for (i, name) in names.iter().enumerate() {
+            add(&format!("recipient.{i}."), name);
+        }
+    } else {
+        add("recipient.", names.first().copied().unwrap_or(""));
+    }
+}
+
 fn kick_broadcaster(engine: &Rc<Engine>, args: &mut Obj, channel: &str) {
     let c = engine.config();
     let (name, id) = match &c.kick.broadcaster {
@@ -2154,7 +2126,12 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
                 .iter()
                 .map(|(tag, url)| json!({"name": crate::engine::chatlog::shown(tag), "imageUrl": url}))
                 .collect();
-            crate::commands::input_args(&content, &content, &mut args);
+            let tells = [(T_KICK_CHAT_MESSAGE, "ChatMessage"), (T_KICK_FIRST_WORDS, "FirstWords")];
+            if engine.reads_words(&content, "Kick", &tells) {
+                crate::commands::input_args(&content, &content, &mut args);
+            } else {
+                crate::commands::raw_input(&content, &mut args);
+            }
             for (k, v) in [
                 ("userSlug", sender["slug"].clone()),
                 ("color", color.into()),
@@ -2239,7 +2216,7 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
                 moderator: is_moderator,
                 subscriber: is_subscriber,
                 vip: is_vip,
-                args: args.clone(),
+                args,
                 ..Default::default()
             });
         }
@@ -2371,15 +2348,8 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
             args.insert("count".into(), names.len().max(1).into());
             args.insert("totalGifted".into(), data["gifter_total"].clone());
             args.insert("subscribedAt".into(), now().into());
-            let recipient = |args: &mut Obj, pre: &str, n: &str| {
-                args.insert(format!("{pre}userName"), n.into());
-                args.insert(format!("{pre}userLogin"), n.to_lowercase().into());
-                args.insert(format!("{pre}platform"), "kick".into());
-            };
+            kick_recipients(&mut args, &names);
             if names.len() > 1 {
-                for (i, n) in names.iter().enumerate() {
-                    recipient(&mut args, &format!("recipient.{i}."), n);
-                }
                 kick(
                     engine,
                     T_KICK_MASS_GIFT_SUBSCRIPTION,
@@ -2388,7 +2358,6 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
                     &args,
                 );
             } else {
-                recipient(&mut args, "recipient.", names.first().copied().unwrap_or(""));
                 kick(
                     engine,
                     T_KICK_GIFT_SUBSCRIPTION,
@@ -2596,7 +2565,7 @@ pub async fn kick_extras(engine: Rc<Engine>, channel: String, user_id: Option<u6
             continue;
         }
         let h = [("Accept".to_string(), "application/json".to_string())];
-        let Ok(r) = crate::http::request("GET", &format!("https://kick.com/api/v2/channels/{channel}"), &h, b"").await
+        let Ok(r) = crate::http::read("GET", &format!("https://kick.com/api/v2/channels/{channel}"), &h, b"").await
         else {
             engine.set_chat_viewers("kick", None);
             continue;
@@ -2710,7 +2679,7 @@ pub async fn last_live(channel: &str) -> Option<LastLive> {
         "https://kick.com/api/v2/channels/{}/videos",
         crate::commands::url_encode(channel)
     );
-    let r = crate::http::request("GET", &url, &h, b"").await.ok()?;
+    let r = crate::http::read("GET", &url, &h, b"").await.ok()?;
     let live = serde_json::from_slice::<Value>(&r.body)
         .ok()
         .and_then(|v| last_live_from(&v));
@@ -2773,6 +2742,24 @@ mod tests {
         let off = json!({"emotes_mode": {"enabled": false}, "slow_mode": {"enabled": false}});
         handle_kick_event(&engine, "channel", "ChatroomUpdatedEvent", &off);
         assert_eq!(engine.chat_modes()[1], Some(crate::engine::ChatModes::default()));
+    }
+
+    #[test]
+    fn a_gifted_sub_names_who_got_it() {
+        let says = |names: &[&str]| {
+            let mut args = Obj::new();
+            kick_user(&mut args, &json!({"username": "duda", "id": 2}));
+            kick_recipients(&mut args, names);
+            crate::engine::chatlog::event_line(T_KICK_GIFT_SUBSCRIPTION, &args)
+                .unwrap()
+                .event
+        };
+        assert_eq!(says(&["Kai"]), "gifted a sub to Kai");
+        assert!(!says(&[]).contains('%'));
+        let mut args = Obj::new();
+        kick_recipients(&mut args, &["Kai", "Bia"]);
+        assert_eq!(args["recipient.0.userName"], json!("Kai"));
+        assert_eq!(args["recipient.1.userLogin"], json!("bia"));
     }
 
     #[test]
@@ -3295,8 +3282,8 @@ mod tests {
         assert_eq!(ran, ["authed", "down", "follow", "pin", "up"]);
         let history = engine.history();
         let follow = history.iter().find(|r| r.name == "follow").unwrap();
-        assert_eq!(follow.args["user"], "Follower1");
-        assert_eq!(follow.args["userId"], 55);
+        assert_eq!(follow.args()["user"], "Follower1");
+        assert_eq!(follow.args()["userId"], 55);
     }
 
     /// A socket that goes quiet (no close, no pong) is dropped and opened again: chat didn't just stop.
@@ -3886,12 +3873,12 @@ mod tests {
             let history = engine.history();
             assert_eq!(history.len(), 2);
             let del = history.iter().find(|h| h.name == "Del").unwrap();
-            assert_eq!(del.args["aiModerated"], true);
-            assert!(del.args.get("deletedBy").is_none());
+            assert_eq!(del.args()["aiModerated"], true);
+            assert!(del.args().get("deletedBy").is_none());
             let ban = history.iter().find(|h| h.name == "Ban").unwrap();
-            assert_eq!(ban.args["bannedBy"], "");
-            assert_eq!(ban.args["createdByDisplayName"], "");
-            assert_eq!(ban.args["createdById"], Value::Null);
+            assert_eq!(ban.args()["bannedBy"], "");
+            assert_eq!(ban.args()["createdByDisplayName"], "");
+            assert_eq!(ban.args()["createdById"], Value::Null);
         });
     }
 

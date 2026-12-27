@@ -1,5 +1,5 @@
 {
-  "about": "How every trigger is accounted for. A trigger is tested by a scenario in tests/scenarios, or listed here: with `test`, the unit test that covers it (it must exist); else `why` no scenario can fire it (out of scope, not wired, not implemented). A sub-action is listed under subActions only with the unit test that runs it. Sub-actions the engine doesn't run need no entry: one test checks they're all skipped. todo: what is still to test (connections and polling, see docs/TESTING.md); it only shrinks.",
+  "about": "How every trigger is accounted for. A trigger is tested by a scenario in tests/scenarios, or listed here: with `test`, the unit test that covers it (it must exist); else `why` no scenario can fire it (out of scope, not wired, not implemented). A sub-action is listed under subActions only with the unit test that runs it. Sub-actions the engine doesn't run need no entry: one test checks they're all skipped. todo: what is still to test (connections and polling, see docs/UNTESTED.md); it only shrinks.",
   "triggers": [
     {"codes": "35026-35027", "why": "Kick does not send ad break start or end events. Streamerz only supports checking ad status."},
     {"codes": "1, 123, 143, 168, 170, 172, 705, 707, 801, 802, 806, 9001-9007, 17001", "why": "Streamer.bot 1.0.7 drops these triggers when it loads an action (checked with dev/sb-oracle.py): no Streamer.bot action can use them. Raw Action/Sub-Action/Completed are WebSocket events only"},
@@ -18,6 +18,7 @@
     {"codes": "4013, 4021, 4022", "why": "YouTube scheduled broadcasts (Data API) are not watched (COVERAGE.md)"},
     {"codes": "4031", "why": "YouTube InnerTube shows a removal, not a timeout: User Banned fires instead (COVERAGE.md)"},
     {"codes": "803-805, 2001-2003", "test": "servers::tests::client_and_custom_server", "why": "A real WebSocket client and custom server, end to end"},
+    {"codes": "99774-99779, 99791-99793", "test": "core::face_tests::tests::a_word_reaches_only_the_actions_that_wait_for_it", "why": "The word comes from the add-on in OBS and never goes through the events a scenario reads"},
     {"codes": "14001, 14002", "test": "obs::tests::mock_obs_v5_protocol_and_events", "why": "A fake obs-websocket server: Hello, Identify with auth, events, a request, then close"},
     {"codes": "35001-35003", "test": "kick::tests::test_mock_pusher_protocol", "why": "A fake Pusher socket: connected, authenticated, events, closed"},
     {"codes": "4001", "test": "youtube::tests::mock_live_chat_read", "why": "A fake YouTube page and InnerTube chat: the live is found and read"},
@@ -30,6 +31,7 @@
     {"codes": "17004", "why": "Stream Deck Info: Streamer.bot 1.0.7 never fired it with its current plugin (bot.streamer.streamdeck), which sends no device information (checked)"}
   ],
   "subActions": [
+    {"codes": "99770-99773", "test": "core::face_tests::tests::the_steps_of_an_action_put_looks_on_and_off", "why": "They ask the add-on, whose answers change with what is on: a stand-in that keeps it is in the unit test"},
     {"codes": "99910-99932", "test": "pear::mock::tests::every_step_reaches_pear_desktop_and_every_trigger_fires", "why": "Pear Desktop needs its API Server: every step runs against a fake one (HTTP and WebSocket)"}
   ],
   "todo": {

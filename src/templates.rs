@@ -154,25 +154,19 @@ fn localized_name(name: &str) -> &str {
 fn action(name: &str, triggers: &[u32], subs: Vec<Obj>) -> Action {
     let mut a = new_action(localized_name(name), crate::i18n::tr("btn.templates"));
     a.triggers = triggers.iter().map(|&t| new_trigger(t)).collect();
-    a.sub_actions = subs;
+    a.sub_actions = subs.into();
     crate::edit::renumber(&mut a.sub_actions);
     a
 }
 
 /// One action per platform: (platform, trigger codes, message).
 fn per_platform(name: &str, each: &[(&str, &[u32], &str)]) -> Made {
-    let title = |p: &str| match p {
-        "twitch" => "Twitch",
-        "youtube" => "YouTube",
-        "kick" => "Kick",
-        _ => "TikTok",
-    };
     Made {
         actions: each
             .iter()
             .map(|(p, t, text)| {
                 action(
-                    &format!("{} ({})", localized_name(name), title(p)),
+                    &format!("{} ({})", localized_name(name), crate::engine::platform_name(p)),
                     t,
                     vec![say(p, text)],
                 )

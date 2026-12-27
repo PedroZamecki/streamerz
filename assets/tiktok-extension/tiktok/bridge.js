@@ -1,5 +1,5 @@
 // The browser owns the account. TikTok runs in an offscreen frame, never a visible helper tab.
-import { PROTOCOL, FEATURES, ENDPOINT_RE, TOKEN_RE, POPUP_PORT } from "./protocol.js";
+import { PROTOCOL, FEATURES, ENDPOINT_RE, TOKEN_RE, POPUP_PORT, RELAY_PORT } from "./protocol.js";
 import { createState, cleanHandle, validPort, HOSTS } from "./state.js";
 
 const ORIGIN = "https://www.tiktok.com";
@@ -128,6 +128,8 @@ export function createBridge(env) {
   }
   // A live's WebSocket the TikTok frame keeps open for Streamerz: the hidden context stays while it is.
   let relaying = false;
+  // Chromium's offscreen page brings the frames, and takes the answers, on one port.
+  let relayPort = null;
   function push(message) {
     if (ws?.readyState === Socket.OPEN) { try { ws.send(JSON.stringify(message)); } catch {} }
     if (message.op === "relay_closed") {
@@ -414,12 +416,16 @@ export function createBridge(env) {
     if (m.op === "relay_close") {
       relaying = false;
       if (m.reset) { await closeContext(); return {}; }
-      if (hasContext) await (hasOffscreen ? askOffscreen(m, epoch) : askFrame(m)).catch(() => {});
+      if (hasContext) await askPage(m, epoch).catch(() => {});
       if (!running && hasContext) touch();
       return {};
     }
     if (m.op === "relay_send") {
-      if (relaying && hasContext) await (hasOffscreen ? askOffscreen(m, epoch) : askFrame(m)).catch(() => {});
+      if (!relaying || !hasContext) return {};
+      // Nobody waits for an answer. Chromium has no port before the first frame.
+      if (relayPort) relayPort.postMessage(m);
+      else if (ffFrame) ffFrame.contentWindow.postMessage({ streamerz: true, request: m }, ORIGIN);
+      else await askPage(m, epoch).catch(() => {});
       return {};
     }
     if (!["page", "fetch", "search", "relay_open"].includes(m.op)) throw new Error("unknown request " + m.op);
@@ -671,6 +677,8 @@ export function createBridge(env) {
     if (fresh) refusedProtocol = false;
     if (ws || connecting || refusedProtocol) return;
     connecting = true;
+    // This is the attempt the timer was waiting for: the alarm and the timer never both try.
+    if (retryTimer != null) { clearTimeout(retryTimer); retryTimer = null; }
     let s;
     try {
       s = await settings();
@@ -738,7 +746,6 @@ export function createBridge(env) {
 
   async function reconnect() {
     if (!(await settings())) return "notPaired";
-    if (retryTimer != null) { clearTimeout(retryTimer); retryTimer = null; }
     retries = 0;
     refusedProtocol = false;
     state.record("desktop.reconnect");
@@ -792,12 +799,22 @@ export function createBridge(env) {
     },
   };
 
+  // Each port belongs to one packaged page. Any other sender is turned away.
+  function serve(port) {
+    const page = port.name === POPUP_PORT ? POPUP_URL : port.name === RELAY_PORT ? OFFSCREEN_URL : null;
+    if (!page) return;
+    if (port.sender?.id !== ext.runtime.id || port.sender?.url !== ext.runtime.getURL(page)) port.disconnect();
+    else if (page === POPUP_URL) servePopup(port);
+    else serveRelay(port);
+  }
+
+  function serveRelay(port) {
+    relayPort = port;
+    port.onMessage.addListener(push);
+    port.onDisconnect.addListener(() => { if (relayPort === port) relayPort = null; });
+  }
+
   function servePopup(port) {
-    if (port.name !== POPUP_PORT) return;
-    if (port.sender?.id !== ext.runtime.id || port.sender?.url !== ext.runtime.getURL(POPUP_URL)) {
-      port.disconnect();
-      return;
-    }
     let open = true;
     const post = message => {
       if (!open) return;
@@ -861,12 +878,7 @@ export function createBridge(env) {
 
   // Registers the browser's events. Call once, synchronously, as the background script loads.
   function start() {
-    // The relayed live's frames, from the offscreen document (Chromium).
-    ext.runtime.onMessage?.addListener((m, sender) => {
-      if (sender.id !== ext.runtime.id || m?.target !== "bridge" || !m.push) return;
-      push(m.push);
-    });
-    ext.runtime.onConnect?.addListener(servePopup);
+    ext.runtime.onConnect?.addListener(serve);
     ext.cookies.onChanged.addListener(cookieChanged);
     ensureAlarm();
     ext.alarms.onAlarm.addListener(() => connect());
@@ -878,14 +890,6 @@ export function createBridge(env) {
       if (/^(chrome|edge|brave|vivaldi|opera):\/\/extensions\/?/.test(change.url || "") || SETUP_RE.test(change.url || "")) connect({ fresh: true });
     });
     ext.runtime.onInstalled.addListener(async () => {
-      // Upgrade from the visible-tab version: close only the exact tab it recorded as its own.
-      // Firefox's persistent background has no session storage (and never had the visible tab).
-      const { tabId } = (await ext.storage.session?.get("tabId")) ?? {};
-      if (tabId != null) {
-        const tab = await ext.tabs.get(tabId).catch(() => null);
-        if (tab?.pinned && tab.url === PAGE) await ext.tabs.remove(tabId).catch(() => {});
-        await ext.storage.session?.remove("tabId");
-      }
       await pairFromOpenTabs().catch(() => {});
       connect({ fresh: true });
     });
@@ -899,7 +903,6 @@ export function createBridge(env) {
     connect,
     settings,
     closeContext,
-    servePopup,
     // Makes every request in flight stale, as a lost connection does.
     invalidate() { generation++; },
   };

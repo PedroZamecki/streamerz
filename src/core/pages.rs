@@ -6,6 +6,7 @@
 //! reaches both without a frontend.
 
 use super::view::{column, flag, note, text};
+use crate::engine::PLATFORMS;
 use crate::{
     engine::{Engine, DEFAULT_QUEUE},
     i18n::{tr, trf},
@@ -14,6 +15,7 @@ use serde_json::{json, Value};
 use std::rc::Rc;
 
 pub const DOMAINS: &[&str] = &[
+    "floating_windows",
     "queues",
     "globals",
     "history",
@@ -74,6 +76,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
 pub fn read_with(engine: &Rc<Engine>, domain: &str, view: &Value) -> Result<Value, String> {
     let mut tabs = None;
     let mut tables = match domain {
+        "floating_windows" => vec![super::floating::page::model(engine)],
         "queues" => queues(engine),
         "globals" => vec![globals(engine)],
         "history" => vec![history(engine)],
@@ -350,16 +353,7 @@ pub fn delete_global(engine: &Rc<Engine>, id: &str) -> Result<Value, String> {
 // History
 
 fn run_id(record: &crate::engine::Record) -> String {
-    format!(
-        "{}|{}|{}",
-        record.queued_at,
-        record.action_id,
-        record
-            .args
-            .get("runningActionId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-    )
+    format!("{}|{}|{}", record.queued_at, record.action_id, record.run_id)
 }
 
 fn history(engine: &Rc<Engine>) -> Value {
@@ -375,7 +369,7 @@ fn history(engine: &Rc<Engine>) -> Value {
             };
             json!({"id": run_id(record), "name": record.name, "enabled": true, "cells": [
                 crate::fmt::shown_iso(&record.queued_at, true), record.name, format!("{:.0} ms", record.ms),
-                record.after.len().to_string(), tr(result)]})
+                record.values.to_string(), tr(result)]})
         })
         .collect();
     let any = !runs.is_empty();
@@ -435,7 +429,7 @@ pub(crate) fn size(bytes: u64) -> String {
         b if b < 1_000 => format!("{b} B"),
         b if b < 1_000_000 => format!("{:.0} KB", b as f64 / 1_000.0),
         b if b.is_multiple_of(1_000_000) => format!("{} MB", b / 1_000_000),
-        b => format!("{:.1} MB", b as f64 / 1_000_000.0),
+        b => format!("{} MB", crate::fmt::shown_decimal(b as f64 / 1_000_000.0, 1)),
     }
 }
 
@@ -671,35 +665,46 @@ pub const USER_GROUP_FIELDS: &[crate::automation::schema::F] = &[("name", "Name"
 /// How many people the page lists (the most recent first); the rest stay in the engine.
 const USERS_SHOWN: usize = 500;
 
-fn sort_community_users(users: &mut [crate::engine::community::UserRow], by_column: &str, desc: bool) {
-    if by_column == "first" || !["platform", "name", "role"].contains(&by_column) {
-        users.sort_by_cached_key(|user| {
-            let date = if by_column == "first" {
-                &user.first_message
-            } else {
-                &user.last_active
+/// Puts the first `shown` people in order and lets the others go (a long community is mostly people not shown).
+fn sort_community_users(users: &mut Vec<crate::engine::community::UserRow>, by_column: &str, desc: bool, shown: usize) {
+    let dated = !["platform", "name", "role"].contains(&by_column);
+    let mut keyed: Vec<_> = (users.drain(..))
+        .map(|user| {
+            let date = match by_column {
+                "first" => &user.first_message,
+                _ => &user.last_active,
             };
-            (crate::fmt::parse_iso(date), user.display.clone(), user.id.clone())
-        });
-        if desc {
-            users.reverse();
-        }
-    } else {
-        users.sort_by(|a, b| {
-            let by = match by_column {
-                "platform" => a.platform.cmp(&b.platform),
-                "name" => a.display.to_lowercase().cmp(&b.display.to_lowercase()),
-                _ => a.role.cmp(&b.role),
-            }
-            .then_with(|| a.display.cmp(&b.display))
-            .then_with(|| a.id.cmp(&b.id));
-            if desc {
-                by.reverse()
+            let date = dated.then(|| crate::fmt::parse_iso(date));
+            let name = if by_column == "name" {
+                user.display.to_lowercase()
             } else {
-                by
-            }
-        });
+                String::new()
+            };
+            (date, name, user)
+        })
+        .collect();
+    let order = |(a_date, a_name, a): &(_, String, _), (b_date, b_name, b): &(_, String, _)| {
+        let (a, b): (&crate::engine::community::UserRow, &crate::engine::community::UserRow) = (a, b);
+        let by = match by_column {
+            "platform" => a.platform.cmp(&b.platform),
+            "name" => a_name.cmp(b_name),
+            "role" => a.role.cmp(&b.role),
+            _ => Ord::cmp(a_date, b_date),
+        }
+        .then_with(|| a.display.cmp(&b.display))
+        .then_with(|| a.id.cmp(&b.id));
+        if desc {
+            by.reverse()
+        } else {
+            by
+        }
+    };
+    if keyed.len() > shown {
+        keyed.select_nth_unstable_by(shown, order);
+        keyed.truncate(shown);
     }
+    keyed.sort_unstable_by(order);
+    users.extend(keyed.into_iter().map(|(_, _, user)| user));
 }
 
 fn role_name(role: u64) -> &'static str {
@@ -718,9 +723,6 @@ fn platform_label(platform: &str) -> &str {
         .find(|name| name.eq_ignore_ascii_case(platform))
         .unwrap_or(platform)
 }
-
-/// The platforms people can come from, in the order they are listed.
-const PLATFORMS: [&str; 4] = ["twitch", "youtube", "kick", "tiktok"];
 
 /// The Users table: sorted by the view's column (newest activity first by default), with the
 /// platforms the view hides left out (one is always left showing).
@@ -748,9 +750,8 @@ fn users_table(engine: &Rc<Engine>, view: &Value) -> Value {
     users.retain(|user| !hidden.contains(&user.platform));
     let by_column = view["sort"]["column"].as_str().unwrap_or("last");
     let desc = view["sort"]["desc"].as_bool().unwrap_or(true);
-    sort_community_users(&mut users, by_column, desc);
     let total = users.len();
-    users.truncate(USERS_SHOWN);
+    sort_community_users(&mut users, by_column, desc, USERS_SHOWN);
     let rows = users
         .into_iter()
         .map(|user| {
@@ -1126,14 +1127,8 @@ fn card_group(engine: &Rc<Engine>, id: &str) -> Result<Value, String> {
 
 // MCP agents
 
-/// Where an agent's MCP server reaches this Streamerz (what `Streamerz --mcp` reads from the config).
-fn mcp_url(config: &crate::Config) -> String {
-    let websocket = &config.websockets;
-    super::read::mcp_url(&websocket.address, websocket.port.into(), &websocket.endpoint)
-}
-
 fn mcp_server(engine: &Rc<Engine>) -> crate::agents::Server {
-    crate::agents::Server::this(mcp_url(&engine.config()))
+    crate::agents::Server::this(super::read::own_mcp_url(&engine.config()))
 }
 
 /// The logo file of an agent, when it has one.
@@ -1373,7 +1368,7 @@ fn format_tool_detail(name: &str) -> String {
 /// Streamerz's own MCP server: where it listens, and the tools it offers, each testable when it only reads.
 fn mcp_server_tab(engine: &Rc<Engine>, view: &Value) -> (Value, Value) {
     let server = mcp_server(engine);
-    let url = mcp_url(&engine.config());
+    let url = super::read::own_mcp_url(&engine.config());
     let connection = json!({"kind": "mcp_connection", "presentation": "settings", "domain": "mcp", "title": tr("agents.cfg.title"),
         "showTitle": true, "icon": "plug", "guide": "", "columns": [], "actions": [],
         "inline": super::sections::mcp_connection(&engine.config(), &trf("agents.cfg.about", &[("url", &url), ("command", &server.command)])),
@@ -1653,6 +1648,12 @@ fn plugin_manifest(engine: &Rc<Engine>, id: &str) -> Result<crate::engine::plugi
 
 /// The fields of a kind whose item the core keeps outside the config: a global or a plugin's settings.
 pub fn external_fields(engine: &Rc<Engine>, kind: &str) -> Option<&'static [crate::automation::schema::F]> {
+    if matches!(
+        kind,
+        "obs_face" | "obs_face_camera" | "obs_face_picture" | "obs_face_share"
+    ) {
+        return Some(super::face_page::fields(kind));
+    }
     if let Some(fields) = super::moderation_suspicious::external_fields(kind) {
         return Some(fields);
     }
@@ -1702,6 +1703,12 @@ pub fn external_fields(engine: &Rc<Engine>, kind: &str) -> Option<&'static [crat
 
 /// The form for such a kind, with its current values; None for any other kind.
 pub fn external_form(engine: &Rc<Engine>, kind: &str, item_id: &str) -> Option<Result<Value, String>> {
+    if matches!(
+        kind,
+        "obs_face" | "obs_face_camera" | "obs_face_picture" | "obs_face_share"
+    ) {
+        return Some(super::face_page::form(engine, kind, item_id));
+    }
     if let Some(form) = super::moderation_suspicious::external_form(engine, kind) {
         return Some(form);
     }
@@ -1805,6 +1812,12 @@ pub fn save_external(
     item_id: &str,
     item: crate::model::Obj,
 ) -> Option<Result<Value, String>> {
+    if matches!(
+        kind,
+        "obs_face" | "obs_face_camera" | "obs_face_picture" | "obs_face_share"
+    ) {
+        return Some(super::face_page::save(engine, kind, item_id, &Value::Object(item)));
+    }
     if let Some(saved) = super::moderation_suspicious::save_external(engine, kind, item.clone()) {
         return Some(saved);
     }
@@ -1872,6 +1885,9 @@ fn values(title: &str, hint: &str, values: &crate::model::Obj) -> Value {
 
 /// Run one table operation. Row ids come from the page models above.
 pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<Value, String> {
+    if domain == "floating_windows" {
+        return super::floating::page::act(engine, action, id);
+    }
     if domain == "backups" {
         if let Some(action @ ("backup" | "choose_backup")) = action.strip_prefix("cloud.") {
             return super::cloud::act(engine, action);
@@ -1927,7 +1943,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
                 .cloned()
                 .ok_or("that run is no longer in the history")?;
             match action {
-                "values_before" => Ok(values(&record.name, tr("automation.completed_hint"), &record.args)),
+                "values_before" => Ok(values(&record.name, tr("automation.completed_hint"), &record.args())),
                 "values_after" => Ok(values(
                     &record.name,
                     record
@@ -1935,10 +1951,10 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
                         .error
                         .as_deref()
                         .unwrap_or(tr("automation.completed_hint")),
-                    &record.after,
+                    &record.after(),
                 )),
                 _ => {
-                    let mut args = record.args.clone();
+                    let mut args = record.args();
                     args.shift_remove("runningActionId");
                     args.shift_remove("actionQueuedAt");
                     engine.queue(&record.action_id, args);
@@ -2155,17 +2171,20 @@ mod tests {
             },
         ];
         for column in ["first", "last"] {
-            sort_community_users(&mut users, column, false);
+            sort_community_users(&mut users, column, false, 10);
             assert_eq!(
                 users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(),
                 ["early", "late"]
             );
-            sort_community_users(&mut users, column, true);
+            sort_community_users(&mut users, column, true, 10);
             assert_eq!(
                 users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(),
                 ["late", "early"]
             );
         }
+        // More than the page shows: the first ones of all, whatever order they came in.
+        sort_community_users(&mut users, "last", false, 1);
+        assert_eq!(users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["early"]);
     }
 
     #[test]

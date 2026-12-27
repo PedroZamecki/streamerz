@@ -81,6 +81,8 @@ def main():
         }))
         env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":99"), XDG_CONFIG_HOME=source, STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(smoke.PORT))
         env.pop("WAYLAND_DISPLAY", None)
+        # Mouse Click's form as Wayland has it, with its note and button.
+        env["XDG_SESSION_TYPE"] = "wayland"
         if on_windows:
             # Its settings, logs and pictures stay in the test's folder, away from an installed Streamerz.
             env.update(APPDATA=source, LOCALAPPDATA=source)
@@ -320,7 +322,7 @@ def main():
                         time.sleep(.2)
                     assert not footer_close(), f"Close left {name} open"
                 def layout_pass():
-                    for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Sounds", "Log", "Settings", "Addons", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
+                    for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Faces", "Sounds", "Log", "Settings", "Addons", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                         if args.page and page.casefold() != args.page.casefold():
                             continue
                         for width, height in ((1100, 800), (540, 700)):
@@ -410,6 +412,19 @@ def main():
                                         time.sleep(.05)
                                     no_overflow(f"kick-{code}-{width}")
                                     shot(f"kick-{code}-{width}")
+                                    click(strings["dialogs.cancel"])
+                                # A key and a mouse button are picked, and the form says how they are caught here.
+                                for code, widget in (("16001", "parts"), ("16002", "pick")):
+                                    model = ws.ask({"request": "StreamerzEntityForm", "kind": "act:trigger_add", "actionId": action, "code": code, "id": "input-form"})
+                                    assert model["fields"][0]["widget"]["kind"] == widget and model["fields"][1]["note"], model
+                                    assert ui("form " + model["kind"]) == "ok"
+                                    deadline = time.monotonic() + 10
+                                    while not any("cancel-form" in e.get("path", "") for e in json.loads(ui("bounds "))):
+                                        if time.monotonic() >= deadline:
+                                            raise RuntimeError("input form did not open")
+                                        time.sleep(.05)
+                                    no_overflow(f"input-{code}-{width}")
+                                    shot(f"input-{code}-{width}")
                                     click(strings["dialogs.cancel"])
                             if page == "Accounts":
                                 click("Kick", stated=True)
@@ -594,7 +609,7 @@ def main():
                             assert (min(red, green, blue) > 200) if args.theme == "light" else (max(red, green, blue) < 80), (args.theme, red, green, blue)
                     at_rest(page)
                 # Pages built on the core's table and section models: each loads, draws and keeps its window size.
-                for page in ("Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Log", "Settings", "Addons", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
+                for page in ("Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Faces", "Log", "Settings", "Addons", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                     for width, height in ((1100, 800), (540, 700)):
                         resize(width, height)
                         load_page(page)
@@ -617,7 +632,11 @@ def main():
                 load_page("MCP")
                 click("Agents")
                 click("MCP Server")
-                assert any(entry["label"] == "Port" for entry in json.loads(ui("bounds Port"))), "MCP port field"
+                # The tab before stays on screen until the picked one is read.
+                deadline = time.monotonic() + 10
+                while not any(entry["label"] == "Port" for entry in json.loads(ui("bounds Port"))):
+                    assert time.monotonic() < deadline, "MCP port field"
+                    time.sleep(.05)
                 click("Assistant")
                 # Command Palette opens via Ctrl+K even without a focused text input and closes on Escape.
                 hands("windowfocus", window, "key", "ctrl+k")

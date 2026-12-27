@@ -1,4 +1,9 @@
+use std::collections::BTreeMap;
 use std::fmt::Write;
+
+#[allow(dead_code)] // the program reads them
+#[path = "crates/streamerz-common/src/pack.rs"]
+mod pack;
 
 // Puts assets/brand/streamerz.ico into the Windows exe (Explorer, taskbar); no-op on other targets.
 // And lists the languages: every assets/locales/<code>.json is built in, so a new language is just a file.
@@ -23,44 +28,50 @@ fn main() {
         .collect();
     // en_US first: it is the default and the fallback.
     codes.sort_by_key(|c| (c != "en_US", c.clone()));
-    // Each language's texts as one string (every key, sorted, then every text) and an index of where each
-    // starts: nothing to parse or copy at run time (i18n.rs).
+    // Every key once, sorted, as one string, then each language's texts in the keys' order, each with where they
+    // start: nothing to parse or copy at run time (i18n.rs).
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let mut out = String::from("const LOCALES: &[Catalog] = &[\n");
-    for c in codes {
-        let json = std::fs::read_to_string(dir.join(format!("{c}.json"))).unwrap();
-        let mut pairs = flat_json(&json).unwrap_or_else(|e| panic!("assets/locales/{c}.json: {e}"));
-        // A key written twice: the last one counts, as with any JSON reader.
-        pairs.reverse();
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        pairs.dedup_by(|a, b| a.0 == b.0);
-        let mut text = String::new();
-        let mut index = Vec::with_capacity(pairs.len());
-        for (key, _) in &pairs {
-            index.push([text.len(), key.len(), 0, 0]);
-            text.push_str(key);
-        }
-        for (entry, (_, value)) in index.iter_mut().zip(&pairs) {
-            entry[2] = text.len();
-            entry[3] = value.len();
-            text.push_str(value);
-        }
-        let file = out_dir.join(format!("locale-{c}.txt"));
-        std::fs::write(&file, &text).unwrap();
-        write!(
-            out,
-            "    Catalog {{ code: {c:?}, text: include_str!({:?}), index: &[",
-            file.display()
-        )
-        .unwrap();
-        for [a, b, c, d] in index {
-            write!(out, "[{a},{b},{c},{d}],").unwrap();
-        }
-        out.push_str("] },\n");
+    let texts: Vec<BTreeMap<String, String>> = codes
+        .iter()
+        .map(|c| {
+            let json = std::fs::read_to_string(dir.join(format!("{c}.json"))).unwrap();
+            // A key written twice: the last one counts, as with any JSON reader.
+            let pairs = flat_json(&json).unwrap_or_else(|e| panic!("assets/locales/{c}.json: {e}"));
+            pairs.into_iter().collect()
+        })
+        .collect();
+    let keys: std::collections::BTreeSet<&String> = texts.iter().flat_map(BTreeMap::keys).collect();
+    let mut out = String::new();
+    let list = table(&out_dir.join("locale-keys.txt"), keys.iter().map(|k| Some(k.as_str())));
+    writeln!(out, "static KEYS: Texts = {list};\nstatic LOCALES: &[Catalog] = &[").unwrap();
+    for (c, texts) in codes.iter().zip(&texts) {
+        let list = table(
+            &out_dir.join(format!("locale-{c}.txt")),
+            keys.iter().map(|k| texts.get(*k).map(String::as_str)),
+        );
+        writeln!(out, "    Catalog {{ code: {c:?}, texts: {list} }},").unwrap();
     }
     out.push_str("];\n");
     std::fs::write(out_dir.join("locales.rs"), out).unwrap();
     docs();
+    examples();
+}
+
+/// Writes `texts` to `file`, one after the other, and gives them as the `Texts` of src/i18n.rs.
+fn table<'a>(file: &std::path::Path, texts: impl Iterator<Item = Option<&'a str>>) -> String {
+    let (mut all, mut starts) = (String::new(), String::new());
+    for text in texts {
+        // The top bit: this language lacks it.
+        let missing = if text.is_none() { 1 << 31 } else { 0 };
+        write!(starts, "{},", all.len() as u32 | missing).unwrap();
+        all.push_str(text.unwrap_or_default());
+    }
+    write!(starts, "{}", all.len()).unwrap();
+    std::fs::write(file, all).unwrap();
+    format!(
+        "Texts {{ text: include_str!({:?}), starts: &[{starts}] }}",
+        file.display()
+    )
 }
 
 // Windows file metadata uses the same release version as the app and GitHub artifact.
@@ -138,7 +149,7 @@ END
         .unwrap();
 }
 
-// The reference and the public guides built in for the MCP server (src/docs.rs).
+// The reference, as it is (forms read it all the time), and the public guides, packed: src/docs.rs.
 fn docs() {
     let root = &root();
     let guides = [
@@ -150,6 +161,9 @@ fn docs() {
         ("docs/CHAT.md", "docs/CHAT.md"),
         ("COMMANDS.md", "docs/COMMANDS.md"),
         ("ERRORS.md", "docs/ERRORS.md"),
+        ("FACE-FILTERS.md", "docs/FACE-FILTERS.md"),
+        ("FACE-LOOKS.md", "docs/FACE-LOOKS.md"),
+        ("FLOATING.md", "docs/FLOATING.md"),
         ("INTEGRATIONS.md", "docs/INTEGRATIONS.md"),
         ("MCP.md", "docs/MCP.md"),
         ("OVERLAYS.md", "docs/OVERLAYS.md"),
@@ -159,13 +173,20 @@ fn docs() {
         ("TIKTOK.md", "docs/TIKTOK.md"),
         ("VOICES.md", "docs/VOICES.md"),
     ];
-    let mut files: Vec<_> = guides
+    let mut guides: Vec<_> = guides
         .into_iter()
+        .chain([("reference/README.md", "docs/reference/README.md")])
         .map(|(name, path)| {
             println!("cargo:rerun-if-changed={path}");
-            (name.to_owned(), root.join(path))
+            (name.to_owned(), std::fs::read(root.join(path)).unwrap())
         })
         .collect();
+    guides.sort();
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let names: Vec<_> = guides.iter().map(|(name, _)| name.clone()).collect();
+    let packed: Vec<_> = guides.into_iter().map(|guide| (guide.0.clone(), vec![guide])).collect();
+    std::fs::write(out_dir.join("guides.pack"), pack::pack(&packed)).unwrap();
+    let mut files = Vec::new();
     println!("cargo:rerun-if-changed=docs/reference");
     let mut dirs = vec![root.join("docs/reference")];
     while let Some(d) = dirs.pop() {
@@ -173,36 +194,34 @@ fn docs() {
             let p = e.path();
             if p.is_dir() {
                 dirs.push(p);
-            } else if p.extension().is_some_and(|x| x == "md") {
+            } else if p.extension().is_some_and(|x| x == "md") && !p.ends_with("reference/README.md") {
                 let rel = p.strip_prefix(root.join("docs")).unwrap();
                 files.push((rel.to_string_lossy().replace('\\', "/"), p));
             }
         }
     }
     files.sort();
-    let mut out = String::from("pub const DOCS: &[(&str, &str)] = &[\n");
+    let mut out = format!("pub const GUIDES: &[&str] = &{names:?};\npub const DOCS: &[(&str, &str)] = &[\n");
     let mut entries = Vec::new();
     for (file_index, (rel, p)) in files.into_iter().enumerate() {
-        if rel.starts_with("reference/") && !rel.ends_with("README.md") {
-            let text = std::fs::read_to_string(&p).unwrap();
-            let starts: Vec<usize> = text.match_indices("\n## ").map(|(at, _)| at + 1).collect();
-            for (i, start) in starts.iter().copied().enumerate() {
-                let end = starts.get(i + 1).copied().unwrap_or(text.len());
-                let section = &text[start..end];
-                let field = |key: &str| {
-                    section
-                        .lines()
-                        .take_while(|l| !l.starts_with("### "))
-                        .find_map(|l| l.strip_prefix(key))
-                };
-                let kind = match field("- Kind: ") {
-                    Some("trigger") => "trigger",
-                    Some("sub-action") => "subaction",
-                    _ => continue,
-                };
-                let code: u32 = field("- Code: ").unwrap().trim_matches('`').parse().unwrap();
-                entries.push((kind, code, file_index, start, end));
-            }
+        let text = std::fs::read_to_string(&p).unwrap();
+        let starts: Vec<usize> = text.match_indices("\n## ").map(|(at, _)| at + 1).collect();
+        for (i, start) in starts.iter().copied().enumerate() {
+            let end = starts.get(i + 1).copied().unwrap_or(text.len());
+            let section = &text[start..end];
+            let field = |key: &str| {
+                section
+                    .lines()
+                    .take_while(|l| !l.starts_with("### "))
+                    .find_map(|l| l.strip_prefix(key))
+            };
+            let kind = match field("- Kind: ") {
+                Some("trigger") => "trigger",
+                Some("sub-action") => "subaction",
+                _ => continue,
+            };
+            let code: u32 = field("- Code: ").unwrap().trim_matches('`').parse().unwrap();
+            entries.push((kind, code, file_index, start, end));
         }
         writeln!(out, "    ({rel:?}, include_str!({:?})),", p.display()).unwrap();
     }
@@ -213,11 +232,46 @@ fn docs() {
         writeln!(out, "    ({kind:?}, {code}, {file_index}, {start}, {end}),").unwrap();
     }
     out.push_str("];\n");
-    std::fs::write(
-        std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("docs.rs"),
-        out,
-    )
-    .unwrap();
+    std::fs::write(out_dir.join("docs.rs"), out).unwrap();
+}
+
+// The example folders for src/examples.rs: their texts packed, a group for each, and their pictures as they are.
+fn examples() {
+    println!("cargo:rerun-if-changed=assets/examples");
+    let mut groups = Vec::new();
+    let mut pictures = Vec::new();
+    for dir in sorted(&root().join("assets/examples")) {
+        let slug = dir.file_name().unwrap().to_str().unwrap().to_owned();
+        let mut texts = Vec::new();
+        let mut paths = sorted(&dir);
+        while let Some(path) = paths.pop() {
+            if path.is_dir() {
+                paths.extend(sorted(&path));
+                continue;
+            }
+            let name = path.strip_prefix(&dir).unwrap().to_str().unwrap().replace('\\', "/");
+            if path.extension().is_some_and(|x| x == "webp" || x == "png") {
+                pictures.push((slug.clone(), name, path));
+            } else {
+                texts.push((name, std::fs::read(&path).unwrap()));
+            }
+        }
+        groups.push((slug, texts));
+    }
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    std::fs::write(out_dir.join("examples.pack"), pack::pack(&groups)).unwrap();
+    let mut out = String::from("const PICTURES: &[(&str, &str, &[u8])] = &[\n");
+    for (slug, name, path) in pictures {
+        writeln!(out, "    ({slug:?}, {name:?}, include_bytes!({:?})),", path.display()).unwrap();
+    }
+    out.push_str("];\n");
+    std::fs::write(out_dir.join("examples.rs"), out).unwrap();
+}
+
+fn sorted(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    paths.sort();
+    paths
 }
 
 // Identify local builds without changing the version supplied by release CI.

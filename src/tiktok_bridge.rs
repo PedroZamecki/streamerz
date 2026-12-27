@@ -23,7 +23,7 @@ pub const EXTENSION_ID: &str = "lhijoeeghjcohapolkfkacipklhbnecc";
 /// The extension version this Streamerz is built with: what it writes to disk, and the signed Firefox
 /// add-on it downloads. Store copies update themselves and may be newer; they work while their
 /// protocol is in [`MIN_PROTOCOL`]..=[`PROTOCOL`].
-pub const EXTENSION_VERSION: &str = "1.7.0";
+pub const EXTENSION_VERSION: &str = "1.7.1";
 /// The published Google Chrome Web Store extension ID.
 pub const CHROME_STORE_ID: &str = "anckdakmhognoancpeefjlgicihplcjc";
 /// The Chrome Web Store installation URL.
@@ -283,18 +283,7 @@ pub fn setup_path() -> PathBuf {
 }
 
 fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    crate::fmt::escape_html(s).replace('\'', "&#39;")
 }
 
 fn escape_js(s: &str) -> String {

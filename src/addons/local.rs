@@ -20,7 +20,7 @@ struct Repo {
 }
 
 fn repo(addon: &Addon) -> Repo {
-    if addon.id == OBS.id {
+    if addon.id == OBS.id || addon.id == FACE.id {
         Repo {
             dir: "streamerz-obs",
             has: "CMakeLists.txt",
@@ -83,8 +83,13 @@ pub fn package(addon: &Addon) -> Option<Package> {
 
 fn read(addon: &Addon, repo: &Path) -> Option<Package> {
     let text = |path: PathBuf| fs::read_to_string(path).ok().map(|text| text.trim().to_owned());
-    let (dir, version, build, obs, files) = if addon.id == OBS.id {
-        let name = format!("streamerz-obs.{}", if cfg!(windows) { "dll" } else { "so" });
+    let (dir, version, build, obs, files) = if addon.id == OBS.id || addon.id == FACE.id {
+        let module = if addon.id == FACE.id {
+            "streamerz-face"
+        } else {
+            "streamerz-obs"
+        };
+        let name = format!("{module}.{}", if cfg!(windows) { "dll" } else { "so" });
         // `build`, `build-sdk`...: the one built last.
         let dir = fs::read_dir(repo)
             .ok()?
@@ -154,7 +159,10 @@ fn read(addon: &Addon, repo: &Path) -> Option<Package> {
 /// Builds `addon` from the sources as they are now.
 pub async fn build(addon: &Addon) -> Result<(), Failure> {
     let repo = folder(addon).ok_or(Failure::None)?;
-    let commands: Vec<Vec<String>> = if addon.id == OBS.id {
+    let commands: Vec<Vec<String>> = if addon.id == FACE.id {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        vec![[python, "-P", "scripts/build-face.py"].map(str::to_owned).into()]
+    } else if addon.id == OBS.id {
         let made = package(addon).map(|package| package.dir);
         let dir = made
             .unwrap_or_else(|| repo.join("build"))

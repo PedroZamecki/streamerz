@@ -452,8 +452,9 @@ pub(crate) async fn run(
         None => std::rc::Rc::new(crate::overlay_shot::launch(ask.width, ask.height, false)?),
     };
     let address = crate::overlay_shot::devtools_address(&browser.profile).await?;
-    let (mut ws, _) = tokio_tungstenite::connect_async(address)
+    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(address))
         .await
+        .map_err(|_| "the browser doesn't answer".to_owned())?
         .map_err(|e| format!("cannot talk to the browser: {e}"))?;
     let mut next = 0u64;
     let mut frame_id = String::new();

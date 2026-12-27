@@ -10,10 +10,11 @@ path = "src/main.rs"
 
 [features]
 # Development instrumentation for the frontend (window captures, synthetic input, the MCP `ui` tool).
-dev-ui = ["streamerz-frontend/test-support"]
+dev-ui = ["streamerz-frontend/test-support", "streamerz-floating/test-support"]
 
 [dependencies]
 streamerz-frontend = { path = "frontend" }
+streamerz-floating = { path = "crates/streamerz-floating" }
 streamerz-common = { path = "crates/streamerz-common" }
 streamerz-schema = { path = "crates/streamerz-schema" }
 tokio = { version = "1.53.3", features = [
@@ -64,6 +65,10 @@ opt-level = 2
 [profile.dev.package.streamerz-live]
 opt-level = 2
 
+# And the lines of the floating chat, which it draws itself.
+[profile.dev.package.streamerz-floating]
+opt-level = 2
+
 # Fast local builds (`cargo fbuild` / `cargo frun`): incremental, no fat LTO, optimized dependencies.
 # Our own code isn't optimized: at opt-level 1 the main crate alone took 1700 s of processor time.
 # Without it all of our crates build in under 2 minutes, and what is heavy at work is a dependency.
@@ -95,6 +100,14 @@ opt-level = 3
 # Pixels again: fitting an emote took four times as long in small code.
 [profile.release.package.streamerz-live]
 opt-level = 3
+
+[profile.release.package.streamerz-floating]
+opt-level = 3
+
+# Every web page and list comes gzipped: small code takes a third more instructions to unzip one, and isn't
+# smaller (nor is 3 faster).
+[profile.release.package.miniz_oxide]
+opt-level = 2
 
 # Signals only end the program on Unix (main.rs `ended`); Windows has none to catch.
 [target.'cfg(unix)'.dependencies]
@@ -143,6 +156,8 @@ windows-sys = { workspace = true, features = [
 
 [build-dependencies]
 embed-resource = "3.0.11"
+# Packs the guides and the examples (build.rs).
+flate2 = { workspace = true }
 
 [dev-dependencies]
 # Its tests read numbers and dates the same on every machine (fmt::locale).
@@ -162,7 +177,8 @@ blocking = { path = "patches/blocking" }
 # An idle X11 window drew 60 frames a second (a refresh timer that never stopped): it parks the timer
 # when nothing changes and GPUI wakes it, as on Wayland. An image that changes by itself (crates/streamerz-live) is
 # presented without drawing the window again, and on Wayland it is a surface of its own, under the window or over it
-# (src/linux/wayland/planes.rs): the window doesn't even present.
+# (src/linux/wayland/planes.rs): the window doesn't even present. Its system notifications and keyring, which
+# nothing here calls, are left out: they brought a second zbus and 26 crates.
 gpui-pre-linux = { path = "patches/gpui-pre-linux" }
 # The window asked for Vulkan and OpenGL at once, and opening OpenGL loads its whole driver (EGL, Mesa's
 # gallium and LLVM: about 25 MB) even when Vulkan draws: OpenGL is asked for only when Vulkan can't.
@@ -173,6 +189,10 @@ gpui-pre-wgpu = { path = "patches/gpui-pre-wgpu" }
 # A JSON object hashes its keys with foldhash (random per process), as the crate itself does without std:
 # SipHash was a fifth of a busy chat's CPU.
 serde_json = { path = "patches/serde_json" }
+# One message with a header field or a flag newer than the crate cut the program off from D-Bus: the tray icon, the
+# shortcuts and the keyring (RUSTSEC-2026-0724). The fix is only in zbus 6, and what draws the window and the tray still
+# needs 5: here it is in 5.19. Drop it once they move to 6.9 or newer.
+zbus = { path = "patches/zbus" }
 
 
 [workspace]

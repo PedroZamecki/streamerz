@@ -44,6 +44,7 @@ happens twice?
 | Part | What goes wrong | What happens |
 |---|---|---|
 | Twitch, YouTube, Kick, TikTok | the connection drops or goes quiet, no network at start | connects again with growing waits; chat history fills the gap where the platform has it |
+| Twitch events | asking for one fails: no answer, "slow down", a problem at Twitch | told once and asked again with growing waits while the session lasts; the bot's session is opened again |
 | Twitch follows | follows while it was disconnected | read from the follower list after connecting again, up to an hour back, each told once |
 | Kick through the relay | the relay or the connection drops | goes on after the last event it got |
 | YouTube with several lives | the chat drops | goes on with the live that was picked, without asking again |
@@ -64,15 +65,42 @@ happens twice?
 | an overlay page made a film (Make OBS lighter) | Streamerz or OBS ends halfway, or OBS refuses a step | what is done is on disk before OBS hears of it: a swap that fails is put back at once, or later with "Put it back". A film that was never finished is deleted |
 | | its overlay changes | OBS shows the older look, and the Stream page says so with a button that makes it again |
 | the OBS module, in a development build | a build stops halfway, or is still being written | it is taken once nothing changed for 3 seconds, checked after it is copied, and put in place in one step. The one before stays as a backup |
+| face filters: try it on | the camera disappears, OBS closes or no picture arrives for two seconds | discard the picture and show how to try again. Only the window can start another preview. OBS releases the copy after two seconds if the window crashes |
+| face filters: what is on | OBS closes, crashes or changes its scene collection | Streamerz remembers it, and puts it on again once OBS is back, asking up to six times over a minute while OBS starts. What goes by itself after some seconds isn't put on again. A camera that is added later gets it then |
+| | the connection drops, and OBS stays | OBS goes on by itself. Streamerz asks what is on before it says anything, so nothing is put on twice |
+| | an answer is lost | nothing is sent again by itself. The page asks for what is on |
+| | Streamerz closes or crashes | what is on stays, and what has a time ends in OBS. The page reads it when it opens |
+| face filters: in OBS | the camera is hidden, off, or changes its size | the thread ends and its memory goes back, and starts anew when the camera shows |
+| | the tracker is slow or the computer busy | OBS waits a third of a picture at most, 10 ms at the longest. When that keeps missing, the picture is shown one later, within the limit, or the look follows a moment late. An answer older than 0.3 seconds is dropped |
+| | the tracker or the graphics card fails, or the card is reset | the camera shows as it is, and it is tried again after 1 second, then 2, up to a minute. The page says so |
+| | a look or a picture is wrong or gone | a wrong one is refused with the reason and what was on stays. A picture source that goes away takes only itself off |
+| | the times of the camera's pictures jump or go back | what was known is dropped and it starts anew at the next picture |
+| face filters: taken off | OBS is drawing that very camera, or the look comes back at once | the filter is taken off between two pictures, and lets go of the microphone right away, so the next one can hold it. `dev/face-sync.py --shake` does it hundreds of times in a whole OBS |
+| face filters: the sound that waits | the microphone is taken out of OBS | the look goes on. Streamerz picks the next microphone and tells the add-on |
+| | OBS crashes while the sound waits | OBS loads the filter of the add-on from the scene collection. It lets the sound through as it is, and takes itself off |
+| | the look goes, or the camera is hidden | the sound stays held back for a minute, so that it doesn't jump at each look, and goes back in 20 ms with no click |
+| a camera that stays behind | OBS keeps old pictures after a hiccup | Check says how long, Catch up drops them. By itself when that is turned on |
+| | Streamerz closes while it checks | the add-on stops counting by itself, and nothing was changed |
+| a camera kept at full speed | the driver forgets it, or another camera is there | set again when OBS connects, only on the device that was agreed to, and read back. Another one is left alone, and it is said once |
+| | the driver refuses or never answers | 3 seconds at most, and it says so. It isn't tried in a loop |
+| face filters: make your own | OBS closes or crashes, or is too slow to answer | the look being made stays open with what is wrong above its settings, and once OBS is back that goes away, the picture is drawn again and Save works. A look that can't be copied (an older add-on) leaves the start of a new one, with the reason. A saved look is replaced only after OBS drew the new one |
+| | Streamerz crashes, or closes with a look not saved | every change is on disk. The page offers to go on with it, and what nobody goes on with is swept away an hour later, when another is made |
+| | a shared file is damaged, made by a newer Streamerz, or names files outside of it | it says which, and nothing of it is kept |
+| | the file is not one it can read, or is too large | it says why and what to do, and what was there stays |
+| face filters: the add-on | OBS is open, the reviewed place changes, the signature is wrong or the disk is full | nothing is put in place, and the page says what to do. The earlier file is kept as a backup |
+| a look of your own | the disk is full or Streamerz closes halfway | it is written whole or not at all. A file that isn't right is refused when it is put on, and stays as it is |
 | a film the OBS module plays | its file is missing, cut short or damaged | the last picture stays, and the file is tried again after 2 seconds, then 4, up to a minute |
 | Own servers (WebSocket, HTTP, UDP, Stream Deck, custom) | another program holds the port | shown as an error, taken as soon as it is free, the error goes away |
 | Browser extension | the browser, a tab or Streamerz restarts | connects again and follows the same live |
 | Hotkeys | Hyprland loads its settings again, the desktop's portal restarts | given to the desktop again |
+| Allow button of Key Press and Mouse Click (Wayland) | the password window is closed, or there is none to ask with | nothing changes, the form says so and the button stays; without polkit it asks in a terminal |
 | MIDI | plugged in later, or unplugged and back | listened to |
 | Sound devices | the sound server restarts | followed again |
 | Voices, sound devices and what plays, on Windows | the thread that asked Windows first ends | nothing is taken away: `com::start` keeps it for the whole program |
 | File watchers, file tails, overlay folders, the desktop's theme | the folder goes away (a drive, a network folder) or isn't there yet | watched again when it is back; a tail reads the lines it missed |
 | Requests to a platform (chat, titles, moderation) | the network is gone for a moment | connects again within 2 seconds, before anything was sent |
+| A connection kept for the next read | the other side closed it, or the network changed meanwhile | asked again over a new one, after 5 seconds without a word at most. What does something (a message, a title) always gets a connection of its own and is never sent twice |
+| A gzipped answer | it is cut short, damaged, or over 16 MB once unzipped | the request failed, as with any other error: whoever asked never gets half an answer, and tries again as it always does |
 | Chat on Twitch and Kick | "slow down" | sent again after the wait they ask for, up to 5 seconds |
 | Chat on TikTok | the browser or its page is gone for a moment | waits its turn for up to 90 seconds; one whose answer was lost is looked for in the chat first |
 | Song requests | Streamerz or the player closes | the queue is on disk and goes on within 6 hours |
@@ -80,11 +108,25 @@ happens twice?
 | Downloads | cut halfway | go on from where they stopped, and are checked before use |
 | Settings | a crash while saving, a damaged file, a full disk | the last good copy is used and the damaged one kept aside; saving is tried again until it works |
 | Community, chats with the assistant, the song queue | the same | a crash leaves the old file whole; a damaged one is kept aside and it starts anew |
+| Floating chat | the renderer exits, the display server closes, its queue fills or its pipe stops accepting data | unsubscribe, end that child and start a new one with the saved settings and the lines still worth their seconds, those said meanwhile too, after a growing wait. Clear the warning when it answers. Hiding cancels the wait |
+| | the child never starts or a picture never arrives | allow 8 seconds to start and 4 seconds for a picture, then restart. A request ends within 5 seconds |
+| | Windows refuses capture exclusion, or Wayland has neither layer-shell nor XWayland | keep chat closed and explain how to enable it. Wait for a setting change |
+| A web page over the game | it doesn't load, its process ends or it stops answering | its window tries again by itself after 1 second, then 2, up to 64. Told from the second time on, and the error goes away once it loads |
+| | it uses too much memory (512 MB) | the page is closed and told once. Reload on the Floating page opens it again |
+| | the system has no web engine | the window stays closed and says what to install. Wait for a setting change or Reload |
+| | the system can't play sound or video (GStreamer has no `autoaudiosink`) | pages run without either, which would otherwise freeze them. An unmuted window names the package in its row. The log says it once when sound is wanted |
+| | the page paints or adds a backdrop after it loaded | what came is looked at once, when the page says that it changed. No timer |
+| | Streamerz or the window's program ends | the engine's processes end with it (30 ms) |
+| Floating chat | the screen goes away or gets smaller | fit on the available screen. Keep the saved choice so it can return. On X11 switch to shaped rows while the compositor is down |
+| | another window that is always on top covers it | it goes back above when the system says so (X11, Windows). Wayland's overlay layer is above anyway |
+| | the computer sleeps or the clock changes | expire old lines by wall time on wake. On Linux the expiry alarm includes time asleep. Windows sends a power event |
+| | a picture is late, missing, damaged or too large | draw the emote name immediately. Refresh visible rows when Chat's shared cache has the picture |
 | The window | it crashes | opens again by itself, twice a minute at most; everything else keeps running |
 | | on Windows, the graphics driver restarts while nothing is drawn | noticed within a second, and every window is drawn again with the new one |
 | Streamerz | it crashes, or a driver or library faults inside it | starts itself again at once and says so, hidden if its window was; after 3 crashes in 10 minutes it stays closed |
 | Updates | a download fails, a new version doesn't start | the old version stays and it is tried later |
 | Relay (`streamerz-relay`) | it crashes, or one request does | started again by the system without a limit; events are on disk and one bad request doesn't stop the rest |
+| D-Bus (tray, shortcuts, notifications, keyring) | a message with a header field or a flag newer than Streamerz | what isn't known is ignored and the connection goes on (`patches/zbus`) |
 
 ### Ask AI
 

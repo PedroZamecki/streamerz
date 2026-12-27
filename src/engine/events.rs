@@ -4,7 +4,9 @@
 
 use super::globals::iso_now;
 use super::Engine;
-use serde_json::{json, Value};
+use crate::model::Obj;
+use serde::{ser::SerializeMap, Serialize};
+use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
@@ -140,9 +142,39 @@ fn connection_event(kind: &str) -> bool {
         || kind == "BroadcastMonitoringEnded"
 }
 
+/// An event as the connections get it, written straight from what it was made of.
+#[derive(Serialize)]
+struct Event<'a, T> {
+    #[serde(rename = "timeStamp")]
+    time: String,
+    event: Name<'a>,
+    data: T,
+}
+
+#[derive(Serialize)]
+struct Name<'a> {
+    source: &'a str,
+    #[serde(rename = "type")]
+    kind: &'a str,
+}
+
+/// An event's fields, then the arguments of the run it is about.
+pub(super) struct WithArguments<'a>(pub Value, pub &'a Obj);
+
+impl Serialize for WithArguments<'_> {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        let mut map = to.serialize_map(None)?;
+        for (name, value) in self.0.as_object().into_iter().flatten() {
+            map.serialize_entry(name, value)?;
+        }
+        map.serialize_entry("arguments", self.1)?;
+        map.end()
+    }
+}
+
 impl Engine {
     /// Send an event to the connections subscribed to it; `data` is only built if one is.
-    pub fn emit(&self, source: &str, kind: &str, data: impl FnOnce() -> Value) {
+    pub fn emit<T: Serialize>(&self, source: &str, kind: &str, data: impl FnOnce() -> T) {
         // A connection came or went: the window's status and chat follow.
         if connection_event(kind) {
             crate::host::changed();
@@ -150,10 +182,16 @@ impl Engine {
         if !self.hub.borrow().iter().any(|l| wants(&l.subs, source, kind)) {
             return;
         }
-        let payload = data();
-        let msg: Arc<str> = json!({"timeStamp": iso_now(), "event": {"source": source, "type": kind}, "data": payload})
-            .to_string()
-            .into();
+        let data = data();
+        let event = Event {
+            time: iso_now(),
+            event: Name { source, kind },
+            data,
+        };
+        let Ok(text) = serde_json::to_string(&event) else {
+            return;
+        };
+        let msg: Arc<str> = text.into();
         // Closed and overloaded connections drop out at admission.
         self.hub
             .borrow_mut()
@@ -205,6 +243,37 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    // Clients read these: borrowing instead of copying mustn't change a byte.
+    #[test]
+    fn events_are_written_as_they_were_from_a_copy() {
+        let args: Obj = serde_json::from_value(
+            json!({"user": "Ana \"\u{1}\u{2028}😀", "n": 1, "big": u64::MAX, "f": 1.0,
+            "small": 0.1, "no": null, "yes": true, "list": [1, {"b": 2, "a": []}], "empty": {}}),
+        )
+        .unwrap();
+        let e = Engine::new(
+            Arc::new(tokio::sync::watch::channel(crate::Config::default()).0),
+            |_| {},
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut subs = Subs::new();
+        update(&mut subs, &json!({"Raw": ["*"]}), true);
+        e.listen(1, &subs, &tx);
+        let mut same = |kind: &str, data: Value| {
+            let got = rx.try_recv().unwrap();
+            let time = serde_json::from_str::<Value>(&got).unwrap()["timeStamp"].clone();
+            let want = json!({"timeStamp": time, "event": {"source": "Raw", "type": kind}, "data": data});
+            assert_eq!(&*got, want.to_string());
+        };
+        e.emit("Raw", "One", || &args);
+        same("One", json!(args));
+        e.emit("Raw", "Two", || json!(args));
+        same("Two", json!(args));
+        e.emit("Raw", "Three", || WithArguments(json!({"id": "x", "n": null}), &args));
+        same("Three", json!({"id": "x", "n": null, "arguments": args}));
+    }
 
     // Each Subscribe could add names without end, all kept for the connection and copied on every change.
     #[test]

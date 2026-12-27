@@ -3,7 +3,7 @@
 //! ignoring case unless Case Sensitive; or Regex mode. Then permissions and cooldowns (the
 //! broadcaster skips both), and the Command Triggered arguments.
 
-use crate::model::Obj;
+use crate::model::{s, Obj};
 use serde_json::Value;
 
 /// A chat message, from any platform.
@@ -30,10 +30,6 @@ pub struct Chat {
     pub emotes: Vec<(String, String)>,
     /// The platform's own arguments (user, userName, userType, ...), passed on to the action.
     pub args: Obj,
-}
-
-fn s<'a>(o: &'a Obj, k: &str) -> &'a str {
-    o.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
 fn n(o: &Obj, k: &str) -> f64 {
@@ -303,6 +299,11 @@ pub fn input_args(raw: &str, words_from: &str, args: &mut Obj) {
         args.insert(format!("inputEscaped{i}"), escape(w).into());
         args.insert(format!("inputUrlEncoded{i}"), url_encode(w).into());
     }
+}
+
+/// The same for a message whose words nobody reads (`Engine::reads_words`): rawInput alone.
+pub fn raw_input(raw: &str, args: &mut Obj) {
+    args.insert("rawInput".into(), raw.into());
 }
 
 const USER_KEYS: [&str; 8] = [

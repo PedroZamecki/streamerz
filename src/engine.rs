@@ -3,11 +3,13 @@
 //! signals, history and pending runs. It all runs on the runtime thread (a LocalSet); actions and
 //! persisted globals live in the config, so the window and the file see the same thing.
 
-use crate::model::{Action, Obj};
+use crate::model::{s, Action, Obj};
+use crate::packed::Packed;
 use crate::types::{name, SUB_ACTIONS, TRIGGERS};
-use crate::vars::{self, auto_type, text};
+use crate::vars::{self, auto_type, text, Names};
 use crate::Config;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -30,7 +32,7 @@ pub(crate) mod outbox;
 pub mod overlays;
 mod pear_songs;
 pub mod plugins;
-mod processes;
+pub(crate) mod processes;
 mod rest;
 mod songs;
 pub(crate) mod sounds;
@@ -71,11 +73,29 @@ pub struct Record {
     pub outcome: RunOutcome,
     pub action_id: String,
     pub name: String,
+    /// The run's own id (`runningActionId`), and how many arguments it ended with.
+    pub run_id: String,
+    pub values: usize,
     /// The arguments it started with, and those it ended with.
-    pub args: Obj,
-    pub after: Obj,
+    args: Packed,
+    after: Packed,
     pub queued_at: String,
     pub ms: f64,
+}
+
+impl Record {
+    pub fn args(&self) -> Obj {
+        self.args.read()
+    }
+
+    /// One of the arguments it started with.
+    pub fn arg(&self, name: &str) -> Option<Value> {
+        self.args.get(name)
+    }
+
+    pub fn after(&self) -> Obj {
+        self.after.read()
+    }
 }
 
 /// Observed execution errors, separate from the action's public arguments.
@@ -295,6 +315,7 @@ pub struct Engine {
     /// Writes the config (a no-op in tests).
     save: fn(&Config),
     st: RefCell<State>,
+    group_settings: RefCell<Option<GroupSettings>>,
     /// WebSocket connections listening to events.
     hub: RefCell<Vec<events::Listener>>,
     twitch: RefCell<Option<crate::twitch::TwitchHandle>>,
@@ -308,6 +329,8 @@ pub struct Engine {
     pub(crate) moderator_bridge: crate::moderator_bridge::Bridge,
     pub(crate) slobs: crate::slobs::Slobs,
     pub(crate) donations: RefCell<crate::donations::Live>,
+    pub(crate) floating_allowed: std::cell::Cell<bool>,
+    pub(crate) floating: RefCell<std::collections::HashMap<String, crate::core::floating::Live>>,
     pub(crate) hotkeys: RefCell<crate::hotkeys::Live>,
     pub(crate) live_wake: tokio::sync::Notify,
     /// A message was just sent to YouTube: its chat is read now, not after the wait between reads.
@@ -376,27 +399,33 @@ struct Ctx {
 /// The action's arguments plus its group's settings as `group.name`. A text setting with variables in
 /// it (a reply such as `@%user% added %spotifyTitle%`) is filled in once, with this run's arguments;
 /// what the variables hold is never read as variables again.
-fn group_args<'a>(ctx: &'a Ctx, c: &crate::Config) -> std::borrow::Cow<'a, Obj> {
-    let values = crate::groups::values(c, &ctx.group);
-    if values.is_empty() {
-        return std::borrow::Cow::Borrowed(&ctx.args);
-    }
-    let mut args = ctx.args.clone();
-    for (name, value) in values {
-        let value = match value {
-            Value::String(t) if t.contains('%') => Value::String(vars::expand(&t, &ctx.args, &c.globals)),
-            v => v,
+struct Grouped<'a> {
+    args: &'a Obj,
+    group: &'a Obj,
+    globals: &'a Obj,
+}
+
+impl vars::Names for Grouped<'_> {
+    fn value(&self, name: &str) -> Option<Cow<'_, Value>> {
+        let Some(setting) = name.strip_prefix("group.").and_then(|name| self.group.get(name)) else {
+            return self.args.value(name);
         };
-        args.insert(format!("group.{name}"), value);
+        Some(match setting {
+            Value::String(t) if t.contains('%') => Cow::Owned(vars::expand(t, self.args, self.globals).into()),
+            v => Cow::Borrowed(v),
+        })
     }
-    std::borrow::Cow::Owned(args)
+}
+
+/// The settings of the group whose texts were filled in last, until any setting changes: working them out
+/// takes reading the group's whole declaration, and each text of a run asks for them.
+struct GroupSettings {
+    changes: watch::Receiver<Config>,
+    group: String,
+    values: Rc<Obj>,
 }
 
 use crate::ports::Fut;
-
-fn s<'a>(o: &'a Obj, k: &str) -> &'a str {
-    o.get(k).and_then(Value::as_str).unwrap_or("")
-}
 
 fn b(o: &Obj, k: &str, default: bool) -> bool {
     o.get(k).and_then(Value::as_bool).unwrap_or(default)
@@ -410,8 +439,9 @@ fn n(o: &Obj, k: &str) -> f64 {
     }
 }
 
-fn subs(o: &Obj) -> &[Value] {
-    o.get("subActions").and_then(Value::as_array).map_or(&[], Vec::as_slice)
+fn subs(o: &Obj) -> impl Iterator<Item = &Obj> {
+    let list = o.get("subActions").and_then(Value::as_array);
+    list.into_iter().flatten().filter_map(Value::as_object)
 }
 
 /// What the window asks of the engine: run this on the engine's thread.
@@ -564,16 +594,17 @@ pub fn supported(kind: u32) -> bool {
             | 3 | 5 | 1001..=1007 | 1009..=1025 | 1028 | 1030..=1034 | 1038..=1040 | 4001..=4018 | 7001 | 8001 | 8002 | 9001..=9003 | 10001 | 11001 | 11002 | 11004..=11008 | 15001 | 20001..=20003
             | 35001 | 35002 | 35010..=35012 | 35020..=35022 | 35030..=35034
             | 35040..=35044 | 35050..=35051 | 35101..=35103 | 35105..=35108 | 35113 | 43001..=43003 | 43010..=43012 | 99700..=99706 | 99900..=99904 | 99910..=99932
-            | 99450..=99454 | 99501..=99503 | 99513..=99523 | 99533..=99539 | 99541..=99545 | 99601..=99607 | 99654..=99666 | 99720 | 99721 | 99723 | 99724 | 99726 | 99729..=99734 | 99740..=99743 | 99750..=99769 | 99780..=99790
+            | 99450..=99454 | 99501..=99503 | 99513..=99523 | 99533..=99539 | 99541..=99545 | 99601..=99607 | 99654..=99666 | 99720 | 99721 | 99723 | 99724 | 99726 | 99729..=99734 | 99740..=99743 | 99750..=99773 | 99780..=99790
             | 203 | 209..=212 | 35104 | 35109..=35112 | 520..=531
-            | 1000 | 1026 | 1027 | 1035..=1037 | 99800 | 99802 | 99803 | 99880 | 99881 | 99810..=99824 | 99827..=99837 | 99840..=99875
+            | 1000 | 1026 | 1027 | 1035..=1037 | 99800 | 99802 | 99803 | 99880..=99886 | 99810..=99824 | 99827..=99837 | 99840..=99875
             | 1 | 7 | 30001 | 30002 | 99300..=99306 | 99320..=99327 | 99340..=99342
     )
 }
 
+pub use chatlog::{platform_name, PLATFORMS};
 pub(crate) use rest::{poll_args, prediction_args};
 pub use speech::wav_length_ms;
-pub use tools::{twitch_extra_scope, CONTENT_LABELS, PLATFORMS, TWITCH_EXTRA_SCOPES, YOUTUBE_CATEGORIES};
+pub use tools::{twitch_extra_scope, CONTENT_LABELS, TWITCH_EXTRA_SCOPES};
 
 /// A random version 4 UUID.
 /// Dev mode is on for `STREAMERZ_DEV=1` (any value but empty or `0`): `STREAMERZ_DEV=0` leaves it off.
@@ -760,6 +791,7 @@ impl Engine {
                 dev_out: dev_mode(std::env::var_os("STREAMERZ_DEV").as_deref()).then(Vec::new),
                 ..Default::default()
             }),
+            group_settings: RefCell::default(),
             hub: RefCell::default(),
             twitch: RefCell::default(),
             obs: RefCell::default(),
@@ -771,6 +803,8 @@ impl Engine {
             moderator_bridge: Default::default(),
             slobs: Default::default(),
             donations: RefCell::default(),
+            floating_allowed: Default::default(),
+            floating: RefCell::default(),
             hotkeys: RefCell::default(),
             live_wake: tokio::sync::Notify::new(),
             chat_poke: tokio::sync::Notify::new(),
@@ -1031,35 +1065,9 @@ impl Engine {
         self.cfg.borrow().twitch.broadcaster.clone()
     }
 
-    pub fn send_twitch_message(
-        &self,
-        text: &str,
-        reply_id: Option<&str>,
-        use_bot: bool,
-        fallback: bool,
-    ) -> Result<(), String> {
-        let chunks = crate::twitch::split_chat_message(text);
-        if chunks
-            .first()
-            .is_some_and(|chunk| self.dev_out("twitch", chunk, use_bot))
-        {
-            for chunk in chunks.iter().skip(1) {
-                self.dev_out("twitch", chunk, use_bot);
-            }
-            return Ok(());
-        }
-        let tw = self.twitch().ok_or("Twitch is not connected")?;
-        let reply_id = reply_id.map(String::from);
-        tokio::task::spawn_local(async move {
-            for (i, chunk) in chunks.into_iter().enumerate() {
-                let parent = (i == 0).then(|| reply_id.clone()).flatten();
-                if let Err(e) = tw.send_message(chunk, parent, use_bot, fallback).await {
-                    crate::error(e);
-                    break;
-                }
-            }
-        });
-        Ok(())
+    /// Says when any setting changed.
+    pub fn subscribe_config(&self) -> watch::Receiver<Config> {
+        self.cfg.subscribe()
     }
 
     /// Run `f` on the config, and save it soon (once for a burst of changes).
@@ -1097,11 +1105,26 @@ impl Engine {
             }
         }
         crate::host::changed();
+        self.save_soon();
+    }
+
+    /// `change` for what actions write as they run: globals and counters. Nothing that waits for the
+    /// settings to change (the servers, the accounts, an overlay's settings) reads them, so none is woken.
+    pub(crate) fn change_values(self: &Rc<Self>, f: impl FnOnce(&mut Config)) {
+        self.cfg.send_if_modified(|config| {
+            f(config);
+            false
+        });
+        crate::host::changed();
+        self.save_soon();
+    }
+
+    /// Saves in a second, once for all that changes meanwhile.
+    fn save_soon(self: &Rc<Self>) {
         let mut st = self.st.borrow_mut();
-        if st.save_pending {
+        if std::mem::replace(&mut st.save_pending, true) {
             return;
         }
-        st.save_pending = true;
         let me = self.clone();
         tokio::task::spawn_local(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1119,20 +1142,10 @@ impl Engine {
             changed = f(&mut config.window);
             false
         });
-        if !changed {
-            return false;
+        if changed {
+            self.save_soon();
         }
-        let mut st = self.st.borrow_mut();
-        if !st.save_pending {
-            st.save_pending = true;
-            let me = self.clone();
-            tokio::task::spawn_local(async move {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                me.st.borrow_mut().save_pending = false;
-                (me.save)(&me.cfg.borrow());
-            });
-        }
-        true
+        changed
     }
 
     /// The settings' sender, for code that takes it (platform event handlers in scenarios).
@@ -1346,46 +1359,6 @@ impl Engine {
         });
     }
 
-    pub fn fire_chat_window_action(
-        self: &Rc<Self>,
-        platform: &str,
-        user: &str,
-        user_id: &str,
-        text: &str,
-        message_id: &str,
-        action_name: &str,
-    ) {
-        let mut args = Obj::new();
-        args.insert("platform".into(), platform.into());
-        args.insert("user".into(), user.into());
-        args.insert("userId".into(), user_id.into());
-        args.insert("text".into(), text.into());
-        args.insert("messageId".into(), message_id.into());
-        args.insert("actionName".into(), action_name.into());
-        let act_str = action_name.to_string();
-        self.fire(
-            crate::decks::T_CHAT_WINDOW_ACTION,
-            "Chat Window Action",
-            "Misc",
-            "misc",
-            &args,
-            |t| {
-                let want = s(t, "actionName");
-                want.is_empty() || want == act_str
-            },
-        );
-        self.emit("Misc", "ChatWindowAction", || {
-            json!({
-                "platform": platform,
-                "user": user,
-                "userId": user_id,
-                "text": text,
-                "messageId": message_id,
-                "actionName": action_name
-            })
-        });
-    }
-
     pub fn remote_disconnected(self: &Rc<Self>, instance_id: &str, instance_name: &str) {
         let mut args = Obj::new();
         args.insert("instanceId".into(), instance_id.into());
@@ -1415,12 +1388,25 @@ impl Engine {
     }
 
     fn expand(&self, ctx: &Ctx, t: &str) -> String {
+        self.fill(ctx, t, vars::expand)
+    }
+
+    fn simple(&self, ctx: &Ctx, t: &str) -> String {
+        self.fill(ctx, t, vars::simple)
+    }
+
+    fn fill(&self, ctx: &Ctx, t: &str, with: fn(&str, &dyn Names, &Obj) -> String) -> String {
         let c = self.cfg.borrow();
         if !t.contains("%group.") {
-            return vars::expand(t, &ctx.args, &c.globals);
+            return with(t, &ctx.args, &c.globals);
         }
-        let args = group_args(ctx, &c);
-        vars::expand(t, &args, &c.globals)
+        let group = self.group_settings(&c, &ctx.group);
+        let names = Grouped {
+            args: &ctx.args,
+            group: &group,
+            globals: &c.globals,
+        };
+        with(t, &names, &c.globals)
     }
 
     fn duration_number(&self, ctx: &Ctx, object: &Obj, key: &str) -> f64 {
@@ -1436,13 +1422,20 @@ impl Engine {
         }
     }
 
-    fn simple(&self, ctx: &Ctx, t: &str) -> String {
-        let c = self.cfg.borrow();
-        if !t.contains("%group.") {
-            return vars::simple(t, &ctx.args, &c.globals);
+    fn group_settings(&self, c: &Config, group: &str) -> Rc<Obj> {
+        let mut kept = self.group_settings.borrow_mut();
+        if let Some(kept) = kept.as_ref() {
+            if kept.group == group && !kept.changes.has_changed().unwrap_or(true) {
+                return kept.values.clone();
+            }
         }
-        let args = group_args(ctx, &c);
-        vars::simple(t, &args, &c.globals)
+        let values = Rc::new(crate::groups::values(c, group));
+        *kept = Some(GroupSettings {
+            changes: self.cfg.subscribe(),
+            group: group.to_owned(),
+            values: values.clone(),
+        });
+        values
     }
 
     /// Fire a trigger: every enabled action with an enabled trigger of this type that `matches`
@@ -1473,6 +1466,20 @@ impl Engine {
         if !self.plugins.borrow().is_empty() {
             self.plugins_hear(name(TRIGGERS, kind).unwrap_or(trigger_name), args);
         }
+        self.fire_actions(kind, trigger_name, category, source, args, matches)
+    }
+
+    /// Local triggers can dispatch straight to matching actions without publishing
+    /// the event to extensions, chat or the general event recorder.
+    pub(crate) fn fire_actions(
+        self: &Rc<Self>,
+        kind: u32,
+        trigger_name: &str,
+        category: &str,
+        source: &str,
+        args: &Obj,
+        matches: impl Fn(&Obj) -> bool,
+    ) -> usize {
         let hits: Vec<(String, String)> = {
             let c = self.cfg.borrow();
             c.actions
@@ -1495,13 +1502,37 @@ impl Engine {
             a.insert("triggerCategory".into(), category.into());
             a.insert("eventSource".into(), source.into());
             a.insert("__source".into(), name(TRIGGERS, kind).unwrap_or("").into());
-            self.queue(action, a);
+            self.start_action(action, a, None);
         }
         hits.len()
     }
 
+    /// Whether `fire` of `kind` would reach an action or a plugin, to skip what is only made for them.
+    pub(super) fn fires(&self, kind: u32) -> bool {
+        !self.plugins.borrow().is_empty() || self.uses_trigger(kind)
+    }
+
     /// Whether an enabled action has an enabled trigger of `kind` (what's polled only when used).
     pub fn uses_trigger(&self, kind: u32) -> bool {
+        self.uses_any(|k| k == u64::from(kind))
+    }
+
+    /// Whether anything may read the words of a chat message (`input0`, `inputEscaped0`...): an action on one
+    /// of the triggers it fires, a page or a program that hears the events it sends (`tells`: both), a
+    /// command it may run or a plugin. Three arguments a word are too many to make for nobody.
+    pub(crate) fn reads_words(&self, text: &str, source: &str, tells: &[(u32, &str)]) -> bool {
+        !self.plugins.borrow().is_empty()
+            || tells.iter().any(|(_, event)| self.listening(source, event))
+            || self.uses_any(|kind| tells.iter().any(|(k, _)| u64::from(*k) == kind))
+            || self
+                .cfg
+                .borrow()
+                .commands
+                .iter()
+                .any(|c| b(c, "enabled", true) && crate::commands::may_match(c, text))
+    }
+
+    fn uses_any(&self, wanted: impl Fn(u64) -> bool) -> bool {
         let c = self.cfg.borrow();
         c.actions
             .actions
@@ -1510,7 +1541,7 @@ impl Engine {
             .any(|a| {
                 a.triggers
                     .iter()
-                    .any(|t| t.get("type").and_then(Value::as_u64) == Some(kind as u64) && b(t, "enabled", true))
+                    .any(|t| t.get("type").and_then(Value::as_u64).is_some_and(&wanted) && b(t, "enabled", true))
             })
     }
 
@@ -1545,25 +1576,31 @@ impl Engine {
     /// Queue an action (by id or name) with these arguments; it starts now unless its queue is
     /// busy (blocking) or paused. Its arguments as queued (with actionId, actionName, queueName,
     /// runningActionId and actionQueuedAt); None when there's no such enabled action.
-    pub fn queue(self: &Rc<Self>, action: &str, mut args: Obj) -> Option<Obj> {
-        let (id, aname, queue, concurrent) = {
+    pub fn queue(self: &Rc<Self>, action: &str, args: Obj) -> Option<Obj> {
+        let mut queued = Obj::new();
+        self.start_action(action, args, Some(&mut queued)).then_some(queued)
+    }
+
+    /// `queue` for one who doesn't read the arguments as queued (they go to `queued` when given): whether
+    /// the action was.
+    pub fn start_action(self: &Rc<Self>, action: &str, mut args: Obj, queued: Option<&mut Obj>) -> bool {
+        let found = {
             let c = self.cfg.borrow();
             let a = c
                 .actions
                 .actions
                 .iter()
                 .find(|a| a.id == action)
-                .or_else(|| c.actions.actions.iter().find(|a| a.name == action))?;
+                .or_else(|| c.actions.actions.iter().find(|a| a.name == action));
             // A template switched off starts nothing of its own (its actions keep their own switch).
-            if !a.enabled || crate::groups::template_off(&c, &a.group) {
-                return None;
-            }
-            let q = a
-                .queue
-                .clone()
-                .filter(|q| !q.is_empty())
-                .unwrap_or(DEFAULT_QUEUE.into());
-            (a.id.clone(), a.name.clone(), q, a.concurrent)
+            a.filter(|a| a.enabled && !crate::groups::template_off(&c, &a.group))
+                .map(|a| {
+                    let queue = a.queue.as_deref().filter(|q| !q.is_empty()).unwrap_or(DEFAULT_QUEUE);
+                    (a.id.clone(), a.name.clone(), queue.to_owned(), a.concurrent)
+                })
+        };
+        let Some((id, aname, queue, concurrent)) = found else {
+            return false;
         };
         let queue_name = if queue == DEFAULT_QUEUE {
             "Default".to_string()
@@ -1588,7 +1625,9 @@ impl Engine {
         ] {
             args.entry(k).or_insert_with(|| v.as_str().into());
         }
-        let out = args.clone();
+        if let Some(queued) = queued {
+            queued.clone_from(&args);
+        }
         let run = Run {
             id: rid,
             action: id,
@@ -1604,7 +1643,7 @@ impl Engine {
                     crate::host::changed();
                 }
             });
-            return Some(out);
+            return true;
         }
         self.st
             .borrow_mut()
@@ -1615,7 +1654,7 @@ impl Engine {
             .push_back(run);
         self.pump(&queue);
         crate::host::changed();
-        Some(out)
+        true
     }
 
     fn blocking(&self, queue: &str) -> bool {
@@ -1663,36 +1702,43 @@ impl Engine {
 
     /// Run an action's sub-actions. Return whether a history record was added.
     async fn execute(self: &Rc<Self>, run: Run) -> bool {
-        let Some((subs, random, group)) = self.action(&run.action, |a| {
-            (a.sub_actions.clone(), a.random_action, a.group.clone())
+        let Some((subs, random, group, excluded)) = self.action(&run.action, |a| {
+            (
+                a.sub_actions.clone(),
+                a.random_action,
+                a.group.clone(),
+                a.exclude_from_history,
+            )
         }) else {
             return false;
         };
         let mut ctx = Ctx { args: run.args, group };
-        let start = ctx.args.clone();
+        let run_id = s(&ctx.args, "runningActionId").to_owned();
+        // The history keeps what it started with, unless the action is left out of it.
+        let start = (!excluded).then(|| Packed::new(&ctx.args));
         let started = (std::time::Instant::now(), globals::iso_now());
-        self.emit(
-            "Raw",
-            "Action",
-            || json!({"id": run.id, "actionId": run.action, "name": run.name, "arguments": start}),
-        );
-        let subs: Vec<Value> = subs.into_iter().map(Value::Object).collect();
+        self.emit("Raw", "Action", || {
+            let head = json!({"id": run.id, "actionId": run.action, "name": run.name});
+            events::WithArguments(head, &ctx.args)
+        });
         let outcome = RUN_OUTCOME
             .scope(RefCell::new(RunOutcome::default()), async {
-                self.list(&mut ctx, &subs, random).await;
+                self.list(&mut ctx, subs.iter(), random).await;
                 RUN_OUTCOME.with(|state| state.borrow().clone())
             })
             .await;
         self.emit("Raw", "ActionCompleted", || {
-            json!({"duration": started.0.elapsed().as_secs_f64() * 1000.0, "queuedAt": run.queued_at,
+            let head = json!({"duration": started.0.elapsed().as_secs_f64() * 1000.0, "queuedAt": run.queued_at,
                 "startedAt": started.1, "completedAt": globals::iso_now(), "success": outcome.errors == 0,
                 "outcome": outcome, "executionStatus": outcome.status(),
                 "excludeFromHistory": self.action(&run.action, |a| a.exclude_from_history).unwrap_or(false),
-                "id": run.id, "actionId": run.action, "name": run.name, "arguments": ctx.args})
+                "id": run.id, "actionId": run.action, "name": run.name});
+            events::WithArguments(head, &ctx.args)
         });
-        if self.action(&run.action, |a| a.exclude_from_history).unwrap_or(false) {
+        let excluded = self.action(&run.action, |a| a.exclude_from_history).unwrap_or(false);
+        let Some(args) = start.filter(|_| !excluded) else {
             return false;
-        }
+        };
         ai::shorten(&mut ctx.args);
         let mut st = self.st.borrow_mut();
         if st.history.len() == HISTORY {
@@ -1702,8 +1748,10 @@ impl Engine {
             outcome,
             action_id: run.action,
             name: run.name,
-            args: start,
-            after: ctx.args,
+            run_id,
+            values: ctx.args.len(),
+            args,
+            after: Packed::new(&ctx.args),
             queued_at: run.queued_at,
             ms: started.0.elapsed().as_secs_f64() * 1000.0,
         });
@@ -1711,13 +1759,14 @@ impl Engine {
     }
 
     /// Run a sub-action list: in order, or one of the enabled ones at random (by weight).
-    fn list<'a>(self: &'a Rc<Self>, ctx: &'a mut Ctx, subs: &'a [Value], random: bool) -> Fut<'a, Flow> {
+    fn list<'a>(
+        self: &'a Rc<Self>,
+        ctx: &'a mut Ctx,
+        subs: impl Iterator<Item = &'a Obj>,
+        random: bool,
+    ) -> Fut<'a, Flow> {
+        let on: Vec<&Obj> = subs.filter(|o| b(o, "enabled", true)).collect();
         Box::pin(async move {
-            let on: Vec<&Obj> = subs
-                .iter()
-                .filter_map(Value::as_object)
-                .filter(|o| b(o, "enabled", true))
-                .collect();
             if random {
                 let total: f64 = on.iter().map(|o| n(o, "weight").max(0.0)).sum();
                 let pick = if total > 0.0 {
@@ -1757,9 +1806,9 @@ impl Engine {
                     .binary_search_by_key(&(kind as u32), |x| x.0)
                     .map_or("", |i| crate::types::SUB_ACTION_INFO[i].1);
                 let a = &ctx.args;
-                let data = json!({"parentId": a.get("actionId"), "parentName": a.get("actionName"), "type": kind,
-                    "id": a.get("runningActionId"), "actionId": o.get("id"), "name": what, "arguments": a});
-                self.emit("Raw", "SubAction", || data);
+                let head = json!({"parentId": a.get("actionId"), "parentName": a.get("actionName"), "type": kind,
+                    "id": a.get("runningActionId"), "actionId": o.get("id"), "name": what});
+                self.emit("Raw", "SubAction", || events::WithArguments(head, a));
             }
             let step = crate::automation::requirements::Kind::SubAction;
             let off = crate::core::modules::missing(&self.cfg.borrow(), step, kind as u32);
@@ -1784,9 +1833,8 @@ impl Engine {
                                 crate::error(why);
                                 return Flow::BreakToRoot;
                             }
-                            let subs: Vec<Value> = subs.into_iter().map(Value::Object).collect();
                             let previous = std::mem::replace(&mut ctx.group, group);
-                            let flow = self.list(ctx, &subs, random).await;
+                            let flow = self.list(ctx, subs.iter(), random).await;
                             ctx.group = previous;
                             nest_out();
                             if flow == Flow::BreakToRoot {
@@ -1794,7 +1842,7 @@ impl Engine {
                             }
                         }
                     } else {
-                        self.queue(&id, ctx.args.clone());
+                        self.start_action(&id, ctx.args.clone(), None);
                     }
                 }
                 2
@@ -1895,10 +1943,7 @@ impl Engine {
                 120 => {
                     let ok = self.condition(ctx, o);
                     let want = if ok { 99901 } else { 99902 };
-                    let branch = subs(o)
-                        .iter()
-                        .filter_map(Value::as_object)
-                        .find(|c| c.get("type").and_then(Value::as_u64) == Some(want));
+                    let branch = subs(o).find(|c| c.get("type").and_then(Value::as_u64) == Some(want));
                     if let Some(c) = branch {
                         return self.branch(ctx, c).await;
                     }
@@ -1924,7 +1969,7 @@ impl Engine {
                     let input = self.expand(ctx, s(o, "input"));
                     let auto = b(o, "autoType", false);
                     let mut default = None;
-                    for c in subs(o).iter().filter_map(Value::as_object) {
+                    for c in subs(o) {
                         match c.get("type").and_then(Value::as_u64) {
                             Some(99903) => {
                                 let cs = b(c, "caseSensitive", false);
@@ -2273,6 +2318,22 @@ impl Engine {
                 99780..=99799 => {
                     if !self.data_tool(ctx, o, kind) {
                         return Flow::BreakToRoot;
+                    }
+                }
+                99886 => {
+                    let field = |key| self.expand(ctx, s(o, key));
+                    if let Err(err) =
+                        crate::core::floating::control(self, &field("window"), &field("operation"), &field("value"))
+                    {
+                        record_error(&err);
+                        crate::warn(err);
+                    }
+                }
+                99882..=99885 => {
+                    let value = self.expand(ctx, s(o, if kind == 99884 { "operation" } else { "look" }));
+                    if let Err(err) = crate::core::floating::action(self, kind, &value) {
+                        record_error(&err);
+                        crate::warn(err);
                     }
                 }
                 // Streamerz-only: set an overlay topic, which the pages listening show at once.
@@ -2649,7 +2710,7 @@ pub(crate) mod tests {
             assert_eq!(history[1].outcome.skipped, 1);
             assert_eq!(history[2].outcome.status(), "completed");
             assert_eq!(history[2].outcome.errors, 0);
-            assert_eq!(history[2].after["value"], "ok");
+            assert_eq!(history[2].after()["value"], "ok");
         });
     }
 
@@ -2716,7 +2777,7 @@ pub(crate) mod tests {
                 group: "one".into(),
             };
             let operation = json!({"type": 123, "variableName": "group.count", "value": "12", "autoType": true});
-            e.list(&mut first, &[operation], false).await;
+            e.list(&mut first, operation.as_object().into_iter(), false).await;
             let second = Ctx {
                 args: Obj::new(),
                 group: "one".into(),
@@ -2727,6 +2788,19 @@ pub(crate) mod tests {
             };
             assert_eq!(e.expand(&second, "%group.count%"), "12");
             assert_eq!(e.expand(&other, "%group.count%"), "%group.count%");
+            // What is kept between texts follows every change, one the window makes too, and a text setting
+            // is filled in with the arguments of the run that asks.
+            assert_eq!(e.expand(&second, "%group.count%"), "12");
+            e.config_sender()
+                .send_modify(|c| c.action_group_variables["one"]["count"] = "%who% won".into());
+            let third = Ctx {
+                args: obj(json!({"who": "Ana"})),
+                group: "one".into(),
+            };
+            assert_eq!(e.expand(&second, "%group.count%"), "%who% won");
+            assert_eq!(e.simple(&third, "%group.count% %group.no%"), "Ana won %group.no%");
+            e.config_sender()
+                .send_modify(|c| c.action_group_variables["one"]["count"] = 12.into());
             let saved = serde_json::to_value(&*e.config()).unwrap();
             let restored: crate::Config = serde_json::from_value(saved).unwrap();
             assert_eq!(restored.action_group_variables["one"]["count"], 12);
@@ -2965,7 +3039,7 @@ pub(crate) mod tests {
             assert!(e.pending().is_empty() && e.paused().is_empty());
             let h = e.history();
             assert_eq!(h.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["quick"]);
-            assert_eq!(h[0].after["actionName"], "quick");
+            assert_eq!(h[0].after()["actionName"], "quick");
         });
         assert_eq!(out, ["T hidden", "T quick"]);
     }
@@ -3138,7 +3212,7 @@ pub(crate) mod tests {
             "queue": crate::engine::DEFAULT_QUEUE,
             "triggers": [{
                 "id": "t_midi",
-                "type": crate::inputs::T_MIDI_MESSAGE,
+                "type": 15001,
                 "enabled": true,
                 "channel": 1,
                 "commandCode": "NoteOn",
@@ -3147,10 +3221,10 @@ pub(crate) mod tests {
             "subActions": [
                 log("T midi %deviceName% %channel% %noteName% %velocity%"),
                 // MIDI subactions and keyboard press
-                json!({"type": crate::inputs::S_MIDI_NOTE_ON, "device": "Launchpad", "name": "L1", "channel": 1, "note": 60, "velocity": 127, "sendNoteOff": true, "duration": 100}),
-                json!({"type": crate::inputs::S_MIDI_CONTROL_CHANGE, "device": "Launchpad", "name": "L1", "channel": 1, "controller": 7, "value": 100}),
-                json!({"type": crate::inputs::S_MIDI_GENERIC, "device": "Launchpad", "name": "L1", "command": "PitchBend", "channel": 1, "data1": 0, "data2": 64}),
-                json!({"type": crate::inputs::S_KEYBOARD_PRESS, "key": "F13", "modifiers": 2})
+                json!({"type": 9001, "device": "Launchpad", "name": "L1", "channel": 1, "note": 60, "velocity": 127, "sendNoteOff": true, "duration": 100}),
+                json!({"type": 9002, "device": "Launchpad", "name": "L1", "channel": 1, "controller": 7, "value": 100}),
+                json!({"type": 9003, "device": "Launchpad", "name": "L1", "command": "PitchBend", "channel": 1, "data1": 0, "data2": 64}),
+                json!({"type": 1012, "key": "F13", "modifiers": 2})
             ]
         });
 
@@ -3219,59 +3293,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decks_stream_deck_and_chat_window_actions() {
+    fn stream_deck_sub_actions_with_no_plugin_let_the_action_go_on() {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        let a_chat = json!({
-            "id": "a_chat",
-            "name": "Chat Action",
-            "enabled": true,
-            "group": "",
-            "queue": crate::engine::DEFAULT_QUEUE,
-            "triggers": [{
-                "id": "t_chat",
-                "type": crate::decks::T_CHAT_WINDOW_ACTION,
-                "enabled": true,
-                "actionName": "shoutout"
-            }],
-            "subActions": [log("T chat %platform% %user% %actionName%")]
-        });
-
-        let a_sd = json!({
-            "id": "a_sd",
-            "name": "Stream Deck Action",
-            "enabled": true,
-            "group": "",
-            "queue": crate::engine::DEFAULT_QUEUE,
-            "triggers": [],
-            "subActions": [
-                log("T sd ran"),
-                json!({"type": crate::decks::S_STREAM_DECK_SET_TITLE, "buttonId": "btn_1", "title": "Active", "state": 0}),
-                json!({"type": crate::decks::S_STREAM_DECK_SET_BACKGROUND, "buttonId": "btn_1", "image": "bg.png", "color": "#ff0000", "state": 0}),
-                json!({"type": crate::decks::S_STREAM_DECK_SET_STATE, "buttonId": "btn_1", "state": 0}),
-                json!({"type": crate::decks::S_STREAM_DECK_SHOW_ALERT, "buttonId": "btn_1"}),
-                json!({"type": crate::decks::S_STREAM_DECK_SHOW_OK, "buttonId": "btn_1"}),
-                json!({"type": crate::decks::S_STREAM_DECK_TOGGLE_STATE, "buttonId": "btn_1"}),
-                json!({"type": crate::decks::S_STREAM_DECK_SET_VALUE, "buttonId": "btn_1", "value": "100"})
-            ]
-        });
-
-        let e = engine(json!({
-            "blocking": false,
-            "queues": [],
-            "actions": [a_chat, a_sd]
-        }));
+        let mut subs: Vec<Value> = [11001, 11002, 11004, 11005, 11006, 11007, 11008]
+            .map(|code| json!({"type": code, "buttonId": "btn_1", "title": "Active", "color": "#ff0000", "value": "100", "state": 0}))
+            .into();
+        subs.push(log("T sd ran"));
+        let e =
+            engine(json!({"blocking": false, "queues": [], "actions": [action("a_sd", "Stream Deck", json!(subs))]}));
 
         let out = run(async {
-            e.fire_chat_window_action("twitch", "alice", "123", "hello", "m1", "shoutout");
-            // The Stream Deck sub-actions push to the plugins (none here).
             e.queue("a_sd", Obj::new());
-
             settle().await;
         });
 
-        assert!(out.contains(&"T chat twitch alice shoutout".to_string()));
-        assert!(out.contains(&"T sd ran".to_string()));
+        assert!(out.contains(&"T sd ran".to_string()), "{out:?}");
     }
 
     #[test]
@@ -3293,20 +3330,20 @@ pub(crate) mod tests {
             "triggers": [],
             "subActions": [
                 // Write file
-                json!({"type": crate::fileio::S_WRITE_TO_FILE, "file": test_file_str, "text": "hello
+                json!({"type": 3, "file": test_file_str, "text": "hello
 world
 rust
 ", "append": false}),
                 // File Exists
-                json!({"type": crate::fileio::S_FILE_EXISTS, "file": test_file_str, "variableName": "f_exists"}),
+                json!({"type": 1039, "file": test_file_str, "variableName": "f_exists"}),
                 // Folder Exists
-                json!({"type": crate::fileio::S_FOLDER_EXISTS, "folder": dir_str, "variableName": "d_exists"}),
+                json!({"type": 1040, "folder": dir_str, "variableName": "d_exists"}),
                 // Read Specific Line
-                json!({"type": crate::fileio::S_READ_SPECIFIC_LINE, "file": test_file_str, "count": 2, "variableName": "line_two", "autoType": false, "parseVariables": false}),
+                json!({"type": 1021, "file": test_file_str, "count": 2, "variableName": "line_two", "autoType": false, "parseVariables": false}),
                 // Read Lines
-                json!({"type": crate::fileio::S_READ_LINES, "file": test_file_str, "variableName": "all_lines", "autoType": false, "parseVariables": false}),
+                json!({"type": 1006, "file": test_file_str, "variableName": "all_lines", "autoType": false, "parseVariables": false}),
                 // Read Random Line
-                json!({"type": crate::fileio::S_READ_RANDOM_LINE, "file": test_file_str, "variableName": "rand_line", "autoType": false, "parseVariables": false}),
+                json!({"type": 5, "file": test_file_str, "variableName": "rand_line", "autoType": false, "parseVariables": false}),
                 log("T file f_exists=%f_exists% d_exists=%d_exists% l2=%line_two% count=%all_lines.count%")
             ]
         });
@@ -3319,7 +3356,7 @@ rust
             "queue": crate::engine::DEFAULT_QUEUE,
             "triggers": [{
                 "id": "t_pstart",
-                "type": crate::fileio::T_PROCESS_STARTED,
+                "type": 703,
                 "enabled": true,
                 "processName": "obs64.exe"
             }],
@@ -3334,7 +3371,7 @@ rust
             "queue": crate::engine::DEFAULT_QUEUE,
             "triggers": [{
                 "id": "t_pstop",
-                "type": crate::fileio::T_PROCESS_STOPPED,
+                "type": 704,
                 "enabled": true,
                 "processName": "obs64.exe"
             }],
@@ -3403,7 +3440,7 @@ rust
             assert_eq!(looped.outcome.status(), "failed");
             assert_eq!(looped.outcome.failed_step, Some(4));
             assert!(looped.outcome.error.as_deref().unwrap_or("").contains("deep"));
-            assert_eq!(looped.after["n"], MAX_NESTING + 1);
+            assert_eq!(looped.after()["n"], MAX_NESTING + 1);
         });
         assert_eq!(out, ["T other"]);
     }

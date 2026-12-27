@@ -4,6 +4,8 @@ use crate::engine::Engine;
 use serde_json::{json, Value};
 use std::rc::Rc;
 
+/// What `read` answers, for the test of its MCP tool.
+#[cfg(test)]
 pub const DOMAINS: &[&str] = &[
     "actions",
     "commands",
@@ -30,7 +32,9 @@ pub const DOMAINS: &[&str] = &[
     "stream",
     "moderation",
     "rewards",
+    "floating_windows",
     "overlays",
+    "faces",
     "sounds",
 ];
 
@@ -46,6 +50,12 @@ pub(crate) fn mcp_url(host: &str, port: u64, path: &str) -> String {
     } else {
         format!("ws://{host}:{port}{path}")
     }
+}
+
+/// `mcp_url` of this Streamerz.
+pub(crate) fn own_mcp_url(config: &crate::Config) -> String {
+    let websocket = &config.websockets;
+    mcp_url(&websocket.address, websocket.port.into(), &websocket.endpoint)
 }
 
 pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
@@ -76,6 +86,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
             .collect::<Vec<_>>()),
         "commands" => json!(config.commands),
         "timers" => json!(config.timers),
+        "floating_windows" => json!(config.window.floating_windows),
         "files" => json!({"watchers": config.file_watchers, "tails": config.file_tails}),
         "queues" => json!({"queues": config.actions.queues, "pending": engine.pending()}),
         "groups" => json!(config.groups),
@@ -83,7 +94,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         "community" => json!(engine.user_rows()),
         "history" => json!(engine.history().iter().rev().map(|record| json!({
             "actionId": record.action_id, "name": record.name, "queuedAt": record.queued_at,
-            "durationMs": record.ms, "args": record.args, "after": record.after, "outcome": record.outcome,
+            "durationMs": record.ms, "args": record.args(), "after": record.after(), "outcome": record.outcome,
         })).collect::<Vec<_>>()),
         "chat" => {
             let (generation, reset, lines) = engine.chat_sync(0, 0);
@@ -98,6 +109,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
             "http": {"address": config.http.address, "port": config.http.port, "enabled": config.http.auto_start},
             "udp": {"port": config.udp.port, "enabled": config.udp.auto_start},
         }),
+        "faces" => super::face_page::read(),
         "stream_apps" => json!({
             "obs": public_connections("obs_connection", &config.obs.connections),
             "streamlabs": public_connections("slobs_connection", &config.slobs.connections),
@@ -114,8 +126,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         })).collect::<Vec<_>>()),
         "backups" => json!(crate::backup::list().iter().map(|backup| json!({"name": backup.name(), "info": backup.info, "size": backup.size})).collect::<Vec<_>>()),
         "mcp" => {
-            let websocket = &config.websockets;
-            let server = crate::agents::Server::this(mcp_url(&websocket.address, websocket.port.into(), &websocket.endpoint));
+            let server = crate::agents::Server::this(own_mcp_url(&config));
             json!(crate::agents::found(&crate::agents::Places::here(), &server).iter().map(|agent| json!({
                 "id": agent.kind.id, "name": agent.kind.name, "state": format!("{:?}", agent.state).to_lowercase(), "config": agent.file,
                 "terminal": agent.cli.is_some(),

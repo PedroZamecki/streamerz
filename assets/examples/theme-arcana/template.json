@@ -65,7 +65,7 @@
     "permissions": ["chat.read", "alerts.read", "values.write"],
     "template": {
       "id": "streamerz.example.theme-arcana",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Streamerz",
       "pages": [
         {"file": "background.html", "title": "Background", "width": 1920, "height": 1080},

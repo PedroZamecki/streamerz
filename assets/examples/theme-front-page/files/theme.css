@@ -1,0 +1,97 @@
+/* Black ink, one red, and rules between everything. */
+main {
+  --main:#ebe4d3; --second:#b3241f; --ink:#1c1916; --soft:color-mix(in oklab,var(--ink) 66%,var(--main));
+  --display:"Gloock"; --text:"IM Fell English"; --hand:"Grenze Gotisch"; font-size:30px;
+}
+address { font-style:normal; display:flex; align-items:center; justify-content:center; gap:12px; min-width:0 }
+address img { width:28px; height:28px; filter:grayscale(1) contrast(1.6) }
+strong { font-weight:400 }
+
+.mast { position:absolute; left:76px; right:76px; top:28px; height:134px; display:grid; grid-template-columns:230px 1fr 230px; align-items:center; gap:30px; text-align:center }
+.mast strong { font:500 136px/1 var(--hand); height:134px; line-height:116px }
+.ear { border:3px double var(--ink); padding:10px 8px 12px; font-size:27px; line-height:1.15; white-space:pre-line }
+.strip { position:absolute; left:76px; right:76px; top:172px; height:46px; display:grid; grid-template-columns:1fr auto 1fr; align-items:center; border-block:3px solid var(--ink); font-size:27px }
+.strip::after { content:""; position:absolute; left:0; right:0; bottom:-8px; height:2px; background:var(--ink) }
+.strip > :last-child { text-align:right }
+
+/* The picture is printed: dots grow towards its lower edge. */
+.photo { position:absolute; inset:-3px; border:3px solid var(--ink); background:radial-gradient(circle,var(--ink) 30%,transparent 34%) 0 0/7px 7px; mask:linear-gradient(#000 0 3px,transparent 3px 72%,#0009 calc(100% - 3px),#000 calc(100% - 3px)),linear-gradient(90deg,#000 3px,transparent 3px calc(100% - 3px),#000 calc(100% - 3px)) }
+.caption { position:absolute; left:0; right:0; top:calc(100% + 8px); font-style:italic; font-size:29px; text-align:right }
+.corner .photo { inset:-10px; border:10px solid var(--main); outline:3px solid var(--ink); mask:none; background:none }
+.plate { position:absolute; left:-13px; right:-13px; top:calc(100% + 10px); padding:4px 14px 8px; background:var(--main); border:3px solid var(--ink); border-top:0; text-align:center }
+.plate strong { display:block; font:500 54px/1 var(--hand) }
+.plate address { font-size:24px } .plate address img { width:22px; height:22px }
+
+.row { position:absolute; left:76px; right:76px; bottom:26px; height:106px; display:grid; grid-template-columns:repeat(4,1fr); border-block:3px solid var(--ink) }
+.row > div { min-width:0; padding:8px 26px 0; text-align:center; border-left:2px solid var(--ink) }
+.row > div:first-child { border:0 }
+.row small { display:block; font-size:25px; font-style:italic; line-height:1.1; color:var(--soft) }
+.row b { display:block; font:400 46px/1.2 var(--display); -webkit-text-stroke:1px }
+
+.letters { position:absolute; left:76px; top:250px; width:590px; height:672px; display:flex; flex-direction:column; padding-right:34px; border-right:2px solid var(--ink) }
+.letters h2 { flex:none; font:50px/1.1 var(--display); text-align:center; padding-bottom:14px; border-bottom:7px double var(--ink) }
+.lines { flex:1; min-height:0; overflow:hidden; display:flex; flex-direction:column }
+.sz-line { padding:11px 2px 13px; font-size:32px; line-height:1.16; border-bottom:1px solid var(--soft); animation:set .5s steps(6) both }
+.sz-line:last-child { border:0 }
+.sz-name { font:400 30px/1 var(--display); -webkit-text-stroke:.8px; color:var(--ink) !important }
+.sz-name::after { content:" " }
+@keyframes set { from { clip-path:inset(0 100% 0 0) } to { clip-path:inset(0) } }
+
+/* It spins in from far away, as in the old films. The camera is on the other side. */
+.extra { position:absolute; left:56px; top:70px; width:650px; height:880px; padding:22px 34px 30px; background:linear-gradient(180deg,#0000 49.6%,#3b2a1022 50%,#fff5 50.4%,#0000 52%),color-mix(in oklab,var(--main) 86%,#fff); box-shadow:0 0 0 2px #0002,0 30px 70px #0009; display:flex; flex-direction:column; rotate:-4deg; animation:spin 1s cubic-bezier(.15,.7,.3,1) both,gone .6s 6.4s cubic-bezier(.6,0,.9,.4) forwards }
+@keyframes spin { from { transform:scale(.02) rotate(-1440deg) } 82% { transform:scale(1.07) rotate(3deg) } to { transform:none } }
+@keyframes gone { to { transform:translate(-300px,1100px) rotate(-60deg) } }
+.shout { font:140px/.94 var(--display); color:var(--second); text-align:center; letter-spacing:.01em }
+.extra small { display:block; flex:none; padding:7px 0 9px; border-block:3px solid var(--ink); font-size:36px; line-height:1; font-style:italic; text-align:center }
+.user { flex:none; height:142px; display:flex; align-items:center; justify-content:center; white-space:nowrap; overflow:hidden; font:150px/1 var(--display); letter-spacing:-.02em }
+.cut { flex:none; height:270px; border:3px solid var(--ink); overflow:hidden; background:color-mix(in oklab,var(--main) 70%,#fff) }
+.cut svg { width:100%; height:100%; display:block }
+.said .cut { height:176px } .said .user { height:120px }
+.rays { fill:var(--ink) }
+.halo { fill:color-mix(in oklab,var(--main) 70%,#fff); stroke:color-mix(in oklab,var(--main) 70%,#fff); stroke-width:26; stroke-linejoin:round }
+.thing { fill:var(--second); stroke:var(--ink); stroke-width:5; stroke-linejoin:round }
+.text { flex:1; min-height:0; overflow:hidden; margin-top:16px; font-size:33px; line-height:1.12; hyphens:auto }
+.text p:first-child::first-letter { font:400 100px/.74 var(--display); float:left; padding:8px 10px 0 0 }
+.quote { font-style:italic; margin-top:10px !important }
+
+.front { position:absolute; left:76px; right:76px; top:236px; height:610px; text-align:center }
+.front h1 { height:262px; display:flex; align-items:center; justify-content:center; font-family:var(--display); line-height:1; letter-spacing:-.025em }
+.deck { font-size:48px; font-style:italic; line-height:1.1; padding:0 0 16px; border-bottom:3px solid var(--ink) }
+.columns { display:grid; grid-template-columns:1fr 640px 1fr; gap:34px; padding-top:18px; height:256px }
+.story { text-align:left; display:flex; flex-direction:column; gap:14px }
+.story h2 { font:31px/1.06 var(--display); margin-bottom:9px; text-wrap:balance }
+.story i { display:block; height:3px; margin-top:7px; background:var(--soft); opacity:.45 }
+.story i:last-child { width:62% }
+.middle { display:grid; grid-template-columns:auto 1fr; border:3px solid var(--ink); position:relative; overflow:hidden }
+.middle small { position:absolute; left:26px; top:16px; font-size:32px; font-style:italic; z-index:1 }
+.middle time { padding:54px 26px 0; font:158px/1 var(--display); font-variant-numeric:tabular-nums; letter-spacing:-.03em; color:var(--second) }
+.middle .cut { height:100%; border:0; grid-column:1/-1 }
+.middle .cut.low { grid-column:2; border-left:3px solid var(--ink) }
+
+.belt { position:absolute; left:0; right:0; bottom:0; height:206px; overflow:hidden; background:linear-gradient(transparent 128px,var(--ink) 128px 142px,#0000 142px) }
+.run { position:absolute; left:-300px; top:0; display:flex; gap:60px; animation:run 12s linear infinite }
+@keyframes run { to { transform:translateX(840px) } }
+.folded { flex:none; width:220px; height:128px; padding:8px 16px; background:color-mix(in oklab,var(--main) 60%,#fff); border:3px solid var(--ink); border-bottom-width:9px; border-radius:2px 14px 0 0 }
+.folded b { display:block; font:400 46px/1 var(--display); text-align:center; color:var(--second) }
+.folded i { display:block; height:3px; margin-top:8px; background:var(--soft); opacity:.6 }
+.belt u { position:absolute; bottom:14px; width:58px; height:58px; margin-left:20px; border-radius:50%; border:5px solid var(--ink); background:conic-gradient(var(--ink) 25%,transparent 0 50%,var(--ink) 0 75%,transparent 0); animation:roll 3s linear infinite }
+@keyframes roll { to { rotate:360deg } }
+
+.vertical .mast { left:52px; right:52px; top:118px; grid-template-columns:1fr }
+.vertical .mast .ear { display:none }
+.vertical .strip { left:52px; right:52px; top:262px }
+.vertical .letters { left:52px; top:976px; width:976px; height:520px; padding:0; border:0 }
+.vertical .sz-line { font-size:44px } .vertical .sz-name { font-size:42px }
+.vertical .row { left:52px; right:52px; bottom:104px; height:270px; grid-template-columns:repeat(2,1fr) }
+.vertical .row > div { padding-top:14px }
+.vertical .row > div:nth-child(3) { border-left:0 }
+.vertical .row > div:nth-child(n+3) { border-top:2px solid var(--ink) }
+.vertical .row small { font-size:33px } .vertical .row b { font-size:58px }
+.vertical .extra { left:190px; top:880px; width:700px; height:820px }
+.vertical .front { left:52px; right:52px; top:340px; height:1180px }
+.vertical .front h1 { height:420px; text-wrap:balance }
+.vertical .deck { font-size:54px }
+.vertical .columns { grid-template-columns:1fr 1fr; height:auto }
+.vertical .middle { grid-column:1/-1; order:-1; height:330px }
+.vertical .story h2 { font-size:40px }
+.vertical .belt { bottom:150px }

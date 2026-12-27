@@ -54,9 +54,9 @@ pub enum W {
     Map,
     /// A list of texts, one per line.
     Lines,
-    /// A key combination, captured: SharpHook's key code here, its modifier mask in `modifierMask`.
+    /// A key combination: SharpHook's key code here, its modifier mask in `modifierMask`.
     Keys,
-    /// A mouse button, caught by clicking it on the field (SharpHook's numbers; 0: any).
+    /// A mouse button (SharpHook's numbers; 0: any).
     MouseButton,
     /// Not a value (its key is empty): how this computer catches the Key Press (false) or Mouse Click
     /// (true) trigger, what it needs and why, with the button that gives or takes back the access.
@@ -115,7 +115,7 @@ impl W {
             CommandGroup => "command group name".into(),
             Map => "object of texts".into(),
             Lines => "list of texts".into(),
-            Keys => "key code (modifiers in modifierMask)".into(),
+            Keys => "an object: key (its code) and modifiers (a mask: 1 shift, 2 ctrl, 4 win, 8 alt)".into(),
             MouseButton => "mouse button: 0 any, 1 left, 2 right, 3 middle, 4 back, 5 forward".into(),
             Access(_) => "nothing (a note)".into(),
             Who => "text: a user name (%userName% is who started the action, %input0% a name typed after the command)"
@@ -279,7 +279,7 @@ const HOOK_FIELD: F = ("webhookUrl", "tools.dc_hook", Text);
 // Typed, or picked by title from the broadcasts YouTube listed (empty: the live one).
 const BROADCAST_FIELD: F = ("broadcast", "tools.broadcast", Suggest("youtube.broadcasts"));
 
-/// The fields of the Streamerz platform tools (PLAN.md, Version 1.9.0).
+/// The fields of the Streamerz platform tools (PLAN.md, Streamer.bot and its codes).
 fn tool_fields(kind: u64) -> Option<&'static [F]> {
     Some(match kind {
         203 => &[
@@ -572,6 +572,44 @@ fn tool_fields(kind: u64) -> Option<&'static [F]> {
             ("connectionId", "field.connection_empty_any", ObsConnection),
             ("inputName", "field.source", Suggest("obs.sources")),
             ("balance", "tools.obs_balance", Text),
+        ],
+        99770 => &[
+            ("connectionId", "field.connection_empty_any", ObsConnection),
+            ("sourceName", "face.camera_empty", Suggest("obs.sources")),
+            ("look", "face.look", Expression(crate::core::face::IDS)),
+            ("alone", "face.alone", Bool),
+            ("file", "face.file_or", Text),
+            ("place", "face.place", Expression(crate::core::face::PLACES)),
+            ("size", "face.size", Text),
+            ("x", "face.x", Text),
+            ("y", "face.y", Text),
+            ("angle", "face.angle", Text),
+            ("opacity", "face.opacity", Text),
+            ("color", "face.color", Text),
+        ],
+        99771 => &[
+            ("connectionId", "field.connection_empty_any", ObsConnection),
+            ("sourceName", "face.camera_empty", Suggest("obs.sources")),
+            ("look", "face.look_empty", Expression(crate::core::face::IDS)),
+        ],
+        99772 => &[
+            ("connectionId", "field.connection_empty_any", ObsConnection),
+            ("sourceName", "face.camera_empty", Suggest("obs.sources")),
+            ("group", "face.group_empty", Expression(crate::core::face::GROUPS)),
+        ],
+        99773 => &[
+            ("connectionId", "field.connection_empty_any", ObsConnection),
+            ("sourceName", "face.camera_empty", Suggest("obs.sources")),
+            ("look", "face.look", Expression(crate::core::face::IDS)),
+            ("seconds", "face.seconds_for", Text),
+            ("file", "face.file_or", Text),
+            ("place", "face.place", Expression(crate::core::face::PLACES)),
+            ("size", "face.size", Text),
+            ("x", "face.x", Text),
+            ("y", "face.y", Text),
+            ("angle", "face.angle", Text),
+            ("opacity", "face.opacity", Text),
+            ("color", "face.color", Text),
         ],
         99780 => &[
             ("input", "tools.td_input", Multi),
@@ -955,6 +993,33 @@ pub fn sub_fields(kind: u64) -> Option<&'static [F]> {
             ("msgNoRemove", "spotify.msg_no_remove", Text),
             ("msgNoVolume", "spotify.msg_no_volume", Text),
         ],
+        99882 | 99883 => &[],
+        99884 => &[(
+            "operation",
+            "floating.operation",
+            Expression(&["lock", "unlock", "toggle"]),
+        )],
+        99886 => &[
+            ("window", "windows.name", Text),
+            (
+                "operation",
+                "floating.operation",
+                Expression(&[
+                    "show",
+                    "hide",
+                    "toggle",
+                    "lock",
+                    "unlock",
+                    "toggleLock",
+                    "center",
+                    "set",
+                    "load",
+                    "reload",
+                ]),
+            ),
+            ("value", "windows.value", Multi),
+        ],
+        99885 => &[("look", "floating.look", Expression(&["default", "compact", "bubble"]))],
         99880 => &[("topic", "overlay.topic", Text), ("value", "overlay.value", Multi)],
         99881 => &[
             ("overlay", "overlay.control_overlay", Overlay),
@@ -2115,7 +2180,8 @@ pub fn trigger_fields(kind: u64) -> Option<&'static [F]> {
         401 | 402 => &[("commandId", "field.command", Command)],
         701 => &[("timerId", "field.timer", Timer)],
         99302 => &[("device", "field.sound_device_any", Suggest("sound.devices"))],
-        99320 | 99321 => &[],
+        99886 => &[("window", "windows.name", Text)],
+        99320 | 99321 | 99882 => &[],
         702 | 706 | 99300 | 99301 | 99700..=99703 | 99804..=99809 | 99825..=99826 | 99830..=99842 | 99940..=99955 => {
             &[]
         }
@@ -2153,6 +2219,10 @@ pub fn trigger_fields(kind: u64) -> Option<&'static [F]> {
         14004 => &[
             ("connectionId", "field.connection_empty_any", ObsConnection),
             ("sceneName", "field.scene_empty_any", Text),
+        ],
+        99774..=99779 | 99791..=99793 => &[
+            ("connectionId", "field.connection_empty_any", ObsConnection),
+            ("sourceName", "face.camera_trigger", Suggest("obs.sources")),
         ],
         14009 => &[
             ("connectionId", "field.connection_empty_any", ObsConnection),

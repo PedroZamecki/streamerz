@@ -50,7 +50,7 @@ pub fn layer_info(c: &crate::Config, group: &str, file: &str) -> Option<Value> {
     let file = if !file.is_empty() && groups::file_path(c, group, file).is_some() {
         file.to_owned()
     } else {
-        overlays::list(c).into_iter().find(|(g, _)| g == group)?.1
+        overlays::first_page_of(c, group)?
     };
     let controls = groups::controls(c, group);
     let quick:Vec<_>=controls.iter().filter(|(c,_)| matches!(c.kind.as_str(),"toggle"|"button")).take(24)
@@ -149,23 +149,73 @@ fn form_button(id: &str, label: &'static str, icon: &str, needs_row: bool) -> Va
     b
 }
 
+fn has_store_dir(config: &crate::Config, group: &str) -> bool {
+    config
+        .action_groups
+        .get(group)
+        .and_then(|v| v.get("store"))
+        .and_then(Value::as_str)
+        .is_some_and(groups::valid_file_name)
+}
+
+/// Brings one overlay's file list in step with its folder on disk, without scanning other overlays.
+fn sync_one(engine: &Rc<Engine>, group: &str) {
+    if group.is_empty() {
+        return;
+    }
+    let updated = {
+        let config = engine.config();
+        has_store_dir(&config, group)
+            .then(|| groups::synced(&config, group))
+            .flatten()
+    };
+    if let Some(meta) = updated {
+        if let Ok(value) = serde_json::to_value(&meta) {
+            engine.change(|config| {
+                config.action_groups.insert(group.to_owned(), value);
+            });
+        }
+    }
+}
+
 /// Files put in an overlay's folder by hand (or deleted there) since the list was last made: the
 /// overlays' lists of files are brought in step with their folders.
 pub fn sync(engine: &Rc<Engine>) {
-    let stale: Vec<String> = {
+    let stale: Vec<(String, Value)> = {
         let config = engine.config();
-        groups::all(&config)
-            .into_iter()
-            .filter(|g| groups::synced(&config, g).is_some())
+        config
+            .action_groups
+            .iter()
+            .filter(|(_, raw)| {
+                raw.get("store")
+                    .and_then(Value::as_str)
+                    .is_some_and(groups::valid_file_name)
+            })
+            .filter_map(|(group, _)| {
+                let meta = groups::synced(&config, group)?;
+                Some((group.clone(), serde_json::to_value(&meta).ok()?))
+            })
             .collect()
     };
     if !stale.is_empty() {
         engine.change(|config| {
-            for group in &stale {
-                groups::sync_files(config, group);
+            for (group, value) in stale {
+                config.action_groups.insert(group, value);
             }
         });
     }
+}
+
+fn page_from_meta(meta: &groups::Meta, file: &str) -> groups::Page {
+    meta.template
+        .pages
+        .iter()
+        .find(|p| p.file == file)
+        .cloned()
+        .unwrap_or_else(|| groups::Page {
+            file: file.into(),
+            ..Default::default()
+        })
 }
 
 fn example_summary(about: &Value) -> String {
@@ -404,7 +454,7 @@ pub(super) fn sample(engine: &Rc<Engine>, group: &str) -> Value {
         (102, json!({"user": "ana_plays", "userId": "test-0", "bits": 500})),
         (
             35016,
-            json!({"user": "duda", "userId": "test-2", "recipientUser": "noobmaster69"}),
+            json!({"user": "duda", "userId": "test-2", "recipient.userName": "noobmaster69"}),
         ),
         (101, json!({"user": "noobmaster69", "userId": "test-4"})),
         (
@@ -472,46 +522,72 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         return read_examples(engine);
     }
     let config = engine.config();
-    let rows: Vec<Value> = overlays::list(&config)
-        .into_iter()
-        .map(|(group, file)| {
-            let page = overlays::page_of(&config, &group, &file);
-            let meta = groups::meta(&config, &group);
-            let connected = groups::listed(&config, &group);
+    let base = overlays::base(&config);
+    let mut group_names: Vec<&str> = config
+        .action_groups
+        .keys()
+        .map(String::as_str)
+        .filter(|g| overlays::group_has_pages(&config, g))
+        .collect();
+    group_names.sort_unstable();
+    let mut rows = Vec::new();
+    for group in group_names {
+        let meta = groups::meta(&config, group);
+        let page_files: Vec<&str> = meta
+            .files
+            .iter()
+            .filter(|f| groups::is_page(&f.name))
+            .map(|f| f.name.as_str())
+            .collect();
+        if page_files.is_empty() {
+            continue;
+        }
+        let connected = groups::listed(&config, group);
+        let open_count = overlays::open_pages(group);
+        let open = if open_count == 0 {
+            tr("overlays.open.none").to_string()
+        } else {
+            trf("overlays.open.count", &[("count", &open_count.to_string())])
+        };
+        // The group of actions of the overlay's name, with a chain: what its pages can run.
+        let actions = if connected {
+            json!({"text": holds(groups::counts(&config, group)), "icon": "link"})
+        } else {
+            json!("")
+        };
+        let delete = match (page_files.len() == 1, connected) {
+            (true, true) => trf("overlays.delete_last_connected", &[("name", group)]),
+            (true, false) => trf("overlays.delete_last", &[("name", group)]),
+            _ => tr("overlays.delete_confirm").to_owned(),
+        };
+        let marketplace = package::is_marketplace(&meta);
+        let can_export = !marketplace;
+        let can_duplicate = !marketplace && !meta.template.locked;
+        let disconnect_confirm = trf("overlays.disconnect_confirm", &[("name", group)]);
+        let test_confirm = trf("overlays.preview.send_confirm", &[("name", group)]);
+        for file in page_files {
+            let page = page_from_meta(&meta, file);
+            let title = overlays::page_name(&page);
             let kind = if page.dock {
                 tr("overlays.kind.dock")
             } else {
                 tr("overlays.kind.overlay")
             };
-            let open = overlays::open_pages(&group);
-            let open = if open == 0 {
-                tr("overlays.open.none").to_string()
+            let address = overlays::url_at(&base, group, file);
+            let detail = if meta.description.is_empty() {
+                address.clone()
             } else {
-                trf("overlays.open.count", &[("count", &open.to_string())])
+                format!("{}\n{address}", meta.description)
             };
-            let address = overlays::url(&config, &group, &file);
-            // The group of actions of the overlay's name, with a chain: what its pages can run.
-            let actions = if connected {
-                json!({"text": holds(groups::counts(&config, &group)), "icon": "link"})
-            } else {
-                json!("")
-            };
-            let pages = meta.files.iter().filter(|f| groups::is_page(&f.name)).count();
-            let delete = match (pages == 1, connected) {
-                (true, true) => trf("overlays.delete_last_connected", &[("name", &group)]),
-                (true, false) => trf("overlays.delete_last", &[("name", &group)]),
-                _ => tr("overlays.delete_confirm").to_owned(),
-            };
-            json!({"id": row_id(&group, &file), "name": overlays::page_name(&page), "enabled": true,
+            rows.push(json!({"id": row_id(group, file), "name": title, "enabled": true,
                 "can": {"connect": !connected, "disconnect": connected, "obs_setup": !page.dock, "add_to_obs": page.dock,
-                    "export": !package::is_marketplace(&meta), "duplicate": !package::is_marketplace(&meta) && !meta.template.locked},
-                "confirm": {"delete": delete, "disconnect": trf("overlays.disconnect_confirm", &[("name", &group)]),
-                    "test": trf("overlays.preview.send_confirm", &[("name", &group)])},
-                "detail": if meta.description.is_empty() { address.clone() } else { format!("{}\n{address}", meta.description) },
+                    "export": can_export, "duplicate": can_duplicate},
+                "confirm": {"delete": delete, "disconnect": disconnect_confirm, "test": test_confirm},
+                "detail": detail,
                 "detailOk": true,
-                "cells": [overlays::page_name(&page), group, kind, actions, open, address]})
-        })
-        .collect();
+                "cells": [title, group, kind, actions, open, address]}));
+        }
+    }
     let server_on = config.http.auto_start;
     // Above the list: what starts or brings in an overlay. Under it: what is done with the selected one.
     let top = |mut b: Value| {
@@ -652,20 +728,14 @@ pub fn is_alert_box(meta: &groups::Meta) -> bool {
 
 /// The row id of an overlay given by its group (its first page), for `core_view` `overlay:<group>`.
 pub fn first_page(engine: &Rc<Engine>, group: &str) -> Result<String, String> {
-    overlays::list(&engine.config())
-        .into_iter()
-        .find(|(g, _)| g == group)
-        .map(|(g, f)| row_id(&g, &f))
+    overlays::first_page_of(&engine.config(), group)
+        .map(|file| row_id(group, &file))
         .ok_or_else(gone)
 }
 
 /// An overlay's own page: what the window draws in place of the list once a row is opened, and what
-/// MCP reads as `overlay:<group>`. `tab` is the one shown (empty: the last one, else Settings).
-pub fn page(engine: &Rc<Engine>, id: &str, tab: &str) -> Result<Value, String> {
-    page_with(engine, id, tab, false)
-}
-
-/// `page`; a `peek` only looks: the tab the window shows next stays as it was.
+/// MCP reads as `overlay:<group>`. `tab` is the one shown (empty: the last one, else Settings). A `peek`
+/// only looks: the tab the window shows next stays as it was.
 pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result<Value, String> {
     page_with_file(engine, id, tab, None, peek)
 }
@@ -681,7 +751,7 @@ pub fn page_with_file(
     let (group, file) = row(engine, id)?;
     let config = engine.config();
     let meta = groups::meta(&config, &group);
-    let info = overlays::page_of(&config, &group, &file);
+    let info = page_from_meta(&meta, &file);
     let tabs = page_tabs(&meta);
     // The tab last shown for this overlay, kept by the core so Back and a new window find it again.
     let remembered = LAST_TAB
@@ -735,16 +805,21 @@ pub fn page_with_file(
         }
         section
     };
+    let mut draft_count = None;
     let sections = match tab {
         "settings" => {
-            let request = json!({"kind": format!("{FORMS}settings:{id}")});
             let draft = engine.overlay_draft(&group);
+            draft_count = Some(draft.len());
             // The form shows the draft, as the preview does: it lives in the core, so it outlasts the window.
-            let mut form = form_for(engine, &request)?;
-            if !draft.is_empty() {
-                let shown = super::actions::group_settings_form_with(&config, &group, &draft);
-                form["fields"] = shown["fields"].clone();
+            let mut form = super::actions::group_settings_form_with(&config, &group, &draft);
+            form["kind"] = format!("{FORMS}settings:{id}").into();
+            form["title"] = trf("overlays.settings.title", &[("name", &group)]).into();
+            form["hint"] = if groups::listed(&config, &group) {
+                tr("overlays.settings.hint_connected")
+            } else {
+                tr("overlays.settings.hint")
             }
+            .into();
             form["empty"] = tr("overlays.settings.none").into();
             vec![json!({"form": form})]
         }
@@ -816,29 +891,32 @@ pub fn page_with_file(
             }
         }
     }
+    let title = overlays::page_name(&info);
+    let live = live_edit(&group);
+    let draft_count = draft_count.unwrap_or_else(|| engine.overlay_draft(&group).len());
     let mut overlay_obj = json!({
         "id": id,
         "group": group,
         "file": file,
-        "title": overlays::page_name(&info),
-        "subtitle": if overlays::page_name(&info) == group { String::new() } else { group.clone() },
+        "title": title,
+        "subtitle": if title == group { String::new() } else { group.clone() },
         "back": tr("overlays.back"),
         "url": overlays::url(&config, &group, &file),
         "width": if info.width == 0 { 1920 } else { info.width },
         "height": if info.height == 0 { 1080 } else { info.height },
         "dock": info.dock,
         "toolbar": toolbar,
-        "draft": engine.overlay_draft(&group).len(),
+        "draft": draft_count,
         "codeDraft": super::overlay_history::unsaved_count(&group),
-        "live": live_edit(&group),
-        "quickTest": quick_test(engine, &meta,live_edit(&group)),
+        "live": live,
+        "quickTest": quick_test(engine, &meta, live),
         "snapshot": snapshot(engine),
         "tabs": {"options": options, "selected": tab},
         "tab": tab,
         "sections": sections,
     });
     if tab == "code" {
-        overlay_obj["code"] = super::overlay_history::code_model(&config, &group, file_id);
+        overlay_obj["code"] = super::overlay_history::code_model_with(&config, &group, &meta, file_id);
     }
     Ok(json!({"domain": DOMAIN, "overlay": overlay_obj}))
 }
@@ -1526,10 +1604,8 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String>
             },
         )
         .map(|group| {
-            let saved = overlays::list(&engine.config())
-                .into_iter()
-                .find(|(g, _)| g == &group)
-                .map(|(g, f)| row_id(&g, &f))
+            let saved = overlays::first_page_of(&engine.config(), &group)
+                .map(|file| row_id(&group, &file))
                 .unwrap_or_default();
             json!({"accepted": true, "saved": saved})
         }),
@@ -1783,7 +1859,7 @@ fn parts(request: &Value) -> (String, String) {
     (name.to_owned(), id.to_owned())
 }
 
-fn home() -> std::path::PathBuf {
+pub(super) fn home() -> std::path::PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(std::path::PathBuf::from)
@@ -2149,10 +2225,10 @@ fn pixels(item: &serde_json::Map<String, Value>, key: &str, label: &'static str)
     if text.is_empty() {
         return Ok(0);
     }
-    text.parse::<u32>()
-        .ok()
-        .filter(|n| *n <= 16_384)
-        .ok_or_else(|| trf("forms.invalid_value", &[("label", tr(label))]))
+    text.parse::<u32>().ok().filter(|n| *n <= 16_384).ok_or_else(|| {
+        let range = trf("windows.range", &[("min", "0"), ("max", "16384")]);
+        format!("{}: {range}", tr(label))
+    })
 }
 
 /// After the Settings form was saved: the settings it saved leave the draft (the form had the last
@@ -2219,7 +2295,7 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
     if name == "topic" && !preview {
         let topic = item["topic"].as_str().unwrap_or_default().trim().to_owned();
         if topic.is_empty() {
-            return Err(trf("forms.invalid_value", &[("label", tr("overlays.test.topic_name"))]));
+            return Err(tr("overlays.test.no_topic").into());
         }
         let text = item["value"].as_str().unwrap_or_default();
         let value = serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.to_owned()));
@@ -2232,7 +2308,13 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
         let text = serde_json::to_string_pretty(&item).map_err(|error| error.to_string())?;
         return Ok(json!({"item": item, "json": text}));
     }
-    let text = |key: &str| item[key].as_str().unwrap_or_default().trim().to_owned();
+    let text = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
     match name.as_str() {
         "look" => super::look::save_form(engine, &item),
         "duplicate" => {
@@ -2291,15 +2373,16 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
                     return Err(tr("forms.invalid_field").into());
                 }
                 let group = add_example(engine, raw)?;
-                let file = overlays::list(&engine.config())
-                    .into_iter()
-                    .find(|(g, f)| {
-                        g == &group
-                            && (selected.is_empty() || *f == selected)
-                            && !overlays::page_of(&engine.config(), g, f).dock
-                    })
-                    .map(|(_, f)| f)
-                    .ok_or_else(gone)?;
+                let file = {
+                    let c = engine.config();
+                    let meta = groups::meta(&c, &group);
+                    meta.files
+                        .iter()
+                        .filter(|f| groups::is_page(&f.name))
+                        .find(|f| (selected.is_empty() || f.name == selected) && !page_from_meta(&meta, &f.name).dock)
+                        .map(|f| f.name.clone())
+                        .ok_or_else(gone)?
+                };
                 (group, file)
             } else {
                 row(engine, raw)?
@@ -2681,13 +2764,18 @@ async fn import(engine: &Rc<Engine>, source: &str, keep_both: bool) -> Result<()
 /// actions connected to it.
 fn described(config: &crate::Config, group: &str) -> Value {
     let meta = groups::meta(config, group);
+    let base = overlays::base(config);
+    described_with(config, group, &meta, &base)
+}
+
+fn described_with(config: &crate::Config, group: &str, meta: &groups::Meta, base: &str) -> Value {
     let pages: Vec<Value> = meta
         .files
         .iter()
         .filter(|f| groups::is_page(&f.name))
         .map(|f| {
-            let page = overlays::page_of(config, group, &f.name);
-            json!({"file": f.name, "title": overlays::page_name(&page), "url": overlays::url(config, group, &f.name),
+            let page = page_from_meta(meta, &f.name);
+            json!({"file": f.name, "title": overlays::page_name(&page), "url": overlays::url_at(base, group, &f.name),
                 "dock": page.dock, "width": page.width, "height": page.height})
         })
         .collect();
@@ -2872,16 +2960,21 @@ fn save(config: &mut crate::Config, req: &Value) -> Result<Value, String> {
 pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let text = |key: &str| req[key].as_str().unwrap_or_default().trim().to_owned();
     let overlay = text("overlay");
+    let op = text("op");
     let known = || {
-        if !overlay.is_empty() && groups::has_overlay(&engine.config(), &overlay) {
+        if !overlay.is_empty() && overlays::group_has_pages(&engine.config(), &overlay) {
             Ok(())
         } else {
             Err(format!("no overlay named {overlay}"))
         }
     };
-    // What was put in a folder by hand counts before anything is read or changed.
-    sync(engine);
-    match text("op").as_str() {
+    // What was put in a folder by hand counts before anything is read or changed: sync every
+    // folder only when listing all overlays or examples, otherwise only the target overlay.
+    match op.as_str() {
+        "list" | "examples" => sync(engine),
+        _ => sync_one(engine, &overlay),
+    }
+    match op.as_str() {
         // The editor's unsaved settings: `action` get (the default), set (with `values`), save or
         // revert (one `setting`, or all). Only preview pages show them; save sends them to every page.
         "draft" => {
@@ -2933,30 +3026,41 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
         }
         "list" => {
             let config = engine.config();
-            let all: Vec<Value> = groups::all(&config)
-                .iter()
-                .filter(|g| groups::has_overlay(&config, g))
-                .map(|g| described(&config, g))
+            let base = overlays::base(&config);
+            let mut names: Vec<&str> = config
+                .action_groups
+                .keys()
+                .map(String::as_str)
+                .filter(|g| overlays::group_has_pages(&config, g))
+                .collect();
+            names.sort_unstable();
+            let all: Vec<Value> = names
+                .into_iter()
+                .map(|g| {
+                    let meta = groups::meta(&config, g);
+                    described_with(&config, g, &meta, &base)
+                })
                 .collect();
             let topics: serde_json::Map<String, Value> = engine
                 .overlay_topics()
                 .into_iter()
                 .filter_map(|t| Some((t.clone(), engine.overlay_value(&t)?)))
                 .collect();
-            Ok(json!({"overlays": all, "topics": topics, "base": overlays::base(&config),
+            Ok(json!({"overlays": all, "topics": topics, "base": base,
                 "serverOn": config.http.auto_start}))
         }
         "read" => {
             known()?;
             let config = engine.config();
             let meta = groups::meta(&config, &overlay);
-            let mut out = described(&config, &overlay);
+            let base = overlays::base(&config);
+            let mut out = described_with(&config, &overlay, &meta, &base);
             out["settings"] = serde_json::to_value(&meta.variables).map_err(|e| e.to_string())?;
             out["values"] = Value::Object(groups::values(&config, &overlay).into_iter().collect());
             out["pageList"] = serde_json::to_value(&meta.template.pages).map_err(|e| e.to_string())?;
             out["test"] = meta.template.test;
-            out["folder"] = groups::folder(&config, &overlay)
-                .map(|f| f.display().to_string())
+            out["folder"] = groups::valid_file_name(&meta.store)
+                .then(|| groups::root().join(&meta.store).display().to_string())
                 .into();
             let file = text("file");
             if !file.is_empty() {
@@ -3271,6 +3375,16 @@ fn destination(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn test_presses_never_show_a_missing_value() {
+        let cfg = std::sync::Arc::new(tokio::sync::watch::channel(crate::Config::default()).0);
+        let engine = crate::engine::Engine::new(cfg, |_| {});
+        for _ in 0..30 {
+            let sent = super::sample(&engine, "any").to_string();
+            assert!(!sent.contains("userName%") && !sent.contains("User%"), "{sent}");
+        }
+    }
+
+    #[test]
     fn a_missing_scene_is_named_with_the_ones_there_and_a_lone_name_needs_no_canvas() {
         let scene = |name: &str, canvas: &str, canvas_name: &str| crate::obs::SceneDestination {
             name: name.into(),
@@ -3537,6 +3651,14 @@ mod tests {
             assert_eq!(fields[1]["key"], "page");
             assert_eq!(fields[1]["choices"][0]["id"], "chat.html");
             assert_eq!(fields[1]["choices"][1]["id"], "alerts.html");
+            // An overlay of one page has no page to choose: adding it goes on without that field.
+            let form = obs_setup_form(&e, "example_obs", "clock").unwrap();
+            assert_eq!(form["fields"].as_array().unwrap().len(), 1);
+            let saved = edit_form(&e, &json!({"kind": form["kind"]}), false).unwrap();
+            assert!(
+                saved["saved"].as_str().is_some_and(|id| id.ends_with("index.html")),
+                "{saved}"
+            );
             // Disconnected OBS: no destinations.
             e.obs().unwrap().disconnect(None);
             let dests = obs_destinations(&e);
@@ -3697,7 +3819,7 @@ mod tests {
             // A page gets them as they are; the dock is a page of its own, made from them.
             let c = e.config();
             let served = match overlays::file_with(&c, &format!("/overlays/{group}/index.html"), &Default::default()) {
-                overlays::Served::Bytes(_, _, b) => String::from_utf8(b).unwrap(),
+                overlays::Served::Bytes(_, _, b) => String::from_utf8(b.into_owned()).unwrap(),
                 _ => panic!("not served"),
             };
             assert!(
@@ -3767,7 +3889,7 @@ mod tests {
             );
             // An assistant's look at another tab leaves the one the window comes back to.
             assert_eq!(page_with(&e, &id, "test", true).unwrap()["overlay"]["tab"], "test");
-            assert_eq!(super::page(&e, &id, "").unwrap()["overlay"]["tab"], "code");
+            assert_eq!(page_with(&e, &id, "", false).unwrap()["overlay"]["tab"], "code");
             let again =
                 super::super::view::read_request(&e, &json!({"domain": DOMAIN, "view": {"overlay": id}})).unwrap();
             assert_eq!(again["overlay"]["tab"], "code", "the tab shown last comes back");
@@ -4570,6 +4692,46 @@ mod tests {
 
             super::super::overlay_history::forget("Brand Alerts");
             super::super::overlay_history::forget(&copy_name);
+        });
+    }
+
+    #[test]
+    fn sync_one_updates_target_without_touching_sibling_overlays() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            request(
+                &e,
+                &json!({"op": "save", "overlay": "One", "files": {"index.html": "<p>1</p>"}}),
+            )
+            .await
+            .unwrap();
+            request(
+                &e,
+                &json!({"op": "save", "overlay": "Two", "files": {"index.html": "<p>2</p>"}}),
+            )
+            .await
+            .unwrap();
+            let two_before = groups::meta(&e.config(), "Two").files.len();
+            let dir_one = groups::folder(&e.config(), "One").unwrap();
+            let dir_two = groups::folder(&e.config(), "Two").unwrap();
+            std::fs::write(dir_one.join("added.html"), "<p>new</p>").unwrap();
+            std::fs::write(dir_two.join("untouched.html"), "<p>later</p>").unwrap();
+
+            // Reading "One" syncs only "One", leaving "Two" unsynced until listed or read.
+            let one = request(&e, &json!({"op": "read", "overlay": "One"})).await.unwrap();
+            assert_eq!(one["pages"].as_array().unwrap().len(), 2);
+            assert_eq!(groups::meta(&e.config(), "Two").files.len(), two_before);
+
+            // Listing syncs every overlay folder.
+            let list = request(&e, &json!({"op": "list"})).await.unwrap();
+            let two = list["overlays"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["name"] == "Two")
+                .unwrap();
+            assert_eq!(two["pages"].as_array().unwrap().len(), 2);
         });
     }
 }

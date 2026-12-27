@@ -306,7 +306,27 @@ fn sub_route(route: &str, suffix: &str) -> String {
     format!("{}:{suffix}", route.strip_suffix(":save").unwrap_or(route))
 }
 
+/// A floating window beside the form or question that is about it, for as long as this is kept.
+pub struct Preview(String);
+impl Preview {
+    pub fn open(id: &str) -> Self {
+        let preview = Self(id.to_owned());
+        preview.show(json!({}));
+        preview
+    }
+    /// How it would look. Nothing is saved.
+    fn show(&self, appearance: Value) {
+        send(json!({"request": "FrontendFloatingPreview", "window": self.0, "appearance": appearance}));
+    }
+}
+impl Drop for Preview {
+    fn drop(&mut self) {
+        send(json!({"request": "FrontendFloatingPreview", "window": self.0}));
+    }
+}
+
 pub struct Form {
+    preview: Option<Preview>,
     pub model: Value,
     fields: Vec<Field>,
     route: String,
@@ -677,6 +697,18 @@ impl Form {
                                         return;
                                     }
                                     form.suppressed_text.remove(&index);
+                                    // The refusal describes the value that was submitted. Leave errors
+                                    // about other fields or a failed operation in view.
+                                    if form.error.as_ref().is_some_and(|err| {
+                                        err.refusal()
+                                            && err
+                                                .description
+                                                .split_once(':')
+                                                .is_some_and(|(label, _)| form.model["fields"][index]["label"] == label)
+                                    }) {
+                                        form.error = None;
+                                        cx.notify();
+                                    }
                                     if browse_image {
                                         cx.notify();
                                     }
@@ -771,6 +803,33 @@ impl Form {
                 | Field::Button(_) => {}
             }
         }
+        // Closing with Escape, the title bar, Cancel or a successful save all put the window back.
+        let preview = model["previewWindow"].as_str().map(Preview::open);
+        if preview.is_some() {
+            subscriptions.push(cx.subscribe(&cx.entity(), |form, _, _: &Edited, cx| {
+                let mut values = json!({});
+                for change in form.changes(cx) {
+                    let index = change["field"].as_u64().unwrap_or_default() as usize;
+                    if !form.shown(index, cx) {
+                        continue;
+                    }
+                    let field = &form.model["fields"][index];
+                    let Some(key) = field["key"].as_str() else { continue };
+                    let v = &change["value"];
+                    values[key] = if let Some(options) = field["values"].as_array() {
+                        let at = v.as_u64().unwrap_or_default() as usize;
+                        options.get(at).cloned().unwrap_or_default()
+                    } else if let Some(n) = v.as_f64() {
+                        (n.round() as u64).into()
+                    } else {
+                        v.clone()
+                    };
+                }
+                if let Some(preview) = &form.preview {
+                    preview.show(values);
+                }
+            }));
+        }
         // A type that has no form opens as JSON.
         let json_editor = (model["jsonOnly"] == true).then(|| {
             cx.new(|cx| {
@@ -783,6 +842,7 @@ impl Form {
             fields,
             route,
             json_editor,
+            preview,
             error: None,
             pending: false,
             busy_button: None,
@@ -922,7 +982,8 @@ impl Form {
     }
 
     /// Sends a button's request; one that wants the form's value (Play a sound) gets it, and one
-    /// that fills a field from its async reply (`fillField`) locks the form until the reply returns.
+    /// that fills a field from its async reply (`fillField`), or waits for one that may change the
+    /// button itself (`wait`), locks the form until the reply returns.
     fn press(&mut self, index: usize, press: &Value, cx: &mut Context<Self>) {
         if self.pending {
             return;
@@ -930,11 +991,15 @@ impl Form {
         if let Some(text) = press["copy"].as_str() {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
         }
+        if !press["emit"].is_null() {
+            cx.emit(Pressed(press["emit"].clone()));
+            return;
+        }
         let mut request = press["request"].clone();
         if press["withValue"] == true {
             request["value"] = Value::Object(self.by_key(cx));
         }
-        if press["fillField"].is_string() {
+        if press["fillField"].is_string() || press["wait"] == true {
             request["id"] = sub_route(&self.route, &format!("press:{index}")).into();
             self.pending = true;
             self.busy_button = Some(index);
@@ -953,6 +1018,13 @@ impl Form {
             self.error = Some(err);
             cx.notify();
             return;
+        }
+        // The button after what it did: another note, another label, or none.
+        if let Some(now) = reply["field"].as_object() {
+            if let Some(field) = self.model["fields"][index].as_object_mut() {
+                field.extend(now.clone());
+            }
+            self.fields[index] = Field::Button(now.get("press").cloned().unwrap_or_default());
         }
         let press = &self.model["fields"][index]["press"];
         if let Some(field_key) = press["fillField"].as_str() {
@@ -979,6 +1051,33 @@ impl Form {
             self.suppressed_text.insert(index, text.to_owned());
             input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
         }
+    }
+
+    fn slider(&self, key: &str) -> Option<&Entity<SliderState>> {
+        let index = self.model["fields"]
+            .as_array()?
+            .iter()
+            .position(|field| field["key"] == key)?;
+        match self.fields.get(index) {
+            Some(Field::Slider(state)) => Some(state),
+            _ => None,
+        }
+    }
+
+    /// The number of a slider, by its key.
+    pub(super) fn number(&self, key: &str, cx: &App) -> Option<f64> {
+        Some(tidy(self.slider(key)?.read(cx).value().start()))
+    }
+
+    /// Moves a slider to a number set somewhere else (dragged on a picture), without counting it as an edit.
+    pub(super) fn set_number(&mut self, key: &str, value: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.slider(key).cloned() else { return };
+        state.update(cx, |state, cx| {
+            let step = f64::from(state.step_value()).max(0.001);
+            let value = ((value / step).round() * step) as f32;
+            state.set_value(value.clamp(state.min_value(), state.max_value()), window, cx);
+        });
+        cx.notify();
     }
 
     /// Puts a preset (`value`) in field `index`'s box.
@@ -1075,6 +1174,10 @@ impl EventEmitter<InlineConfirm> for Form {}
 /// A value of the form was changed by the person (typed, picked, ticked, dragged), for a page that
 /// shows changes as they are made (an overlay's preview).
 pub struct Edited;
+
+/// A button of the form that its page answers (`press.emit`), with what it said.
+pub struct Pressed(pub Value);
+impl EventEmitter<Pressed> for Form {}
 impl EventEmitter<Edited> for Form {}
 
 impl Render for Form {
@@ -1171,7 +1274,25 @@ impl Render for Form {
             );
             wanted += wrapped(hint, LINE_CAPTION, note_width) + SPACE_SM;
         }
-        if let Some(err) = &self.error {
+        // Field errors start with the same localized label as the editor. If the
+        // field is hidden or folded the message belongs above the form instead.
+        let near = self
+            .error
+            .as_ref()
+            .filter(|err| err.refusal() && self.json_editor.is_none())
+            .and_then(|err| {
+                let (label, _) = err.description.split_once(':')?;
+                (0..self.fields.len()).find(|&i| {
+                    self.model["fields"][i]["label"] == label
+                        && self.shown(i, cx)
+                        && !matches!(self.fields[i], Field::Bool(_))
+                        && !(0..=i)
+                            .rev()
+                            .find(|&at| self.model["fields"][at]["section"].is_string())
+                            .is_some_and(|at| self.section_collapsed(at))
+                })
+            });
+        if let Some(err) = self.error.as_ref().filter(|_| near.is_none()) {
             body = body.child(super::notice::error(err, cx));
             wanted += super::notice::estimated_error_height(err, note_width) + 8.;
         }
@@ -1222,6 +1343,14 @@ impl Render for Form {
             while index < self.fields.len() {
                 // A heading above the field that starts a part of the form.
                 if let Some(title) = self.model["fields"][index]["section"].as_str() {
+                    let end = (index + 1..self.fields.len())
+                        .find(|&at| self.model["fields"][at]["section"].is_string())
+                        .unwrap_or(self.fields.len());
+                    // A part with nothing to choose now has no heading either.
+                    if !(index..end).any(|at| self.shown(at, cx)) {
+                        index = end;
+                        continue;
+                    }
                     let collapsed = self.section_collapsed(index);
                     let heading = index;
                     body = body.child(
@@ -1357,11 +1486,6 @@ impl Render for Form {
                 let about = self.model["fields"][index]["tip"].as_str().map(str::to_owned);
                 let has_variables = self.model["variables"].as_array().is_some_and(|v| !v.is_empty());
                 let insertable = has_variables && matches!(self.fields[index], Field::Text(_) | Field::Multi(_));
-                let variables = if insertable {
-                    self.model["variables"].as_array().cloned().unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
                 let height = if insertable { height.max(54.0_f32) } else { height };
                 let owner = cx.entity().downgrade();
                 body = body.child(
@@ -1390,9 +1514,18 @@ impl Render for Form {
                                             .ghost()
                                             .label(tr("forms.insert_variable"))
                                             .disabled(self.pending)
-                                            .dropdown_menu(move |mut menu, _, _| {
-                                                for name in variables.iter().filter_map(Value::as_str) {
-                                                    let value = format!("%{name}%");
+                                            .dropdown_menu(move |mut menu, _, cx| {
+                                                let Some(form) = owner.upgrade() else {
+                                                    return menu;
+                                                };
+                                                let names: Vec<String> = form.read(cx).model["variables"]
+                                                    .as_array()
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .filter_map(Value::as_str)
+                                                    .map(|name| format!("%{name}%"))
+                                                    .collect();
+                                                for value in names {
                                                     let owner = owner.clone();
                                                     menu = menu.item(PopupMenuItem::new(value.clone()).on_click(
                                                         move |_, window, cx| {
@@ -1429,12 +1562,19 @@ impl Render for Form {
                         .child(div().flex_1().min_w_0().child(editor)),
                 );
                 wanted += height + SPACE_SM;
+                if let Some(err) = self.error.as_ref().filter(|_| near == Some(index)) {
+                    body = body.child(super::notice::error(err, cx));
+                    wanted += super::notice::estimated_error_height(err, note_width) + SPACE_SM;
+                }
                 index += 1;
             }
         }
         // In a dialog the form keeps to its size; on a page (`tall`) it takes the room the page has.
         let room = f32::from(window.viewport_size().height);
-        let cap = if self.model["tall"] == true {
+        // `"tall": "free"` is on a page that scrolls the whole form itself (JSON scrolls in its own box).
+        let cap = if self.model["tall"] == "free" && self.json_editor.is_none() {
+            f32::MAX
+        } else if self.model["tall"] == true || self.model["tall"] == "free" {
             (room - 300.).max(120.)
         } else {
             (room - 220.).clamp(120., 560.)
@@ -1893,20 +2033,42 @@ impl Form {
                     model["buttonLabel"].as_str().unwrap_or(&label).to_owned()
                 };
                 let icon = model["widget"]["icon"].as_str().unwrap_or("zap").to_owned();
+                // What the button is about, over it; a note alone when there is nothing to press.
+                let note = model["note"].as_str().filter(|note| !note.is_empty());
+                let width = (f32::from(window.viewport_size().width).min(560.) - 80. - 150. - SPACE_SM).max(100.);
+                let mut height = note.map_or(0., |note| wrapped(note, LINE_CAPTION, width));
+                let alone = press.is_null() && note.is_some();
+                if !alone {
+                    height += CONTROL_HEIGHT + if note.is_some() { SPACE_XS } else { 0. };
+                }
+                let note = note.map(|note| {
+                    div()
+                        .text_size(px(FONT_CAPTION))
+                        .line_height(px(LINE_CAPTION))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(note.to_owned())
+                });
                 (
                     div()
                         .flex()
-                        .child(
-                            Button::new(("field-button", index))
-                                .small()
-                                .h(px(CONTROL_HEIGHT))
-                                .icon(gpui_kit::component::Icon::empty().path(format!("icons/{icon}.svg")))
-                                .label(text)
-                                .disabled(self.pending)
-                                .on_click(cx.listener(move |form, _, _, cx| form.press(index, &press, cx))),
-                        )
+                        .flex_col()
+                        .items_start()
+                        .gap(px(SPACE_XS))
+                        .min_w_0()
+                        .children(note)
+                        .when(!alone, |field| {
+                            field.child(
+                                Button::new(("field-button", index))
+                                    .small()
+                                    .h(px(CONTROL_HEIGHT))
+                                    .icon(gpui_kit::component::Icon::empty().path(format!("icons/{icon}.svg")))
+                                    .label(text)
+                                    .disabled(self.pending)
+                                    .on_click(cx.listener(move |form, _, _, cx| form.press(index, &press, cx))),
+                            )
+                        })
                         .into_any_element(),
-                    CONTROL_HEIGHT,
+                    height,
                 )
             }
             Field::Bool(_) => unreachable!(),
@@ -2926,6 +3088,38 @@ mod tests {
                 window.render_frame(cx);
                 assert!(!form.read(cx).pending);
                 assert!(form.read(cx).error.is_some());
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn a_button_shows_what_it_changed_and_a_note_can_stand_alone(cx: &mut TestAppContext) {
+            let press = json!({"wait": true, "request": {"request": "StreamerzInputAccess"}});
+            let model = json!({"title": "Mouse Click", "fields": [
+                {"key": "", "label": "Access", "widget": {"kind": "button"}, "note": "Not yet.",
+                 "buttonLabel": "Allow", "busyLabel": "Waiting", "press": press}]});
+            let (window, form) = open_form(model, cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                form.update(cx, |form, cx| form.press(0, &press, cx));
+                window.render_frame(cx);
+                assert!(form.read(cx).pending, "the form waits for the answer");
+                // Refused: the button stays, to try again.
+                form.update(cx, |form, cx| {
+                    form.press_reply(0, &json!({"status": "error", "error": "Cancelled"}), window, cx)
+                });
+                window.render_frame(cx);
+                assert!(!form.read(cx).pending && form.read(cx).error.is_some());
+                assert_eq!(form.read(cx).model["fields"][0]["buttonLabel"], "Allow");
+                form.update(cx, |form, cx| {
+                    let now = json!({"note": "Works.", "press": null, "buttonLabel": null});
+                    form.press_reply(0, &json!({"status": "ok", "field": now}), window, cx)
+                });
+                window.render_frame(cx);
+                let form = form.read(cx);
+                assert_eq!(form.model["fields"][0]["note"], "Works.");
+                assert!(matches!(&form.fields[0], Field::Button(press) if press.is_null()));
+                assert!(form.changes(cx).is_empty());
             })
             .unwrap();
         }

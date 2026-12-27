@@ -1,6 +1,6 @@
 # Streamerz coverage
 
-Every documented Streamer.bot trigger and sub-action in scope, from docs.streamer.bot (Streamerbot/docs). Each phase in `PLAN.md` ticks its own list here; nothing is dropped silently: an item that can't be done is struck through (`~~name~~`) with the reason.
+Every documented Streamer.bot trigger and sub-action in scope, from docs.streamer.bot (Streamerbot/docs). The phases are the order it was first built in. Nothing is dropped silently: an item that can't be done is struck through (`~~name~~`) with the reason.
 
 ## Phase 3: engine core
 
@@ -750,7 +750,7 @@ Every documented Streamer.bot trigger and sub-action in scope, from docs.streame
 
 **Triggers: chat window** (1)
 
-- [x] Chat Window Action
+- [x] ~~Chat Window Action~~ (Streamer.bot 1.0.7 dropped it from its actions, nothing fires it: kept on import)
 
 ## Phase 17: File I/O, file tail, watcher and process triggers
 

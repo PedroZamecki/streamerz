@@ -625,12 +625,29 @@ impl Cloud {
             return Err(Error::Protocol);
         }
         let delivery: Delivery = self.authenticated("GET", &format!("/packs/{id}"), &Value::Null).await?;
-        pinned_pack(id, delivery)
+        pinned_pack(
+            id,
+            &delivery.key_id,
+            &delivery.manifest,
+            &delivery.signature,
+            PackArchive::Base64(delivery.archive),
+        )
     }
 }
 
+enum PackArchive {
+    Base64(String),
+    Raw(Vec<u8>),
+}
+
 /// Verifies a delivery with the pack key it names, which must be pinned in this build.
-fn pinned_pack(id: &str, delivery: Delivery) -> Result<crate::package::Package> {
+fn pinned_pack(
+    id: &str,
+    key_id: &str,
+    manifest: &str,
+    signature: &str,
+    archive: PackArchive,
+) -> Result<crate::package::Package> {
     let pins = if crate::brand::IS_DEV {
         option_env!("STREAMERZ_PACK_PUBLIC_KEYS").unwrap_or(PUBLIC_PACK_KEYS)
     } else {
@@ -638,8 +655,8 @@ fn pinned_pack(id: &str, delivery: Delivery) -> Result<crate::package::Package> 
     };
     let pins =
         serde_json::from_str::<std::collections::BTreeMap<String, String>>(pins).map_err(|_| Error::UntrustedPack)?;
-    let key = pins.get(&delivery.key_id).ok_or(Error::UntrustedPack)?;
-    verified_pack(id, key, delivery, version())
+    let key = pins.get(key_id).ok_or(Error::UntrustedPack)?;
+    verified_pack_archive(id, key, key_id, manifest, signature, archive, version())
 }
 
 /// A free pack the site serves as static files (`/packs/index.json`): no account, no API call.
@@ -707,12 +724,10 @@ pub async fn free_pack(pack: &FreePack) -> Result<crate::package::Package> {
     let archive = fetch_static(&format!("{folder}/pack.streamerz"), PACK_LIMIT).await?;
     pinned_pack(
         &pack.id,
-        Delivery {
-            key_id: descriptor.key_id,
-            manifest: descriptor.manifest,
-            signature: descriptor.signature,
-            archive: B64.encode(archive),
-        },
+        &descriptor.key_id,
+        &descriptor.manifest,
+        &descriptor.signature,
+        PackArchive::Raw(archive),
     )
 }
 
@@ -851,18 +866,13 @@ pub mod folder {
         found
     }
 
-    /// Writes the snapshot next to the others (through a temporary file), then trims the oldest.
+    /// Writes the snapshot next to the others, then trims the oldest.
     pub fn write(dir: &Path, snapshot: &Preferences, made: i64) -> std::io::Result<PathBuf> {
         if !dir.is_dir() {
             return Err(std::io::ErrorKind::NotFound.into());
         }
         let path = dir.join(folder_name(made));
-        let part = dir.join(format!("{}.part", folder_name(made)));
-        std::fs::write(&part, encode(snapshot, made))?;
-        if let Err(error) = std::fs::rename(&part, &path) {
-            let _ = std::fs::remove_file(&part);
-            return Err(error);
-        }
+        crate::fileio::write_atomic(&path, &encode(snapshot, made))?;
         for old in list(dir).into_iter().skip(KEEP) {
             let _ = std::fs::remove_file(old.path);
         }
@@ -917,24 +927,45 @@ fn numeric_version(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(version)
 }
 
+#[cfg(test)]
 fn verified_pack(id: &str, key: &str, delivery: Delivery, desktop_version: &str) -> Result<crate::package::Package> {
+    verified_pack_archive(
+        id,
+        key,
+        &delivery.key_id,
+        &delivery.manifest,
+        &delivery.signature,
+        PackArchive::Base64(delivery.archive),
+        desktop_version,
+    )
+}
+
+fn verified_pack_archive(
+    id: &str,
+    key: &str,
+    key_id: &str,
+    manifest_b64: &str,
+    signature_b64: &str,
+    archive: PackArchive,
+    desktop_version: &str,
+) -> Result<crate::package::Package> {
     use ring::signature;
     let decode = |value: &str| B64.decode(value).map_err(|_| Error::UntrustedPack);
-    if delivery.manifest.len() > 8192
-        || delivery.archive.len() > PACK_LIMIT.div_ceil(3) * 4
-        || key.len() != 43
-        || delivery.signature.len() != 86
-    {
+    let archive_too_large = match &archive {
+        PackArchive::Base64(encoded) => encoded.len() > PACK_LIMIT.div_ceil(3) * 4,
+        PackArchive::Raw(raw) => raw.len() > PACK_LIMIT,
+    };
+    if manifest_b64.len() > 8192 || archive_too_large || key.len() != 43 || signature_b64.len() != 86 {
         return Err(Error::UntrustedPack);
     }
-    let manifest_bytes = decode(&delivery.manifest)?;
+    let manifest_bytes = decode(manifest_b64)?;
     signature::UnparsedPublicKey::new(&signature::ED25519, decode(key)?)
-        .verify(&manifest_bytes, &decode(&delivery.signature)?)
+        .verify(&manifest_bytes, &decode(signature_b64)?)
         .map_err(|_| Error::UntrustedPack)?;
     let manifest: Manifest = serde_json::from_slice(&manifest_bytes).map_err(|_| Error::UntrustedPack)?;
     let min = numeric_version(&manifest.min_desktop_version).ok_or(Error::UntrustedPack)?;
     if manifest.format != 1
-        || manifest.key_id != delivery.key_id
+        || manifest.key_id != key_id
         || manifest.listing_id != id
         || numeric_version(&manifest.version).is_none()
         || numeric_version(desktop_version).is_none_or(|version| version < min)
@@ -943,7 +974,10 @@ fn verified_pack(id: &str, key: &str, delivery: Delivery, desktop_version: &str)
     {
         return Err(Error::UntrustedPack);
     }
-    let archive = decode(&delivery.archive)?;
+    let archive = match archive {
+        PackArchive::Base64(encoded) => decode(&encoded)?,
+        PackArchive::Raw(raw) => raw,
+    };
     if archive.len() != manifest.size_bytes || crate::fmt::hex(&Sha256::digest(&archive)) != manifest.sha256 {
         return Err(Error::UntrustedPack);
     }
@@ -1135,6 +1169,34 @@ mod tests {
         let (key, mut delivery) = signed_pack(false);
         delivery.archive.push('x');
         assert!(verified_pack(PACK_ID, &key, delivery, "v1.11.0").is_err());
+
+        // Free packs verify raw archive bytes directly without a base64 round-trip.
+        let (key, delivery) = signed_pack(false);
+        let raw_bytes = B64.decode(&delivery.archive).unwrap();
+        let raw_pack = verified_pack_archive(
+            PACK_ID,
+            &key,
+            &delivery.key_id,
+            &delivery.manifest,
+            &delivery.signature,
+            PackArchive::Raw(raw_bytes.clone()),
+            "v1.11.0",
+        )
+        .unwrap();
+        let b64_pack = verified_pack(PACK_ID, &key, delivery, "v1.11.0").unwrap();
+        assert_eq!(raw_pack.name, b64_pack.name);
+        assert_eq!(raw_pack.meta, b64_pack.meta);
+        assert_eq!(raw_pack.export, b64_pack.export);
+        assert!(verified_pack_archive(
+            PACK_ID,
+            &key,
+            "native-test",
+            &B64.encode(b"{}"),
+            &B64.encode([0u8; 64]),
+            PackArchive::Raw(vec![0u8; PACK_LIMIT + 1]),
+            "v1.11.0",
+        )
+        .is_err());
     }
     // The web integration runner passes a short-lived local desktop session on stdin.
     #[tokio::test]

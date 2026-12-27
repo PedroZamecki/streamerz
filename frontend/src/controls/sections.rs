@@ -81,6 +81,10 @@ pub struct Sections {
 }
 
 impl Sections {
+    pub(super) fn domain(&self) -> &str {
+        &self.domain
+    }
+
     pub fn new(model: Value, route: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = model["searchHint"]
             .as_str()
@@ -290,6 +294,10 @@ impl Sections {
         if model["studio"].is_object() {
             self.sync_studio(&model, window, cx);
         }
+        if self.domain == "faces" {
+            self.sync_camera(&model, window, cx);
+            self.sync_maker(&model, cx);
+        }
         self.model = std::rc::Rc::new(model);
         // An open dialog follows the core too (a login finishing, an extension connecting).
         if !window.has_active_dialog(cx) {
@@ -311,8 +319,11 @@ impl Sections {
         );
     }
 
-    fn press(&mut self, button: Value, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn press(&mut self, button: Value, window: &mut Window, cx: &mut Context<Self>) {
         if button["disabled"] == true || button["enabled"] == false {
+            return;
+        }
+        if self.domain == "faces" && (self.maker_press(&button, window, cx) || self.camera_press(&button, window, cx)) {
             return;
         }
         if button["studio"] == true {
@@ -340,7 +351,9 @@ impl Sections {
                 json!({"request": "StreamerzCoreView", "domain": domain, "id": format!("{}:dialog-view", self.route)}),
             );
         } else if let Some(kind) = button["form"].as_str() {
-            send(json!({"request": "StreamerzEntityForm", "kind": kind, "id": format!("{}:form", self.route)}));
+            send(
+                json!({"request": "StreamerzEntityForm", "kind": kind, "itemId": button["itemId"], "id": format!("{}:form", self.route)}),
+            );
         } else {
             if let Some(text) = button["copy"].as_str() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
@@ -354,6 +367,13 @@ impl Sections {
 
     /// Returns whether the page should read the core again.
     pub fn apply(&mut self, operation: &str, value: Value, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(ticket) = operation.strip_prefix("make:") {
+            return self.maker_answer(ticket, value, window, cx);
+        }
+        if let Some(ticket) = operation.strip_prefix("camera:") {
+            self.camera_answer(ticket, value, cx);
+            return false;
+        }
         if let Some(ticket) = operation.strip_prefix("studio-frame:") {
             self.studio_frame(ticket, value, window, cx);
             return false;
@@ -833,7 +853,13 @@ impl Sections {
         self.section_menu(frame, id, section, cx)
     }
 
-    fn section_menu(&self, frame: Stateful<Div>, id: &str, section: &Value, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn section_menu(
+        &self,
+        frame: Stateful<Div>,
+        id: &str,
+        section: &Value,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut items = section["buttons"].as_array().cloned().unwrap_or_default();
         items.extend(section["menu"].as_array().into_iter().flatten().cloned());
         if items.is_empty() {
@@ -880,11 +906,12 @@ impl Sections {
         let workspace = self.model["tabs"].is_object();
         let fold = !roomy && self.compact && !workspace;
         let buttons = |list: &[Value], cx: &mut Context<Self>| {
-            // Never wider than its place: buttons that don't fit on one line go on the next, at the right.
+            // Never wider than its place: buttons that don't fit on one line go on the next, at the right
+            // (at the left with `"start"`).
             let mut line = div()
                 .flex()
                 .flex_wrap()
-                .justify_end()
+                .when(control["start"] != true, |line| line.justify_end())
                 .gap_2()
                 .flex_shrink_0()
                 .max_w_full()
@@ -921,7 +948,13 @@ impl Sections {
                 })
                 .when(compact, |button| button.flex_1())
                 .map(|button| {
-                    super::body::with_body(button, spec["icon"].as_str(), (!icon_only).then(|| label.clone()), cx)
+                    super::body::filled(
+                        button,
+                        spec["icon"].as_str(),
+                        (!icon_only).then(|| label.clone()),
+                        spec["primary"] == true,
+                        cx,
+                    )
                 })
                 .when(icon_only, |button| button.tooltip(label.clone()))
                 .when(spec["primary"] == true, |b| b.primary())
@@ -974,7 +1007,8 @@ impl Sections {
                                 Select::new(select)
                                     .small()
                                     .icon(Icon::empty().path("icons/chevrons-up-down.svg").size(px(16.)))
-                                    .h(px(CONTROL_HEIGHT)),
+                                    .h(px(CONTROL_HEIGHT))
+                                    .accessibility_label(row["label"].as_str().unwrap_or_default().to_owned()),
                             ),
                     );
                 }
@@ -1294,10 +1328,15 @@ impl Render for Sections {
         if self.model["studio"].is_object() {
             return self.render_studio(window, cx);
         }
+        if self.making() {
+            return self.render_maker(window, cx);
+        }
         // Settings is laid out roomier than the other pages.
         let roomy = matches!(self.domain.as_str(), "settings" | "addons");
         let mut parts: Vec<(Part, AnyElement)> = Vec::new();
-        let mut sections = self.model["sections"].as_array().cloned().unwrap_or_default();
+        let model = self.model.clone();
+        let mut sections = model["sections"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut found = Vec::new();
         if let Some(search) = self.search.as_ref().filter(|_| self.model["coreSearch"] != true) {
             parts.push((
                 Part::Toolbar,
@@ -1310,7 +1349,8 @@ impl Render for Sections {
             ));
             let query = search.read(cx).value().trim().to_lowercase();
             if !query.is_empty() {
-                for section in &mut sections {
+                found.extend_from_slice(sections);
+                for section in &mut found {
                     let title_matches = section["title"]
                         .as_str()
                         .is_some_and(|title| title.to_lowercase().contains(&query));
@@ -1326,7 +1366,8 @@ impl Render for Sections {
                         }
                     }
                 }
-                sections.retain(|section| section["rows"].as_array().is_some_and(|rows| !rows.is_empty()));
+                found.retain(|section| section["rows"].as_array().is_some_and(|rows| !rows.is_empty()));
+                sections = &found;
                 if sections.is_empty() {
                     let msg = crate::i18n::tr("lists.no_matches");
                     parts.push((
@@ -1384,6 +1425,9 @@ impl Render for Sections {
             grid.into_any_element()
         };
         for (section_index, section) in sections.iter().enumerate() {
+            if section["mirror"].is_object() {
+                continue;
+            }
             if matches!(
                 section["kind"].as_str(),
                 Some("connection" | "identity" | "channel" | "service" | "heading" | "endpoints" | "empty" | "banner")
@@ -1546,6 +1590,14 @@ impl Render for Sections {
                 }
                 block = block.child(heading);
                 (placed, after_heading) = (true, true);
+            }
+            if let Some(tiles) = section["tiles"].as_array() {
+                block = stack(
+                    block,
+                    if placed { SPACE_SM } else { 0. },
+                    self.tiles(tiles, section_index, cx),
+                );
+                (placed, after_heading) = (true, false);
             }
             // A flow section lays its inputs side by side on one line, each with its label.
             let flow = section["flow"] == true;
@@ -1988,7 +2040,17 @@ impl Render for Sections {
             .id(SharedString::from(format!("sections-{}", self.domain)))
             .flex()
             .flex_col()
-            .w_full();
+            .w_full()
+            .when(
+                self.domain == "faces" && self.model["sections"][0]["mirror"].is_object(),
+                |page| {
+                    page.on_drop(cx.listener(|page, paths: &ExternalPaths, window, cx| {
+                        if let Some(path) = paths.paths().first() {
+                            page.take_file(path, window, cx);
+                        }
+                    }))
+                },
+            );
         let mut before = None;
         for (part, el) in parts {
             let gap = before.map_or(0., |before| gap_above(before, part));

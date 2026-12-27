@@ -3,7 +3,7 @@
 //! Nothing is kept between reads: each read derives its records from the config and what the
 //! connections already reported (no request, refresh or discovery), ranks them and drops them.
 //! Only the ids of the last picks stay, in the window's state.
-use crate::engine::Engine;
+use crate::engine::{platform_name, Engine};
 use crate::i18n::{tr, trf};
 use serde_json::{json, Value};
 use std::rc::Rc;
@@ -164,15 +164,6 @@ pub fn records(engine: &Rc<Engine>, query: &str) -> Vec<Record> {
         ));
     }
     out
-}
-
-fn platform_name(platform: &str) -> &'static str {
-    match platform {
-        "twitch" => "Twitch",
-        "youtube" => "YouTube",
-        "kick" => "Kick",
-        _ => "TikTok",
-    }
 }
 
 /// Scenes, sources and audio inputs OBS already reported. Only usable while it is connected.

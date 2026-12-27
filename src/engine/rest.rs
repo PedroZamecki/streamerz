@@ -262,7 +262,7 @@ impl Engine {
         crate::core::moderation_rules::check(self, chat);
         // Keep a snapshot of matching commands only. Ordinary messages must not clone every
         // command and all of its fields; release the config borrow before any command can edit it.
-        let cmds: Vec<Obj> = {
+        let cmds: Vec<(Obj, _)> = {
             let cfg = self.cfg.borrow();
             cfg.commands
                 .iter()
@@ -277,18 +277,13 @@ impl Engine {
                     {
                         return None;
                     }
-                    commands::matches(c, &chat.text).map(|_| c.clone())
+                    commands::matches(c, &chat.text).map(|matched| (c.clone(), matched))
                 })
                 .collect()
         };
         let mut ran = 0;
-        for c in &cmds {
-            // Keep captures for only the command being executed, rather than accumulating them
-            // across every matching command. The second match trades a little CPU for bounded scratch data.
-            let Some((alias, raw, matched)) = commands::matches(c, &chat.text) else {
-                continue;
-            };
-
+        for (c, (alias, raw, matched)) in cmds {
+            let c = &c;
             if !commands::permitted(c, chat, &|g| self.user_in_group(g, &chat.platform, &chat.user_id)) {
                 continue;
             }
@@ -330,6 +325,10 @@ impl Engine {
                 let mut st = self.st.borrow_mut();
                 for (k, secs) in [(&id, n(c, "globalCooldown")), (&user_key, n(c, "userCooldown"))] {
                     if secs > 0.0 {
+                        // Instead of growing, it first forgets the ones that are over.
+                        if st.cooldowns.len() == st.cooldowns.capacity() {
+                            st.cooldowns.retain(|_, until| *until > now);
+                        }
                         st.cooldowns.insert(k.clone(), now + seconds(secs));
                     }
                 }
@@ -346,7 +345,7 @@ impl Engine {
             };
             commands::input_args(&raw, &words, &mut args);
             args.extend(matched);
-            self.emit("Command", "Triggered", || Value::Object(args.clone()));
+            self.emit("Command", "Triggered", || &args);
             ran += self.fire(T_COMMAND, "Command Triggered", "Core/Commands", "command", &args, |t| {
                 s(t, "commandId") == id
             });
@@ -542,7 +541,7 @@ impl Engine {
         };
         if persisted {
             let mut v = 0;
-            self.change(|c| v = bump(&mut c.counters));
+            self.change_values(|c| v = bump(&mut c.counters));
             v
         } else {
             bump(&mut self.st.borrow_mut().counters)
@@ -2493,7 +2492,7 @@ impl Engine {
                 let v = self.expand(ctx, s(o, "value")).trim().parse::<i64>();
                 ctx.args.insert("setResult".into(), v.is_ok().into());
                 if let Ok(v) = v {
-                    self.change(|c| drop(c.counters.insert("twitch:subCounter".into(), v.into())));
+                    self.change_values(|c| drop(c.counters.insert("twitch:subCounter".into(), v.into())));
                 }
             }
             // User groups from each platform: Add (553, 4005, 35020), Remove (554, 4006, 35021),
@@ -3904,10 +3903,12 @@ impl Engine {
                     p if p.is_empty() => "obsRaw".to_string(),
                     p => p,
                 };
-                let obs = self.obs_start();
-                if let Ok(res) = obs.send_request(conn_ref, &req_type, payload).await {
-                    if b(o, "resultsToArgs", true) {
-                        flatten(&prefix, &res, &mut ctx.args);
+                if !crate::core::face::try_on::private(&req_type, &payload) {
+                    let obs = self.obs_start();
+                    if let Ok(res) = obs.send_request(conn_ref, &req_type, payload).await {
+                        if b(o, "resultsToArgs", true) {
+                            flatten(&prefix, &res, &mut ctx.args);
+                        }
                     }
                 }
             }
@@ -6127,6 +6128,16 @@ mod tests {
                 .unwrap()
                 .clone()];
         });
+        let want = [
+            "T hello !hi [there friend] there 1 1 ana",
+            "T cooldown 100",
+            "T hello !hey []  2 2 ana",
+            "T list !hey, !hi",
+            "T state False",
+            "T cleared Regulars",
+            "T run 3 first 1",
+            "T tick tock 1",
+        ];
         let out = run(async move {
             let viewer = |text: &str| Chat {
                 platform: "twitch".into(),
@@ -6147,22 +6158,38 @@ mod tests {
                 1
             );
             assert_eq!(e.chat(&viewer("!hiya")), 0);
+            // Those whose cooldown is over are forgotten before more room is made.
+            let over = Instant::now();
+            for i in 0..1000 {
+                e.st.borrow_mut().cooldowns.insert(format!("gone:{i}"), over);
+            }
+            e.cfg
+                .send_modify(|c| drop(c.commands[0].insert("userCooldown".into(), 100.into())));
+            for i in 0..1000 {
+                let mut someone = viewer("!hey");
+                (someone.broadcaster, someone.user_id) = (true, i.to_string());
+                assert_eq!(e.chat(&someone), 1);
+            }
+            let kept = e.st.borrow().cooldowns.keys().filter(|k| k.starts_with("c1:")).count();
+            assert_eq!((kept, e.st.borrow().cooldowns.len()), (1000, 1001));
+            e.cfg
+                .send_modify(|c| drop(c.commands[0].insert("userCooldown".into(), 0.into())));
             e.timers();
             e.queue("a5", Obj::new());
-            tokio::time::sleep(Duration::from_millis(1300)).await;
+            // The timer takes a second and the program is a real one: on a busy computer, longer.
+            let logged = || {
+                crate::CAPTURE.with_borrow(|lines| {
+                    let lines = lines.as_deref().unwrap_or_default();
+                    want.iter().all(|w| lines.iter().any(|line| line == w))
+                })
+            };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !logged() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             assert!(e.cfg.borrow().groups[0]["userIds"].as_array().unwrap().is_empty());
             assert!(!b(&e.cfg.borrow().timers[0], "enabled", true));
         });
-        let want = [
-            "T hello !hi [there friend] there 1 1 ana",
-            "T cooldown 100",
-            "T hello !hey []  2 2 ana",
-            "T list !hey, !hi",
-            "T state False",
-            "T cleared Regulars",
-            "T run 3 first 1",
-            "T tick tock 1",
-        ];
         for w in want {
             assert!(out.iter().any(|x| x == w), "{w} missing: {out:?}");
         }

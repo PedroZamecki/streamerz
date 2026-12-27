@@ -508,7 +508,7 @@ impl Engine {
                         .map(|a| a.id.clone())
                 };
                 match found {
-                    Some(a) => drop(self.queue(&a, args)),
+                    Some(a) => drop(self.start_action(&a, args, None)),
                     None => crate::error(format!("Plugin {id}: no action {}", s("action"))),
                 }
             }

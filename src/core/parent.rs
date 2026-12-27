@@ -126,6 +126,7 @@ pub async fn run(
             tokio::time::sleep(std::time::Duration::from_secs(8)).await;
             // Not if the window was opened meanwhile.
             if !crate::host::attached() {
+                crate::trim_memory();
                 crate::release_code_pages();
             }
         });
@@ -170,6 +171,7 @@ pub async fn run(
                         to_front(&changes);
                         if renderer.is_none() { recovery.reset(); renderer = open(engine.clone(), changes.clone(), requests_tx.clone(), None); }
                     }
+                    Some(Message::FloatingChat(lock)) => super::floating::toggle(&engine,lock),
                     Some(Message::SoftwareRender) => {
                         let on = !engine.config().software_render;
                         if let Err(error) = super::sections::set(&engine, "settings", "software_render", &serde_json::json!(on)) {

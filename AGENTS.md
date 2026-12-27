@@ -1,25 +1,23 @@
 # Streamerz project rules
 
-- The window is GPUI. Keep application rules in the toolkit-independent core and expose every core
-  operation through MCP.
-
 - Commits: conventional commits, one line, max 72 chars: `type(scope)?: subject`.
   Scope is optional. No body, no footer, no `Co-Authored-By` or other trailers. Enforced by
   commitlint (`.githooks/commit-msg`, `commitlint.config.mjs`) and in CI.
 - `main` is protected: no direct pushes. Work on a branch, open a pull request; it's merged with a merge
   commit, NEVER squashed or rebased: the history of every commit is kept, so each commit follows the commit
   rule. No approvals required.
-- Work goes in versions: one branch and one PR per version, never stacked. A version holds every feature,
-  fix and refactor the user asks for while it's open (PLAN.md phases included: tick them as they're done).
-  Keep asking the user what else goes in; close it only when they say so, and at the end of every version
-  ask: "Now is a great time to finish, want to release a new version on GitHub?". Merging the PR is the
-  release.
+- Work goes in versions: one branch and one PR per version, never stacked, named for the version
+  (`release/1.1.0`). A version holds every feature, fix and refactor the user asks for while it's open
+  (PLAN.md phases included: tick them as they're done). Keep asking the user what else goes in, and before
+  opening the PR ask whether the version is complete. Then open the PR, wait for its CI, check it and fix
+  what fails (pushing again only for those fixes). At the end of every version ask: "Now is a great time
+  to finish, want to release a new version on GitHub?". Merging the PR is the release.
 - Test it here, by hand, before closing a version: CI runs only when the version's PR is pushed.
 - Save GitHub Actions usage: before any push, run every applicable CI/CD check locally, including
-  formatting, lint, tests, scenarios, locales, secrets, workflow validation and release packaging.
-  Record the commands and results in `docs/TESTING.md`. Report unavailable platform, signing, store
-  and GitHub-only checks explicitly; never call an untested check passed. Fix local failures before
-  pushing. Use `python3 -P dev/check.py` for the shared local checks.
+  formatting, lint, tests, scenarios, locales, secrets, workflow validation and release packaging
+  (`python3 -P dev/check.py` runs the shared ones). Record the commands and results in `docs/TESTING.md`.
+  Report unavailable platform, signing, store and GitHub-only checks explicitly; never call an untested
+  check passed. Fix local failures before pushing.
 - Branch names (suggested, not enforced): `type/short-description`, e.g. `feat/twitch-chat`,
   `fix/obs-reconnect`, using the same types as commits.
 - Before committing, `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` must pass
@@ -46,7 +44,8 @@
   faster, do it; never add a dependency, thread, timer or poll when the OS or existing code covers it.
   Budget: hidden window with Twitch + OBS connected under 25 MB RSS and ~0% idle CPU. Measure hidden RSS
   and idle CPU before and after every version and put the numbers in the PR description.
-- Integrations are opt-in: off by default, and a disabled one opens no socket, timer or task.
+- Integrations are opt-in: with no login or channel set, one opens no socket, timer or task. Once set up, it
+  connects at start by itself (Advanced has the switch to turn that off), and a disabled one opens nothing.
 - Windows-only code can be type-checked locally before pushing (official rustc with the Windows std,
   e.g. installed to /tmp/rt): `RUSTC=/tmp/rt/bin/rustc cargo check --features dev-ui
   --target x86_64-pc-windows-msvc --target-dir /tmp/wincheck`, or `cargo xwin check --features dev-ui
@@ -62,7 +61,29 @@
 - Never commit secrets or user data: OAuth tokens, Kick client secret, passwords and anything read from
   the real Streamer.bot's `data/` live only in `streamerz.json` (gitignored) or stay outside the repo.
 
+## Recovery
+
+Everything recovers by itself. `docs/RECOVERY.md` has the rules, and a table of every part with what can go wrong and
+how it comes back. For every feature, fix and review:
+
+- Ask what happens when it drops halfway, never answers, is refused, starts offline, the disk is full, the
+  computer sleeps, or Streamerz crashes right there. The answer is part of the change, not a later fix.
+- A failure that passes is tried again with growing waits (`http::reconnect_delay`), told once, and its error goes
+  away by itself. One that needs a person says what to do, once, and isn't tried in a loop. Nothing gives up silently.
+- Every wait on something outside has a time limit, and every open connection notices when the other side is gone.
+- What a person would miss is on disk before it matters (`fileio::replace`, `saver::Saver`) and survives a crash. A
+  damaged file is kept aside, never written over.
+- Never repeat an action whose answer was lost without checking whether it happened.
+- Waiting costs nothing: listen for a word from the system or the other side before adding a timer.
+- Use the shared parts: `http::ws_connect`, `http::request_patiently`, `listen::until_bound`, `listen::accept`,
+  `fswatch::follow`. `core/boundary.rs` fails the tests on code that goes around them.
+- Each way of failing gets a test that breaks it and sees it recover, and each new part a line in the table. Run
+  `dev/crash.py` on the release build before closing a version.
+
 ## Writing and UI
+
+- A visible change is done only after you run its journey, look at and judge the pictures,
+  and show the changed parts to the user (see docs/JOURNEYS.md).
 
 - Follow `docs/UI.md` for every UI change. Treat its page, list, form, dialog and verification patterns as
   required; update the pattern alongside an approved change to the design.
@@ -85,15 +106,16 @@
   already set, fill in what's known, move on when a step is done). What lives in another program (a
   browser's extensions) is changed only after the user agrees, with everything it will do explained, and
   the steps only the user can take are shown and ticked off. See "Set it up for the user" in `docs/UI.md`.
-- - Raw JSON is for power users: show values as forms or tables, with JSON one button away.
+- Raw JSON is for power users: show values as forms or tables, with JSON one button away.
 - Dates and times on screen go through `fmt::shown_date`, `shown_time`, `shown_iso` or `shown_clock`
   (the user's pick in Settings, else the system's). Never format a date by hand for display.
 - Check every UI change on the hidden display (`DISPLAY=:99`) with a screenshot, narrow and wide. Use the
   MCP `ui` tool (dev mode): `shot` saves the app's own window as a PNG (no desktop screenshot, no blind
   coordinates), `find TEXT` says where to click. Run the dev instance only with `env -u WAYLAND_DISPLAY
-  DISPLAY=:99`, and kill it by pid (`pkill -x Streamerz`). `DISPLAY=:99 python3 -P dev/ui-smoke.py` (after
+  DISPLAY=:99`, and kill it by its pid (`kill <pid>`; never `pkill -x Streamerz`, which also closes the real instance). `DISPLAY=:99 python3 -P dev/ui-smoke.py` (after
   `cargo build --profile fast --features dev-ui`) starts it, visits every page, right-clicks, opens the user
-  card and fails on a crash report or a missing screenshot: run it before closing a version. Every bug fixed gets a test (a unit test where it can be, else a step in the smoke).
+  card and fails on a crash report, a missing screenshot or anything cut off: run it before closing a version,
+  and again with `--locale pt_BR` (the longest words). Every bug fixed gets a test (a unit test where it can be, else a step in the smoke).
 
 ## Code
 
@@ -101,5 +123,6 @@
   `edit.rs`.
 - Descriptions and names of trigger and sub-action types come from `types.rs`; check a code against it
   before writing anything keyed by it.
-- New features that can be driven should be reachable from the MCP server (`mcp.rs`), so an assistant can
-  build and test them: add a tool or a WebSocket request, with a test.
+- Every core operation is exposed through MCP. New features that can be driven should be reachable from the
+  MCP server (`mcp.rs`), so an assistant can build and test them: add a tool or a WebSocket request, with
+  a test.

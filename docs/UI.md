@@ -131,6 +131,7 @@ new that others could use, add it to the right module (or a new one) first, then
 | A form | `form.rs` (schema fields, placeholders, Browse, secrets with an eye), validated by the core | fields placed by hand, checks in the window |
 | Picking one item of a tree with its description | `picker.rs` (`Picker`) | a list with a separate description |
 | Picking one item by its picture | `gallery.rs` (`Gallery`) | a dropdown of names |
+| Things turned on and off by their picture on a page (face filters) | `tiles` in a section (`controls/tiles.rs`: real buttons with the picture over the name, `on` for the ones in use, a right-click menu) | cards or a grid drawn by hand |
 | A dialog | `dialog.rs` (`shell`, `body`, `footer`: header, body, buttons in the footer) | a window of its own |
 | A message or a question from the core | `prompt.rs` (`Prompt`), asked through `src/core/prompts.rs` | a dialog the window owns |
 | Why something is empty or can't be done | `notice::info`; a validation error inside a form or dialog: `notice::error` | a coloured label |
@@ -672,6 +673,32 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
 - **Add-ons** (`core/addons.rs`): every download in one sections page. A row says its state; one on its way has a
   bar and Cancel, one that failed says why and has Try again. Anything new that Streamerz downloads goes here.
 
+## Face filters (1.17.0)
+
+Automation has **Face filters**, a page of sections from `src/core/face_page.rs`. From the top: the preview, pinned, in
+the same room whether it is on or off, so the looks below never move from under the pointer; which camera, when there
+is more than one; what is on now, each with Adjust and Take off; the gallery, one section of tiles for each group, with
+your own first (Make your own is beside the page's title); then the camera's settings and what they cost. While OBS,
+the camera or the add-on is missing, that comes first and there is no preview. The tiles show a mannequin. The accent
+border marks what is on stream.
+A press previews the look privately. Only Use on stream (also in a look's right-click menu) puts it on the camera for
+viewers. The preview is off by default. Stop preview, leaving the page or hiding the window releases the picture. Options
+are a form of sliders with the usual value in the middle. Without the add-on, a press on a look offers to install it.
+
+**Camera speed** says in a sentence how the camera does, and shows only the buttons that help: Check, Catch up when it is or
+may be behind, Keep full speed when the driver slows it down in the dark. What changes the camera itself asks first.
+**Advanced** is one row: what is chosen in a few words, and Adjust, which opens the form (longest delay, smoothing, loose
+parts that swing, the microphone that waits, keep the camera quick by itself). The usual needs none of it.
+
+**Make your own** (`src/core/face_editor.rs`, `frontend/src/controls/stream/maker.rs`) takes the whole page, with Back above
+its title as in the overlay editor. A new look asks one thing: open a file, or start from a shape or any look. Then the
+look is at the left, on a mannequin or on My camera, and its settings at the right, made from the look itself: place
+and size first, its own settings (`variables`) next, each piece closed below. Dragging on the head moves it and the
+sliders follow. A file is seated by itself, so the first thing a person sees is right and Save is the next press. Save
+goes back to the gallery, Save and use on stream does both. Leaving with something unsaved asks. A `.streamerz` look asks first, saying what it
+holds, and opens as one being made. Add, Another file and
+Edit JSON are at the title. At a narrow size the head is above the settings, and a file can be dropped anywhere.
+
 ## Check before finishing
 
 - Reuse the shared helpers before adding a new control or pattern. If a reusable helper is missing, extend
@@ -688,7 +715,10 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   partly inside its clip); run it in Portuguese too (`--locale pt_BR`), whose words are the longest.
 - Show failures as a `StreamerzError` (`docs/ERRORS.md`): a title, what happened and what to try, never a
   bare string. What a page's action failed with is a red notification (`controls::notice::raise`); it never
-  pushes the page down with a card. Only a form or dialog keeps its error inline (`notice::error`), next to
+  pushes the page down with a card. What a person typed is never "Unexpected error": a refused save says which field and
+  what to enter (`"Address: Enter the address of a page, like https://example.com."`), and a form shows it at that field.
+  A form or question about a floating window keeps a `form::Preview`, which moves that window out of its way.
+  Only a form or dialog keeps its error inline (`notice::error`), next to
   what was typed.
 - Exercise the main task, cancellation and validation by hand. Add a regression test for each bug fixed,
   or a smoke step when a unit test is not suitable. Run `dev/ui-smoke.py` before closing the version.

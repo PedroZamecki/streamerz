@@ -320,3 +320,49 @@ form on the current sections page, allowing offline layout checks without connec
 - `kick_follows` adds `test_relay` and `forget_relay_secret` for the Custom VPS relay, and `core_action`
   on domain `integrations` exposes `streamlabs.test_alert`, `streamlabs.test_result`,
   `streamlabs.recent_activity` and `streamelements.loyalty_lookup`.
+
+## Floating chat
+
+Call `floating_chat` (request `StreamerzFloatingChat`) with no arguments to read the settings.
+`window` is null while closed or starting. Once ready it reports the backend and available screens.
+The operations `show`, `hide`, `lock`, `unlock` and `center` take no other arguments.
+`shot` returns the chat surface alone as a transparent PNG, including while locked.
+It never reads the desktop. For example, to place chat on the first screen, send
+`{"op":"move","settings":{"screen":"","x":24,"y":80,"width":360,"height":420}}`.
+
+`set` and `move` accept a partial `settings` object. A rejected change leaves the old settings intact.
+
+| Keys | Values |
+| --- | --- |
+| enabled, locked, newestFirst, events, badges, avatars, timestamps | booleans |
+| twitch, youtube, kick, tiktok, hideCommands, hideBots | booleans |
+| hidden | names separated by commas |
+| screen, x, y | screen name, offsets from its top left. Both offsets at 65535 center the window |
+| width, height | 160 to 1600 and 80 to 1600 |
+| opacity, textSize, seconds | 0 to 100, 10 to 40 and 1 to 300 |
+| look | default, compact or bubble |
+| keyCode, modifierMask | same codes as Hotkeys. The key is 120 (F9) unless set. Zero turns off the lock shortcut |
+| content, url, overlay, text | what a window of your own shows (chat, events, text, web or overlay), and which |
+| transparent, onlyMessages, channelChat, muted | booleans for a page: no backdrop, only the messages of a known chat while locked, the chat of a channel's address, no sound |
+| zoom, reloadSeconds, css, script | 25 to 400, 0 to 86400 (0 is never), your own look and code for a page |
+| excludeCapture | boolean, available when `canExcludeCapture` is true on Windows |
+
+## Face filters
+
+`obs_face` does everything the Face filters page does, on the OBS of this computer. See [Face filters](FACE-FILTERS.md).
+
+| op | what it does |
+| --- | --- |
+| `gallery` | The looks (id, name, group, whether they take a colour), your own ones and the places. With `look`, a picture of it. Needs no OBS. |
+| `list` | The cameras and image sources in OBS, and whether the add-on is `ready`, `missing` or waits for a `restart`. |
+| `guide`, `write`, `read`, `check`, `render`, `use` | [Looks of your own](FACE-LOOKS.md): the format, keep one with its file, read it back, check it, see it on a mannequin, put it on stream. `write` with `fit` seats a `.glb` or picture as a person has it. |
+| `try` | Changes the look in the private preview, when the streamer turned that on. Gives its name, never a picture. |
+| `install` | Asks in the window, then puts the add-on in place. The caller can't answer for the person or choose the file. |
+| `status` | What is on a camera, the faces seen, and the cost. With `quality` (`automatic`, `fastest`, `lightest`, `glued`) it changes how a face is followed, also with `set` and `add`. |
+| `set`, `add` | Puts looks on: in place of all others, or besides them. `look` (or several with commas), `file` or `picture` with its options, or `layers`. `seconds` makes it go by itself. |
+| `remove`, `next`, `off` | Takes one off by its `key` or `look`, goes on to the next one (of a `group`), takes all off. |
+| `picture` | Any of these on a mannequin, with `turn`, `tilt` and an expression (`doing`). Look at it before putting something on. |
+| `art`, `save_look`, `delete_look` | The text a look is made of, and [looks of your own](FACE-LOOKS.md). |
+
+Pictures are always of a mannequin: no answer has a picture, a point or a score of a real face. When an answer is lost,
+ask for `status` before asking again, as `next` would go on twice.

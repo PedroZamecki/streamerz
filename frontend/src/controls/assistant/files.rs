@@ -88,7 +88,10 @@ fn size_text(bytes: u64) -> String {
     match bytes {
         0..=1023 => format!("{bytes} B"),
         1024..=1_048_575 => format!("{} KB", bytes / 1024),
-        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.),
+        _ => format!(
+            "{} MB",
+            streamerz_common::fmt::shown_decimal(bytes as f64 / 1_048_576., 1)
+        ),
     }
 }
 

@@ -117,6 +117,7 @@ struct Meter {
 pub(super) struct Levels {
     memory: Memory,
     meters: Vec<Meter>,
+    raw: Vec<u8>,
     want: u64,
     beat: (u64, Instant),
     read: Instant,
@@ -148,10 +149,12 @@ impl Levels {
                 shown: [0; 4],
             })
             .collect();
+        let raw = vec![0; meters.len() * METER];
         let magic = memory.read(0, &mut head) && head[..4] == LEVELS.to_ne_bytes();
         (magic && head[4..] == (meters.len() as u32).to_ne_bytes()).then_some(Self {
             memory,
             meters,
+            raw,
             want: 0,
             beat: (0, now),
             read: now,
@@ -167,10 +170,9 @@ impl Levels {
         self.read = now;
         self.want += 1;
         let mut beat = [0; 8];
-        let mut all = vec![0; self.meters.len() * METER];
         if !self.memory.write(WANT, self.want)
             || !self.memory.read(SEQ, &mut beat)
-            || !self.memory.read(PIXELS as u64, &mut all)
+            || !self.memory.read(PIXELS as u64, &mut self.raw)
         {
             return None;
         }
@@ -180,7 +182,8 @@ impl Levels {
         } else if now - self.beat.1 > GONE {
             return None;
         }
-        let word = |at: usize| [all[at], all[at + 1], all[at + 2], all[at + 3]];
+        let raw = &self.raw;
+        let word = |at: usize| [raw[at], raw[at + 1], raw[at + 2], raw[at + 3]];
         let changed = self.meters.iter_mut().enumerate().filter_map(|(i, meter)| {
             let seq = u32::from_ne_bytes(word(i * METER));
             if seq != meter.seq {
@@ -332,6 +335,7 @@ pub(super) enum Lost {
 /// One canvas's view.
 pub(super) struct Feed {
     memory: Memory,
+    private: bool,
     textures: Option<Textures>,
     /// The image the copied pictures go in.
     copied: Option<Arc<RenderImage>>,
@@ -350,11 +354,30 @@ pub(super) struct Feed {
 
 impl Feed {
     pub fn open(v: &Value, #[cfg(target_os = "linux")] door: Option<&Door>) -> Option<Self> {
+        Self::open_for(
+            v,
+            false,
+            #[cfg(target_os = "linux")]
+            door,
+        )
+    }
+
+    pub(super) fn camera(v: &Value) -> Option<Self> {
+        Self::open_for(
+            v,
+            true,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    fn open_for(v: &Value, private: bool, #[cfg(target_os = "linux")] door: Option<&Door>) -> Option<Self> {
         let shared = &v["shared"];
         let name = text(&shared["name"]);
         let own = name
-            .strip_prefix("/streamerz-view-")
-            .or_else(|| name.strip_prefix("Local\\streamerz-view-"))?;
+            .strip_prefix("/streamerz-")
+            .or_else(|| name.strip_prefix("Local\\streamerz-"))?
+            .strip_prefix(if private { "face-" } else { "view-" })?;
         if !own.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
@@ -377,6 +400,7 @@ impl Feed {
         }
         let mut feed = Self {
             memory,
+            private,
             textures,
             copied: None,
             width,
@@ -391,6 +415,13 @@ impl Feed {
         };
         feed.ask();
         Some(feed)
+    }
+
+    pub(super) fn revision(&self) -> Option<u64> {
+        let mut bytes = [0; 8];
+        self.memory
+            .read(40 + 8 * (self.seen % 2), &mut bytes)
+            .then(|| u64::from_ne_bytes(bytes))
     }
 
     fn ask(&mut self) {
@@ -412,7 +443,7 @@ impl Feed {
     }
 
     /// How long until it is looked at again. Nobody sees its pictures: not often.
-    fn pace(&self) -> Duration {
+    pub(super) fn pace(&self) -> Duration {
         if self.owed && self.at.elapsed() > SILENT {
             HIDDEN
         } else {
@@ -435,6 +466,12 @@ impl Feed {
 
     /// The newest picture, unless it is the one shown (`last`), and asks for the next.
     pub fn next(&mut self, last: Option<&RenderImage>) -> Result<Option<Next>, Lost> {
+        if self.private {
+            let mut closed = [0; 8];
+            if !self.memory.read(32, &mut closed) || closed != [0; 8] || self.at.elapsed() > SILENT {
+                return Err(Lost::Gone);
+            }
+        }
         let mut seq = self.seq().ok_or(Lost::Gone)?;
         if self.owed {
             self.ask_when_free();
@@ -496,6 +533,14 @@ impl Feed {
     }
 }
 
+impl Drop for Feed {
+    fn drop(&mut self) {
+        if self.private {
+            self.memory.write(32, 1);
+        }
+    }
+}
+
 impl Sections {
     /// Starts showing a view the core opened. False when its memory can't be read here.
     pub(super) fn follow_feed(&mut self, cid: &str, v: &Value, cx: &mut Context<Self>) -> bool {
@@ -521,7 +566,7 @@ impl Sections {
     }
 
     /// One loop reads all there is, and ends with it.
-    fn start_reading(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_reading(&mut self, cx: &mut Context<Self>) {
         if !std::mem::replace(&mut self.studio.feeding, true) {
             cx.spawn(async move |this, cx| loop {
                 let every = this.update(cx, |p, cx| p.take_feeds(cx)).ok().flatten();
@@ -599,7 +644,15 @@ impl Sections {
             cx.notify();
         }
         let levels = self.studio.levels.as_ref().map(|_| TURN);
-        let every = self.studio.feeds.values().map(Feed::pace).chain(levels).min();
+        let camera = self.camera_frame(cx);
+        let every = self
+            .studio
+            .feeds
+            .values()
+            .map(Feed::pace)
+            .chain(levels)
+            .chain(camera)
+            .min();
         self.studio.feeding = every.is_some();
         every
     }

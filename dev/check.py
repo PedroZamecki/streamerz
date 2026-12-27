@@ -96,7 +96,8 @@ def plan(args, root, python):
     groups = {"rust": rust, "voice": voice, "scripts": scripts}
     if args.windows:
         groups["windows"] = [
-            ["cargo", "xwin", "check", "--locked", "--target", "x86_64-pc-windows-msvc", "--target-dir", "target/xwin"]
+            ["cargo", "xwin", "check", "--locked", "--workspace", "--tests", "--target", "x86_64-pc-windows-msvc",
+             "--target-dir", "target/xwin"]
         ]
     return {name: steps for name, steps in groups.items() if steps}
 

@@ -5,7 +5,7 @@
 //!   connected platform with `replyAll`;
 //! - `builtin`: `commands`, `command`, `so`, `uptime` or `title`, handled here.
 
-use super::{Ctx, Engine};
+use super::{platform_name, Ctx, Engine};
 use crate::commands::Chat;
 use crate::model::Obj;
 use serde_json::{json, Value};
@@ -19,15 +19,6 @@ pub const SOURCES: [(&str, u64); 4] = [
     ("tiktok", 4_194_304),
 ];
 const ALL: u64 = 1 | 1024 | 2_097_152 | 4_194_304;
-
-fn platform_name(p: &str) -> &'static str {
-    match p {
-        "twitch" => "Twitch",
-        "youtube" => "YouTube",
-        "kick" => "Kick",
-        _ => "TikTok",
-    }
-}
 
 /// A channel's address on a platform.
 fn channel_url(p: &str, user: &str) -> String {

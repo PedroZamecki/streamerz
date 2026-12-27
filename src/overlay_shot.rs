@@ -327,132 +327,184 @@ pub(crate) async fn devtools_address(profile: &std::path::Path) -> Result<String
     Err("the browser did not start".into())
 }
 
-async fn drive(profile: &std::path::Path, ask: &Ask, ready: impl FnOnce()) -> Result<Value, String> {
-    let address = devtools_address(profile).await?;
-    let (mut ws, _) = tokio_tungstenite::connect_async(address)
-        .await
-        .map_err(|e| format!("cannot talk to the browser: {e}"))?;
-    let mut next = 0u64;
-    let mut console: Vec<Value> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-    let mut loaded = false;
-    // What the page says arrives between the answers: kept as it comes.
-    let (page_url, script_lines) = (ask.url.clone(), ask.script_lines);
-    let mut note = |message: &Value, loaded: &mut bool| match message["method"].as_str().unwrap_or_default() {
-        "Runtime.consoleAPICalled" if console.len() < 50 => {
-            let p = &message["params"];
-            console.push(json!({"type": p["type"], "text": console_text(&p["args"])}));
-        }
-        "Runtime.exceptionThrown" if errors.len() < 50 => {
-            let d = &message["params"]["exceptionDetails"];
-            // What went wrong, without the browser's trail of addresses, and the line of the file.
-            let what = d["exception"]["description"]
-                .as_str()
-                .or(d["text"].as_str())
-                .unwrap_or("error")
-                .lines()
-                .next()
-                .unwrap_or("error");
-            let line = d["lineNumber"].as_u64().unwrap_or(0) + 1;
-            let own = d["url"].as_str().is_none_or(|url| url.is_empty() || url == page_url);
-            errors.push(if own {
-                format!("{what} (line {})", line.saturating_sub(script_lines).max(1))
-            } else {
-                let file = d["url"]
+type CdpWs = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Minimal Chrome DevTools Protocol client shared by screenshot, contact-sheet and canvas flows.
+struct DevTools {
+    ws: CdpWs,
+    next: u64,
+    session: String,
+    page_url: String,
+    script_lines: u64,
+    console: Vec<Value>,
+    errors: Vec<String>,
+    loaded: bool,
+}
+
+impl DevTools {
+    async fn connect(profile: &std::path::Path, page_url: String, script_lines: u64) -> Result<Self, String> {
+        let address = devtools_address(profile).await?;
+        let (ws, _) = tokio_tungstenite::connect_async(address)
+            .await
+            .map_err(|e| format!("cannot talk to the browser: {e}"))?;
+        let mut client = Self {
+            ws,
+            next: 0,
+            session: String::new(),
+            page_url,
+            script_lines,
+            console: Vec::new(),
+            errors: Vec::new(),
+            loaded: false,
+        };
+        let target = client
+            .call(false, "Target.createTarget", json!({"url": "about:blank"}))
+            .await?;
+        let attached = client
+            .call(
+                false,
+                "Target.attachToTarget",
+                json!({"targetId": target["targetId"], "flatten": true}),
+            )
+            .await?;
+        client.session = attached["sessionId"]
+            .as_str()
+            .ok_or("the browser opened no page")?
+            .to_owned();
+        Ok(client)
+    }
+
+    fn note(&mut self, message: &Value) {
+        match message["method"].as_str().unwrap_or_default() {
+            "Runtime.consoleAPICalled" if self.console.len() < 50 => {
+                let p = &message["params"];
+                self.console
+                    .push(json!({"type": p["type"], "text": console_text(&p["args"])}));
+            }
+            "Runtime.exceptionThrown" if self.errors.len() < 50 => {
+                let d = &message["params"]["exceptionDetails"];
+                // What went wrong, without the browser's trail of addresses, and the line of the file.
+                let what = d["exception"]["description"]
                     .as_str()
-                    .unwrap_or_default()
-                    .rsplit('/')
+                    .or(d["text"].as_str())
+                    .unwrap_or("error")
+                    .lines()
                     .next()
-                    .unwrap_or_default();
-                format!("{what} ({file}:{line})")
-            });
-        }
-        "Page.loadEventFired" => *loaded = true,
-        _ => {}
-    };
-    macro_rules! call {
-        ($session:expr, $method:expr, $params:expr) => {{
-            next += 1;
-            let mut request = json!({"id": next, "method": $method, "params": $params});
-            if let Some(session) = $session {
-                request["sessionId"] = Value::String(String::clone(session));
+                    .unwrap_or("error");
+                let line = d["lineNumber"].as_u64().unwrap_or(0) + 1;
+                let own = d["url"]
+                    .as_str()
+                    .is_none_or(|url| url.is_empty() || url == self.page_url);
+                self.errors.push(if own {
+                    format!("{what} (line {})", line.saturating_sub(self.script_lines).max(1))
+                } else {
+                    let file = d["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default();
+                    format!("{what} ({file}:{line})")
+                });
             }
-            ws.send(Message::text(request.to_string()))
-                .await
-                .map_err(|e| format!("the browser went away: {e}"))?;
-            loop {
-                let message = ws.next().await.ok_or("the browser went away")?;
-                let message = message.map_err(|e| format!("the browser went away: {e}"))?;
-                let Message::Text(text) = message else { continue };
-                let message: Value = serde_json::from_str(&text).unwrap_or_default();
-                if message["id"] == next {
-                    if let Some(error) = message["error"]["message"].as_str() {
-                        break Err(format!("{}: {error}", $method));
-                    }
-                    break Ok(message["result"].clone());
-                }
-                note(&message, &mut loaded);
-            }
-        }};
-    }
-    let none: Option<&String> = None;
-    let target = call!(none, "Target.createTarget", json!({"url": "about:blank"}))?;
-    let attached = call!(
-        none,
-        "Target.attachToTarget",
-        json!({"targetId": target["targetId"], "flatten": true})
-    )?;
-    let session = attached["sessionId"]
-        .as_str()
-        .ok_or("the browser opened no page")?
-        .to_owned();
-    let page = Some(&session);
-    call!(page, "Page.enable", json!({}))?;
-    call!(page, "Runtime.enable", json!({}))?;
-    call!(
-        page,
-        "Emulation.setDeviceMetricsOverride",
-        json!({"width": ask.width, "height": ask.height, "deviceScaleFactor": 1, "mobile": false})
-    )?;
-    call!(
-        page,
-        "Emulation.setDefaultBackgroundColorOverride",
-        json!({"color": backdrop(&ask.background)})
-    )?;
-    let went = call!(page, "Page.navigate", json!({"url": ask.url}))?;
-    if let Some(error) = went["errorText"].as_str().filter(|e| !e.is_empty()) {
-        return Err(format!("the page did not open: {error}"));
-    }
-    // Until the page has loaded, then a moment for it to connect to its feed; `ready` sends it the
-    // made-up events, and the wait lets it draw them.
-    let mut waits = vec![Duration::from_millis(600), Duration::from_millis(ask.wait_ms)];
-    let mut ready = Some(ready);
-    let started = tokio::time::Instant::now();
-    while !loaded && started.elapsed() < Duration::from_secs(20) {
-        match tokio::time::timeout(Duration::from_millis(250), ws.next()).await {
-            Ok(Some(Ok(Message::Text(text)))) => note(&serde_json::from_str(&text).unwrap_or_default(), &mut loaded),
-            Ok(None) | Ok(Some(Err(_))) => return Err("the browser went away".into()),
+            "Page.loadEventFired" => self.loaded = true,
             _ => {}
         }
     }
-    for wait in waits.drain(..) {
-        let until = tokio::time::Instant::now() + wait;
-        while let Ok(message) = tokio::time::timeout_at(until, ws.next()).await {
-            match message {
-                Some(Ok(Message::Text(text))) => note(&serde_json::from_str(&text).unwrap_or_default(), &mut loaded),
-                Some(Ok(_)) => {}
-                _ => return Err("the browser went away".into()),
+
+    async fn call(&mut self, page: bool, method: &str, params: Value) -> Result<Value, String> {
+        self.next += 1;
+        let id = self.next;
+        let mut request = json!({"id": id, "method": method, "params": params});
+        if page {
+            request["sessionId"] = Value::String(self.session.clone());
+        }
+        self.ws
+            .send(Message::text(request.to_string()))
+            .await
+            .map_err(|e| format!("the browser went away: {e}"))?;
+        loop {
+            let message = self.ws.next().await.ok_or("the browser went away")?;
+            let message = message.map_err(|e| format!("the browser went away: {e}"))?;
+            let Message::Text(text) = message else { continue };
+            let message: Value = serde_json::from_str(&text).unwrap_or_default();
+            if message["id"] == id {
+                if let Some(error) = message["error"]["message"].as_str() {
+                    return Err(format!("{method}: {error}"));
+                }
+                return Ok(message["result"].clone());
+            }
+            self.note(&message);
+        }
+    }
+
+    async fn open_page(&mut self, width: u32, height: u32, background: &str, url: &str) -> Result<(), String> {
+        self.call(true, "Page.enable", json!({})).await?;
+        self.call(true, "Runtime.enable", json!({})).await?;
+        self.call(
+            true,
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width": width, "height": height, "deviceScaleFactor": 1, "mobile": false}),
+        )
+        .await?;
+        self.call(
+            true,
+            "Emulation.setDefaultBackgroundColorOverride",
+            json!({"color": backdrop(background)}),
+        )
+        .await?;
+        let went = self.call(true, "Page.navigate", json!({"url": url})).await?;
+        if let Some(error) = went["errorText"].as_str().filter(|e| !e.is_empty()) {
+            return Err(format!("the page did not open: {error}"));
+        }
+        let started = tokio::time::Instant::now();
+        while !self.loaded && started.elapsed() < Duration::from_secs(20) {
+            match tokio::time::timeout(Duration::from_millis(250), self.ws.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => self.note(&serde_json::from_str(&text).unwrap_or_default()),
+                Ok(None) | Ok(Some(Err(_))) => return Err("the browser went away".into()),
+                _ => {}
             }
         }
+        Ok(())
+    }
+
+    async fn drain_for(&mut self, wait: Duration, fail_on_close: bool) -> Result<(), String> {
+        let until = tokio::time::Instant::now() + wait;
+        while let Ok(message) = tokio::time::timeout_at(until, self.ws.next()).await {
+            match message {
+                Some(Ok(Message::Text(text))) => self.note(&serde_json::from_str(&text).unwrap_or_default()),
+                Some(Ok(_)) => {}
+                _ if fail_on_close => return Err("the browser went away".into()),
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) {
+        let _ = self.call(false, "Browser.close", json!({})).await;
+    }
+}
+
+async fn drive(profile: &std::path::Path, ask: &Ask, ready: impl FnOnce()) -> Result<Value, String> {
+    let mut cdp = DevTools::connect(profile, ask.url.clone(), ask.script_lines).await?;
+    cdp.open_page(ask.width, ask.height, &ask.background, &ask.url).await?;
+    // Until the page has loaded, then a moment for it to connect to its feed; `ready` sends it the
+    // made-up events, and the wait lets it draw them.
+    let mut ready = Some(ready);
+    for wait in [Duration::from_millis(600), Duration::from_millis(ask.wait_ms)] {
+        cdp.drain_for(wait, true).await?;
         if let Some(ready) = ready.take() {
             ready();
         }
     }
-    let shot = call!(
-        page,
-        "Page.captureScreenshot",
-        json!({"format": "png", "captureBeyondViewport": false})
-    )?;
+    let shot = cdp
+        .call(
+            true,
+            "Page.captureScreenshot",
+            json!({"format": "png", "captureBeyondViewport": false}),
+        )
+        .await?;
     use base64::Engine as _;
     let png = base64::engine::general_purpose::STANDARD
         .decode(shot["data"].as_str().unwrap_or_default())
@@ -480,18 +532,22 @@ async fn drive(profile: &std::path::Path, ask: &Ask, ready: impl FnOnce()) -> Re
         let size = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
         let clip = json!({"x": 0, "y": 0, "width": ask.width, "height": ask.height, "scale": scale});
         let mut data = if scale < 1.0 {
-            call!(page, "Page.captureScreenshot", json!({"format": "png", "clip": clip}))?["data"].clone()
+            cdp.call(true, "Page.captureScreenshot", json!({"format": "png", "clip": clip}))
+                .await?["data"]
+                .clone()
         } else {
             shot["data"].clone()
         };
         let mut mime = "image/png";
         let see_through = backdrop(&ask.background)["a"] == 0;
         if data.as_str().map_or(0, str::len) > INLINE_BASE64 && !see_through {
-            data = call!(
-                page,
-                "Page.captureScreenshot",
-                json!({"format": "jpeg", "quality": 80, "clip": clip})
-            )?["data"]
+            data = cdp
+                .call(
+                    true,
+                    "Page.captureScreenshot",
+                    json!({"format": "jpeg", "quality": 80, "clip": clip}),
+                )
+                .await?["data"]
                 .clone();
             mime = "image/jpeg";
         }
@@ -499,9 +555,9 @@ async fn drive(profile: &std::path::Path, ask: &Ask, ready: impl FnOnce()) -> Re
             inline = json!({"data": data, "mimeType": mime, "width": size(ask.width), "height": size(ask.height)});
         }
     }
-    let _ = call!(none, "Browser.close", json!({}));
+    cdp.close().await;
     let mut out = json!({"path": path.display().to_string(), "width": ask.width, "height": ask.height, "bytes": png.len(),
-        "console": console, "errors": errors});
+        "console": cdp.console, "errors": cdp.errors});
     if !inline.is_null() {
         out["inlineImage"] = inline;
     }
@@ -616,114 +672,10 @@ pub async fn take_frames(ask: FramesAsk, ready: impl FnOnce()) -> Result<Value, 
 }
 
 async fn drive_frames(profile: &std::path::Path, ask: &FramesAsk, ready: impl FnOnce()) -> Result<Value, String> {
-    let address = devtools_address(profile).await?;
-    let (mut ws, _) = tokio_tungstenite::connect_async(address)
-        .await
-        .map_err(|e| format!("cannot talk to the browser: {e}"))?;
-    let mut next = 0u64;
-    let mut console: Vec<Value> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-    let mut loaded = false;
-    let (page_url, script_lines) = (ask.url.clone(), ask.script_lines);
-    let mut note = |message: &Value, loaded: &mut bool| match message["method"].as_str().unwrap_or_default() {
-        "Runtime.consoleAPICalled" if console.len() < 50 => {
-            let p = &message["params"];
-            console.push(json!({"type": p["type"], "text": console_text(&p["args"])}));
-        }
-        "Runtime.exceptionThrown" if errors.len() < 50 => {
-            let d = &message["params"]["exceptionDetails"];
-            let what = d["exception"]["description"]
-                .as_str()
-                .or(d["text"].as_str())
-                .unwrap_or("error")
-                .lines()
-                .next()
-                .unwrap_or("error");
-            let line = d["lineNumber"].as_u64().unwrap_or(0) + 1;
-            let own = d["url"].as_str().is_none_or(|url| url.is_empty() || url == page_url);
-            errors.push(if own {
-                format!("{what} (line {})", line.saturating_sub(script_lines).max(1))
-            } else {
-                let file = d["url"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or_default();
-                format!("{what} ({file}:{line})")
-            });
-        }
-        "Page.loadEventFired" => *loaded = true,
-        _ => {}
-    };
-    macro_rules! call {
-        ($session:expr, $method:expr, $params:expr) => {{
-            next += 1;
-            let mut request = json!({"id": next, "method": $method, "params": $params});
-            if let Some(session) = $session {
-                request["sessionId"] = Value::String(String::clone(session));
-            }
-            ws.send(Message::text(request.to_string()))
-                .await
-                .map_err(|e| format!("the browser went away: {e}"))?;
-            loop {
-                let message = ws.next().await.ok_or("the browser went away")?;
-                let message = message.map_err(|e| format!("the browser went away: {e}"))?;
-                let Message::Text(text) = message else { continue };
-                let message: Value = serde_json::from_str(&text).unwrap_or_default();
-                if message["id"] == next {
-                    if let Some(error) = message["error"]["message"].as_str() {
-                        break Err(format!("{}: {error}", $method));
-                    }
-                    break Ok(message["result"].clone());
-                }
-                note(&message, &mut loaded);
-            }
-        }};
-    }
-    let none: Option<&String> = None;
-    let target = call!(none, "Target.createTarget", json!({"url": "about:blank"}))?;
-    let attached = call!(
-        none,
-        "Target.attachToTarget",
-        json!({"targetId": target["targetId"], "flatten": true})
-    )?;
-    let session = attached["sessionId"]
-        .as_str()
-        .ok_or("the browser opened no page")?
-        .to_owned();
-    let page = Some(&session);
-    call!(page, "Page.enable", json!({}))?;
-    call!(page, "Runtime.enable", json!({}))?;
-    call!(
-        page,
-        "Emulation.setDeviceMetricsOverride",
-        json!({"width": ask.width, "height": ask.height, "deviceScaleFactor": 1, "mobile": false})
-    )?;
-    call!(
-        page,
-        "Emulation.setDefaultBackgroundColorOverride",
-        json!({"color": backdrop(&ask.background)})
-    )?;
-    let went = call!(page, "Page.navigate", json!({"url": ask.url}))?;
-    if let Some(error) = went["errorText"].as_str().filter(|e| !e.is_empty()) {
-        return Err(format!("the page did not open: {error}"));
-    }
-    let started = tokio::time::Instant::now();
-    while !loaded && started.elapsed() < Duration::from_secs(20) {
-        match tokio::time::timeout(Duration::from_millis(250), ws.next()).await {
-            Ok(Some(Ok(Message::Text(text)))) => note(&serde_json::from_str(&text).unwrap_or_default(), &mut loaded),
-            Ok(None) | Ok(Some(Err(_))) => return Err("the browser went away".into()),
-            _ => {}
-        }
-    }
+    let mut cdp = DevTools::connect(profile, ask.url.clone(), ask.script_lines).await?;
+    cdp.open_page(ask.width, ask.height, &ask.background, &ask.url).await?;
     // Brief settle for window.streamerz WebSocket subscription before firing test events.
-    let settle_until = tokio::time::Instant::now() + Duration::from_millis(500);
-    while let Ok(message) = tokio::time::timeout_at(settle_until, ws.next()).await {
-        if let Some(Ok(Message::Text(text))) = message {
-            note(&serde_json::from_str(&text).unwrap_or_default(), &mut loaded);
-        }
-    }
+    cdp.drain_for(Duration::from_millis(500), false).await?;
     ready();
 
     let times = normalize_timestamps(&ask.timestamps_ms);
@@ -739,15 +691,12 @@ async fn drive_frames(profile: &std::path::Path, ask: &FramesAsk, ready: impl Fn
     for &target_ms in &times {
         let delta = target_ms.saturating_sub(elapsed_ms);
         if delta > 0 {
-            let until = tokio::time::Instant::now() + Duration::from_millis(delta);
-            while let Ok(message) = tokio::time::timeout_at(until, ws.next()).await {
-                if let Some(Ok(Message::Text(text))) = message {
-                    note(&serde_json::from_str(&text).unwrap_or_default(), &mut loaded);
-                }
-            }
+            cdp.drain_for(Duration::from_millis(delta), false).await?;
             elapsed_ms = target_ms;
         }
-        let shot = call!(page, "Page.captureScreenshot", json!({"format": "png", "clip": clip}))?;
+        let shot = cdp
+            .call(true, "Page.captureScreenshot", json!({"format": "png", "clip": clip}))
+            .await?;
         let png = base64::engine::general_purpose::STANDARD
             .decode(shot["data"].as_str().unwrap_or_default())
             .map_err(|_| "the browser gave no picture".to_string())?;
@@ -782,11 +731,13 @@ async fn drive_frames(profile: &std::path::Path, ask: &FramesAsk, ready: impl Fn
                 clippedCount: clipped
             };
         })()"#;
-        let eval = call!(
-            page,
-            "Runtime.evaluate",
-            json!({"expression": dom_js, "returnByValue": true})
-        )?;
+        let eval = cdp
+            .call(
+                true,
+                "Runtime.evaluate",
+                json!({"expression": dom_js, "returnByValue": true}),
+            )
+            .await?;
         let info = &eval["result"]["value"];
         let frame_issues = lint_frame_report(info["text"].as_str().unwrap_or_default(), info, &[]);
         for mut issue in frame_issues {
@@ -803,8 +754,8 @@ async fn drive_frames(profile: &std::path::Path, ask: &FramesAsk, ready: impl Fn
         }));
     }
 
-    let _ = call!(none, "Browser.close", json!({}));
-    for err in &errors {
+    cdp.close().await;
+    for err in &cdp.errors {
         all_issues.push(json!({"kind": "script_error", "severity": "error", "message": err}));
     }
     let cols = if tiles.len() <= 2 {
@@ -858,8 +809,8 @@ async fn drive_frames(profile: &std::path::Path, ask: &FramesAsk, ready: impl Fn
         "maxMovementPct": max_movement,
         "issues": all_issues,
         "passed": all_issues.is_empty(),
-        "console": console,
-        "errors": errors,
+        "console": cdp.console,
+        "errors": cdp.errors,
     });
     if !inline.is_null() {
         out["inlineImage"] = inline;
@@ -913,51 +864,16 @@ pub async fn canvas(script: &str, images: &[(&str, &[u8])], input: Value) -> Res
 
 async fn evaluate(profile: &std::path::Path, script: &str) -> Result<Vec<u8>, String> {
     use base64::Engine as _;
-    let address = devtools_address(profile).await?;
-    let (mut ws, _) = tokio_tungstenite::connect_async(address)
-        .await
-        .map_err(|e| format!("cannot talk to the browser: {e}"))?;
-    let mut next = 0u64;
-    macro_rules! call {
-        ($session:expr, $method:expr, $params:expr) => {{
-            next += 1;
-            let mut request = json!({"id": next, "method": $method, "params": $params});
-            if let Some(session) = $session {
-                request["sessionId"] = Value::String(String::clone(session));
-            }
-            ws.send(Message::text(request.to_string()))
-                .await
-                .map_err(|e| format!("the browser went away: {e}"))?;
-            loop {
-                let message = ws.next().await.ok_or("the browser went away")?;
-                let message = message.map_err(|e| format!("the browser went away: {e}"))?;
-                let Message::Text(text) = message else { continue };
-                let message: Value = serde_json::from_str(&text).unwrap_or_default();
-                if message["id"] == next {
-                    if let Some(error) = message["error"]["message"].as_str() {
-                        break Err(format!("{}: {error}", $method));
-                    }
-                    break Ok(message["result"].clone());
-                }
-            }
-        }};
-    }
-    let none: Option<&String> = None;
-    let target = call!(none, "Target.createTarget", json!({"url": "about:blank"}))?;
-    let attached = call!(
-        none,
-        "Target.attachToTarget",
-        json!({"targetId": target["targetId"], "flatten": true})
-    )?;
-    let session = attached["sessionId"].as_str().ok_or("no page session")?.to_owned();
-    let page = Some(&session);
-    call!(page, "Runtime.enable", json!({}))?;
-    let eval = call!(
-        page,
-        "Runtime.evaluate",
-        json!({"expression": script, "awaitPromise": true, "returnByValue": true})
-    )?;
-    let _ = call!(none, "Browser.close", json!({}));
+    let mut cdp = DevTools::connect(profile, String::new(), 0).await?;
+    cdp.call(true, "Runtime.enable", json!({})).await?;
+    let eval = cdp
+        .call(
+            true,
+            "Runtime.evaluate",
+            json!({"expression": script, "awaitPromise": true, "returnByValue": true}),
+        )
+        .await?;
+    cdp.close().await;
     let data = eval["result"]["value"]
         .as_str()
         .and_then(|address| address.split_once("base64,"))

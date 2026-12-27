@@ -3,6 +3,9 @@
 //! Subscribe), with no Hello first; the Stream Deck sub-actions push `{"request": "SetTitle", "data":
 //! {...}}` to it; Connected and Disconnected fire as it comes and goes. All of it checked against
 //! Streamer.bot 1.0.7's own server and the plugin's code. Off unless turned on (Servers page).
+//!
+//! Streamer.bot Decks need Streamer.bot's website, which Streamerz doesn't use: their sub-actions
+//! (21001-21010) are kept on import and skipped with a log line.
 
 use crate::engine::Engine;
 use crate::model::Obj;

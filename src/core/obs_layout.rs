@@ -8,6 +8,7 @@
 //! here counts as private, another site's browser source keeps only its host, and no picture is ever
 //! asked of OBS. Nothing runs until a tool asks; the requests go over the OBS connection already open.
 
+use crate::fmt::escape_html;
 use crate::ports::ObsPort;
 use futures_util::future::{join, join_all};
 use serde_json::{json, Map, Value};
@@ -612,14 +613,6 @@ pub async fn request(engine: &Rc<crate::engine::Engine>, req: &Value) -> Result<
     read(obs.as_ref(), connection.as_deref(), req, ours).await
 }
 
-/// Text for the stage page.
-fn esc(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 /// What a placeholder says it stands for.
 fn what(item: &Value) -> String {
     match item["category"].as_str().unwrap_or_default() {
@@ -699,11 +692,14 @@ impl Stage<'_> {
             out.push_str("</div>");
             let label = match category {
                 "overlay" | "scene" | "group" | "color" => None,
-                "text" => Some(format!("Text: {}", esc(item["name"].as_str().unwrap_or_default()))),
+                "text" => Some(format!(
+                    "Text: {}",
+                    escape_html(item["name"].as_str().unwrap_or_default())
+                )),
                 _ => Some(format!(
                     "{}<br><small>{} {}x{}</small>",
-                    esc(item["name"].as_str().unwrap_or_default()),
-                    esc(&what(item)),
+                    escape_html(item["name"].as_str().unwrap_or_default()),
+                    escape_html(&what(item)),
                     fmt(num(&item["sourceWidth"])),
                     fmt(num(&item["sourceHeight"]))
                 )),
@@ -720,7 +716,7 @@ impl Stage<'_> {
             if self.outline {
                 out.push_str(&format!(
                     r#"<div class="t">{}</div>"#,
-                    esc(item["name"].as_str().unwrap_or_default())
+                    escape_html(item["name"].as_str().unwrap_or_default())
                 ));
             }
             out.push_str("</div>");
@@ -750,8 +746,8 @@ impl Stage<'_> {
                     let page = item["overlay"]["page"].as_str().unwrap_or_default();
                     out.push_str(&format!(
                         r#"<iframe src="{}{}" width="{}" height="{}" scrolling="no"></iframe>"#,
-                        esc(self.base),
-                        esc(page),
+                        escape_html(self.base),
+                        escape_html(page),
                         fmt(sw),
                         fmt(sh)
                     ));
@@ -766,7 +762,7 @@ impl Stage<'_> {
             "browser" => out.push_str(r#"<div class="f web"></div>"#),
             "color" => out.push_str(&format!(
                 r#"<div class="f" style="background:{}"></div>"#,
-                esc(item["color"].as_str().unwrap_or("#d1d1d1ff"))
+                escape_html(item["color"].as_str().unwrap_or("#d1d1d1ff"))
             )),
             _ => out.push_str(&format!(
                 r#"<div class="f" style="{}"><i class="x"></i><i class="y"></i></div>"#,

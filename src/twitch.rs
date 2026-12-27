@@ -216,8 +216,6 @@ pub const T_REWARD_REDEMPTION: u32 = 112;
 pub const T_REWARD_CREATED: u32 = 113;
 pub const T_REWARD_UPDATED: u32 = 114;
 pub const T_REWARD_DELETED: u32 = 115;
-pub const T_COMMUNITY_GOAL_CONTRIBUTION: u32 = 116;
-pub const T_COMMUNITY_GOAL_ENDED: u32 = 117;
 pub const T_STREAM_UPDATE: u32 = 118;
 pub const T_POLL_CREATED: u32 = 125;
 pub const T_POLL_UPDATED: u32 = 126;
@@ -318,8 +316,6 @@ pub const T_SHARED_CHAT_USER_TIMED_OUT: u32 = 492;
 pub const T_SHARED_CHAT_USER_UNTIMED_OUT: u32 = 493;
 pub const T_SHARED_CHAT_MESSAGE_DELETED: u32 = 494;
 pub const T_SUSPICIOUS_USER_MESSAGE: u32 = 495;
-pub const T_MODIVERSARY: u32 = 497;
-pub const T_SHARED_MODIVERSARY: u32 = 498;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -484,15 +480,6 @@ pub enum TwitchCmd {
     },
     Connect,
     Disconnect,
-    GetStatus(oneshot::Sender<TwitchStatus>),
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct TwitchStatus {
-    pub connected: bool,
-    pub broadcaster: Option<String>,
-    pub bot: Option<String>,
-    pub session_id: Option<String>,
 }
 
 /// A cloneable handle to communicate with the Twitch task.
@@ -584,12 +571,6 @@ impl TwitchHandle {
         })
         .await
     }
-
-    pub async fn status(&self) -> TwitchStatus {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.send(TwitchCmd::GetStatus(resp_tx));
-        resp_rx.await.unwrap_or_default()
-    }
 }
 
 /// Start Device Code OAuth flow.
@@ -655,7 +636,7 @@ pub async fn fetch_user(client_id: &str, access_token: &str, login: Option<&str>
         ("Client-Id".into(), client_id.into()),
         ("Authorization".into(), format!("Bearer {access_token}")),
     ];
-    let res = crate::http::request("GET", &url, &headers, b"").await?;
+    let res = crate::http::read("GET", &url, &headers, b"").await?;
     if res.status != 200 {
         return Err(format!("Helix users failed: HTTP {} {}", res.status, res.text()));
     }
@@ -730,11 +711,7 @@ pub fn default_user_color(login_or_name: &str) -> &'static str {
 }
 
 /// Streamer.bot's `badges` (Name, Version, ImageUrl) and `badgeCount`, from a message's badges.
-pub fn set_badges(args: &mut Obj, badges: &[Value]) {
-    set_badges_with(args, badges, false);
-}
-
-fn set_badges_with(args: &mut Obj, badges: &[Value], global_only: bool) {
+fn set_badges(args: &mut Obj, badges: &[Value], global_only: bool) {
     let list: Vec<Value> = badges
         .iter()
         .map(|b| {
@@ -772,6 +749,8 @@ pub struct ChatContext<'a> {
     pub color: &'a str,
     pub reply: Option<&'a ReplyInfo>,
     pub internal: bool,
+    /// Nobody reads its words (`Engine::reads_words`): they are left out.
+    pub unread: bool,
 }
 
 pub fn populate_chat_vars(args: &mut Obj, ctx: &ChatContext) {
@@ -802,7 +781,11 @@ pub fn populate_chat_vars(args: &mut Obj, ctx: &ChatContext) {
     args.insert("isHighlight".into(), false.into());
     args.insert("isAction".into(), false.into());
     args.insert("internal".into(), ctx.internal.into());
-    commands::input_args(text, text, args);
+    if ctx.unread {
+        commands::raw_input(text, args);
+    } else {
+        commands::input_args(text, text, args);
+    }
     if let Some(rep) = ctx.reply {
         args.insert("isReply".into(), true.into());
         args.insert("reply.msgId".into(), rep.msg_id.as_str().into());
@@ -1031,10 +1014,7 @@ impl Runner {
     }
 
     async fn handle_cmd(&mut self, cmd: TwitchCmd) {
-        if !matches!(
-            cmd,
-            TwitchCmd::Connect | TwitchCmd::Disconnect | TwitchCmd::GetStatus(_)
-        ) {
+        if !matches!(cmd, TwitchCmd::Connect | TwitchCmd::Disconnect) {
             self.refresh_if_needed().await;
         }
         match cmd {
@@ -1044,16 +1024,6 @@ impl Runner {
             }
             TwitchCmd::Disconnect => {
                 self.disconnect();
-            }
-            TwitchCmd::GetStatus(resp) => {
-                let c = self.cfg.borrow();
-                let status = TwitchStatus {
-                    connected: self.is_connected.load(Ordering::Relaxed),
-                    broadcaster: c.twitch.broadcaster.as_ref().map(|b| b.login.clone()),
-                    bot: c.twitch.bot.as_ref().map(|b| b.login.clone()),
-                    session_id: self.session_id.clone(),
-                };
-                let _ = resp.send(status);
             }
             TwitchCmd::SendMessage {
                 text,
@@ -1274,7 +1244,7 @@ impl Runner {
             ("Client-Id".into(), client_id()),
             ("Authorization".into(), format!("Bearer {token}")),
         ];
-        let r = crate::http::request("GET", &url, &headers, b"").await?;
+        let r = crate::http::read("GET", &url, &headers, b"").await?;
         let user = serde_json::from_slice::<Value>(&r.body).unwrap_or_default()["data"][0].clone();
         let to_id = user["id"]
             .as_str()
@@ -1292,7 +1262,7 @@ impl Runner {
                 Some(n) => n,
                 None => {
                     let url = format!("{HELIX_URL}/streams?user_id={from_id}");
-                    match crate::http::request("GET", &url, &headers, b"").await {
+                    match crate::http::read("GET", &url, &headers, b"").await {
                         Ok(r) => live_viewers(&serde_json::from_slice(&r.body).unwrap_or_default()).unwrap_or(0),
                         Err(_) => 0,
                     }
@@ -1340,7 +1310,7 @@ impl Runner {
                 &args,
                 |_| true,
             );
-            self.engine.emit("Twitch", "RaidCancelled", || json!(args));
+            self.engine.emit("Twitch", "RaidCancelled", || &args);
             Ok(())
         } else {
             Err(format!("Cancel raid failed: HTTP {} {}", res.status, res.text()))
@@ -1417,7 +1387,7 @@ impl Runner {
         } else {
             Vec::new()
         };
-        let res = crate::http::request(method, &url, &headers, &bytes).await?;
+        let res = crate::http::call(method, &url, &headers, &bytes).await?;
         if res.status >= 200 && res.status < 300 {
             if res.body.is_empty() {
                 Ok(Value::Null)
@@ -1770,9 +1740,9 @@ async fn run_eventsub_loop(
                     &args,
                     |_| true,
                 );
-                engine.emit("Twitch", "BroadcasterAuthenticated", || json!(args));
-                engine.emit("Twitch", "BroadcasterEventSubConnected", || json!(args));
-                engine.emit("Twitch", "BroadcasterChatConnected", || json!(args));
+                engine.emit("Twitch", "BroadcasterAuthenticated", || &args);
+                engine.emit("Twitch", "BroadcasterEventSubConnected", || &args);
+                engine.emit("Twitch", "BroadcasterChatConnected", || &args);
 
                 // Create subscriptions via Helix, seed channel metadata + badges, and load pre-join history.
                 let token = broadcaster.token.access_token.clone();
@@ -1792,6 +1762,7 @@ async fn run_eventsub_loop(
                 let (cfg_s, owner) = (cfg.clone(), broadcaster.clone());
                 // The welcome waits only for the history: the ~40 subscriptions take seconds.
                 engine.set_chat_modes("twitch", None);
+                let again = (sid.clone(), token.clone(), refused.clone());
                 let setup = tokio::task::spawn_local(async move {
                     let hist_fut = async {
                         if custom_eventsub || login.is_empty() {
@@ -1813,10 +1784,11 @@ async fn run_eventsub_loop(
                         // The one it replaces stops as it is dropped.
                         let old = std::mem::replace(&mut *bans.borrow_mut(), watcher);
                         drop(old);
-                        create_all_subscriptions(&sid, &token, &bid, &me, role, &refused).await;
+                        let failed = create_all_subscriptions(&sid, &token, &bid, &me, role, &refused).await;
                         if let Some(since) = missed.filter(|_| role.moderates() && !custom_eventsub) {
                             missed_follows(&e, &cfg_s, &owner, &token, since).await;
                         }
+                        failed
                     };
                     let welcome = async {
                         let mut hist = hist_fut.await;
@@ -1831,9 +1803,10 @@ async fn run_eventsub_loop(
                         }
                         e.chat_welcome("twitch", hist);
                     };
-                    tokio::join!(subs, seed(&e), welcome);
+                    let (failed, ..) = tokio::join!(subs, seed(&e), welcome);
                     e.refresh_chat_badges("twitch", badge_url);
                     e.twitch_check_pin();
+                    ask_again(&again.0, &again.1, failed, &again.2).await;
                 });
                 // A channel change closes this session: its setup must not go on (nor its history land
                 // in the new channel's chat).
@@ -1858,8 +1831,8 @@ async fn run_eventsub_loop(
                     .pointer("/metadata/subscription_type")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let event = val.pointer("/payload/event").cloned().unwrap_or_default();
-                handle_notification(&engine, &broadcaster, &cfg, sub_type, &event);
+                let event = val.pointer("/payload/event").unwrap_or(&Value::Null);
+                handle_notification(&engine, &broadcaster, &cfg, sub_type, event);
             }
             "session_reconnect" => {
                 let url = val
@@ -1914,8 +1887,8 @@ async fn run_eventsub_loop(
         &args,
         |_| true,
     );
-    engine.emit("Twitch", "BroadcasterEventSubDisconnected", || json!(args));
-    engine.emit("Twitch", "BroadcasterChatDisconnected", || json!(args));
+    engine.emit("Twitch", "BroadcasterEventSubDisconnected", || &args);
+    engine.emit("Twitch", "BroadcasterChatDisconnected", || &args);
     if cfg.borrow().twitch.bot.is_some() {
         engine.fire(
             T_BOT_EVENTSUB_DISCONNECTED,
@@ -1925,8 +1898,8 @@ async fn run_eventsub_loop(
             &args,
             |_| true,
         );
-        engine.emit("Twitch", "BotEventSubDisconnected", || json!(args));
-        engine.emit("Twitch", "BotChatDisconnected", || json!(args));
+        engine.emit("Twitch", "BotEventSubDisconnected", || &args);
+        engine.emit("Twitch", "BotChatDisconnected", || &args);
     }
     crate::host::changed();
     heard
@@ -2099,8 +2072,8 @@ async fn run_bot_eventsub_loop(
                     &args,
                     |_| true,
                 );
-                engine.emit("Twitch", "BotEventSubConnected", || json!(args));
-                engine.emit("Twitch", "BotChatConnected", || json!(args));
+                engine.emit("Twitch", "BotEventSubConnected", || &args);
+                engine.emit("Twitch", "BotChatConnected", || &args);
 
                 // One subscription, asked here: a refused token ends the session (renewed, or the bot is
                 // asked to log in again) instead of opening it again and again with the same token.
@@ -2114,9 +2087,17 @@ async fn run_bot_eventsub_loop(
                     &refused,
                 )
                 .await;
-                if matches!(made, Sub::Stop) && refused.load(Ordering::Relaxed) {
-                    end = BotEnd::Refused;
-                    break;
+                match made {
+                    Sub::Stop if refused.load(Ordering::Relaxed) => {
+                        end = BotEnd::Refused;
+                        break;
+                    }
+                    // A session with nothing to hear is no use: opened again, after a while.
+                    Sub::Failed(why) => {
+                        crate::warn(format!("Twitch: the bot's whispers couldn't be asked for ({why})"));
+                        break;
+                    }
+                    _ => {}
                 }
                 heard = tokio::time::Instant::now();
             }
@@ -2125,8 +2106,8 @@ async fn run_bot_eventsub_loop(
                     .pointer("/metadata/subscription_type")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let event = val.pointer("/payload/event").cloned().unwrap_or_default();
-                handle_notification(&engine, &broadcaster, &cfg, sub_type, &event);
+                let event = val.pointer("/payload/event").unwrap_or(&Value::Null);
+                handle_notification(&engine, &broadcaster, &cfg, sub_type, event);
             }
             "session_reconnect" => {
                 let url = val
@@ -2167,8 +2148,8 @@ async fn run_bot_eventsub_loop(
         &args,
         |_| true,
     );
-    engine.emit("Twitch", "BotEventSubDisconnected", || json!(args));
-    engine.emit("Twitch", "BotChatDisconnected", || json!(args));
+    engine.emit("Twitch", "BotEventSubDisconnected", || &args);
+    engine.emit("Twitch", "BotChatDisconnected", || &args);
     end
 }
 
@@ -2230,7 +2211,7 @@ async fn missed_follows(
         "{HELIX_URL}/channels/followers?broadcaster_id={}&first=100",
         broadcaster.user_id
     );
-    let list = match crate::http::request("GET", &url, &headers, &[]).await {
+    let list = match crate::http::read("GET", &url, &headers, &[]).await {
         Ok(r) if r.status == 200 => serde_json::from_slice::<Value>(&r.body).unwrap_or_default(),
         _ => return,
     };
@@ -2260,7 +2241,7 @@ async fn channel_role(token: &str, bid: &str, me: &str, login: &str) -> crate::r
         ];
         // Twitch's own list of the channel's moderators, asked for us: a yes or no from Twitch.
         let url = format!("{HELIX_URL}/moderation/moderators?broadcaster_id={bid}&user_id={me}");
-        let listed = match crate::http::request("GET", &url, &headers, &[]).await {
+        let listed = match crate::http::read("GET", &url, &headers, &[]).await {
             Ok(r) if r.status == 200 => serde_json::from_slice::<Value>(&r.body)
                 .ok()
                 .map(|v| v["data"].as_array().is_some_and(|d| !d.is_empty())),
@@ -2272,7 +2253,7 @@ async fn channel_role(token: &str, bid: &str, me: &str, login: &str) -> crate::r
             // The list refused us (a scope the login lacks): only moderators may list the chatters.
             None => {
                 let url = format!("{HELIX_URL}/chat/chatters?broadcaster_id={bid}&moderator_id={me}&first=1");
-                match crate::http::request("GET", &url, &headers, &[]).await {
+                match crate::http::read("GET", &url, &headers, &[]).await {
                     Ok(r) if r.status == 200 => Role::Moderator,
                     _ => Role::Viewer,
                 }
@@ -2308,7 +2289,8 @@ async fn create_all_subscriptions(
     me: &str,
     role: crate::roles::Role,
     auth_refused: &AtomicBool,
-) {
+) -> Vec<Event> {
+    use futures_util::StreamExt;
     let subs = [
         (
             "channel.chat.message",
@@ -2520,12 +2502,33 @@ async fn create_all_subscriptions(
     // Twitch says what this account may have: nothing is assumed. What it refuses is told once, below.
     let mut refused = Vec::new();
     MODERATE_ON.set(false);
-    for (stype, ver, cond) in subs {
-        match create_sub(sid, token, stype, ver, cond, auth_refused).await {
-            Sub::Made => MODERATE_ON.set(MODERATE_ON.get() || stype == "channel.moderate"),
-            Sub::Refused => refused.push(stype),
-            Sub::Stop => break,
+    let mut failed = Vec::new();
+    let mut why = String::new();
+    let make = |(stype, ver, cond): Event| async move {
+        let sub = create_sub(sid, token, stype, ver, cond.clone(), auth_refused).await;
+        ((stype, ver, cond), sub)
+    };
+    // The chat's messages first, on their own; the rest a few at a time, told in this order.
+    let mut subs = subs.into_iter();
+    let chat = subs.next().map(make);
+    let rest = futures_util::stream::iter(subs).map(make).buffered(SUBS_AT_ONCE);
+    let mut made = std::pin::pin!(futures_util::stream::iter(chat).then(|chat| chat).chain(rest));
+    while let Some((event, sub)) = made.next().await {
+        match sub {
+            Sub::Made => MODERATE_ON.set(MODERATE_ON.get() || event.0 == "channel.moderate"),
+            Sub::Refused => refused.push(event.0),
+            Sub::Failed(e) => {
+                why = e;
+                failed.push(event);
+            }
+            Sub::Stop => return Vec::new(),
         }
+    }
+    if !failed.is_empty() {
+        crate::warn(format!(
+            "Twitch: {} of this channel's events couldn't be asked for ({why}); trying again",
+            failed.len()
+        ));
     }
     if !refused.is_empty() {
         crate::say(format!(
@@ -2535,13 +2538,41 @@ async fn create_all_subscriptions(
             refused.join(", ")
         ));
     }
+    failed
 }
+
+/// Asks again for the events that failed, with growing waits, for as long as the session lasts.
+async fn ask_again(sid: &str, token: &str, mut failed: Vec<Event>, auth_refused: &AtomicBool) {
+    let mut retries = 0;
+    while !failed.is_empty() {
+        tokio::time::sleep(crate::http::reconnect_delay(&mut retries, 300)).await;
+        for (stype, ver, cond) in std::mem::take(&mut failed) {
+            match create_sub(sid, token, stype, ver, cond.clone(), auth_refused).await {
+                Sub::Made if stype == "channel.moderate" => MODERATE_ON.set(true),
+                Sub::Made | Sub::Refused => {}
+                Sub::Failed(_) => failed.push((stype, ver, cond)),
+                Sub::Stop => return,
+            }
+        }
+        if failed.is_empty() {
+            crate::say("Twitch: every event of this channel is on again".into());
+        }
+    }
+}
+
+/// An event to ask for: its type, version and condition.
+type Event = (&'static str, &'static str, Value);
+
+/// Subscriptions asked for together: each takes Twitch a tenth of a second or two, and there are over 60.
+const SUBS_AT_ONCE: usize = 4;
 
 /// How a subscription went.
 enum Sub {
     Made,
     /// Twitch said this account can't have it.
     Refused,
+    /// No answer, or Twitch had a problem: worth asking again.
+    Failed(String),
     /// The rest shouldn't be tried (the token or the session is gone).
     Stop,
 }
@@ -2590,13 +2621,14 @@ async fn create_sub(
         }
     }))
     .unwrap();
-    let res = match crate::http::request("POST", &url, &headers, &body).await {
+    // Asked twice, it is there once (409).
+    let res = match crate::http::read("POST", &url, &headers, &body).await {
         Ok(r) => r,
-        Err(e) => {
-            crate::error(format!("Twitch: create sub {sub_type}: {e}"));
-            return Sub::Made;
-        }
+        Err(e) => return Sub::Failed(e),
     };
+    if matches!(res.status, 429 | 500..) {
+        return Sub::Failed(format!("HTTP {}", res.status));
+    }
     if res.status == 401 {
         auth_refused.store(true, Ordering::Relaxed);
         crate::warn("Twitch: token rejected (HTTP 401); refreshing...".into());
@@ -2612,7 +2644,7 @@ async fn create_sub(
         crate::debug(format!("Twitch: {sub_type} refused: {}", res.text()));
         return Sub::Refused;
     }
-    if res.status != 202 && res.status != 200 {
+    if !matches!(res.status, 200 | 202 | 409) {
         crate::error(format!(
             "Twitch: create sub {sub_type} HTTP {}: {}",
             res.status,
@@ -2836,7 +2868,7 @@ pub(crate) fn handle_notification(
             let mut args = Obj::new();
             populate_broadcaster_vars(&mut args, broadcaster);
             populate_user_vars(&mut args, chatter_id, chatter_login, chatter_name, role, sub);
-            set_badges_with(&mut args, source_badges.unwrap_or(local_badges), is_shared);
+            set_badges(&mut args, source_badges.unwrap_or(local_badges), is_shared);
             if is_shared {
                 args.insert("fromSharedChat".into(), true.into());
                 event_by(&mut args, event, "source_broadcaster", "sourceBroadcaster");
@@ -2845,6 +2877,18 @@ pub(crate) fn handle_notification(
                     args.insert("sourceMessageId".into(), source_msg_id.into());
                 }
             }
+            // A cheer is kept with its arguments, to be played again (overlay_test.rs).
+            let unread = cheer_bits == 0
+                && !engine.reads_words(
+                    text,
+                    "Twitch",
+                    &[
+                        (T_CHAT_MESSAGE, "ChatMessage"),
+                        (T_FIRST_WORDS, "FirstWord"),
+                        (T_PYRAMID_SUCCESS, "PyramidSuccess"),
+                        (T_PYRAMID_BROKEN, "PyramidBroken"),
+                    ],
+                );
             populate_chat_vars(
                 &mut args,
                 &ChatContext {
@@ -2855,6 +2899,7 @@ pub(crate) fn handle_notification(
                     color,
                     reply: reply_info.as_ref(),
                     internal: false,
+                    unread,
                 },
             );
 
@@ -2942,7 +2987,7 @@ pub(crate) fn handle_notification(
                     let user_filter = t.get("userLogon").and_then(Value::as_str).unwrap_or("");
                     user_filter.is_empty() || user_filter.eq_ignore_ascii_case(chatter_login)
                 });
-                engine.emit("Twitch", "FirstWord", || json!(fw_args));
+                engine.emit("Twitch", "FirstWord", || &fw_args);
             }
 
             // Command runner
@@ -2990,25 +3035,26 @@ pub(crate) fn handle_notification(
                         _ => None,
                     })
                     .collect(),
-                args: args.clone(),
+                args,
             };
             engine.chat(&chat_cmd);
+            let args = &chat_cmd.args;
 
             // Fire Twitch Chat Message trigger
-            engine.fire(T_CHAT_MESSAGE, "Chat Message", "Twitch/Chat", "twitch", &args, |t| {
+            engine.fire(T_CHAT_MESSAGE, "Chat Message", "Twitch/Chat", "twitch", args, |t| {
                 let contains = t.get("contains").and_then(Value::as_str).unwrap_or("");
                 contains.is_empty() || text.to_lowercase().contains(&contains.to_lowercase())
             });
-            engine.emit("Twitch", "ChatMessage", || json!(args));
+            engine.emit("Twitch", "ChatMessage", || args);
 
             // If bits cheer
             if cheer_bits > 0 {
-                engine.fire(T_CHEER, "Cheer", "Twitch/Chat", "twitch", &args, |t| {
+                engine.fire(T_CHEER, "Cheer", "Twitch/Chat", "twitch", args, |t| {
                     let min = t.get("bitsMin").and_then(Value::as_u64).unwrap_or(0);
                     let max = t.get("bitsMax").and_then(Value::as_u64).unwrap_or(0);
                     cheer_bits >= min && (max == 0 || cheer_bits <= max)
                 });
-                engine.emit("Twitch", "Cheer", || json!(args));
+                engine.emit("Twitch", "Cheer", || args);
             }
         }
         "channel.chat.notification" => {
@@ -3294,7 +3340,7 @@ pub(crate) fn handle_notification(
             populate_broadcaster_vars(&mut args, broadcaster);
             populate_user_vars(&mut args, uid, ulogin, uname, 1, false);
             engine.fire(T_FOLLOW, "Follow", "Twitch/Channel", "twitch", &args, |_| true);
-            engine.emit("Twitch", "Follow", || json!(args));
+            engine.emit("Twitch", "Follow", || &args);
         }
         "channel.raid" => {
             // Raids sent: incoming ones come as chat notifications (with more in them).
@@ -3354,7 +3400,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "StreamOnline", || json!(args));
+            engine.emit("Twitch", "StreamOnline", || &args);
         }
         "stream.offline" => {
             // A pin "until the stream ends" ends here.
@@ -3378,7 +3424,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "StreamOffline", || json!(args));
+            engine.emit("Twitch", "StreamOffline", || &args);
         }
         "user.whisper.message" => {
             let from_id = event.pointer("/from_user_id").and_then(Value::as_str).unwrap_or("");
@@ -3402,10 +3448,10 @@ pub(crate) fn handle_notification(
 
             if is_bot {
                 engine.fire(T_BOT_WHISPER, "Bot Whisper", "Twitch/Chat", "twitch", &args, |_| true);
-                engine.emit("Twitch", "BotWhisper", || json!(args));
+                engine.emit("Twitch", "BotWhisper", || &args);
             } else {
                 engine.fire(T_WHISPER, "Whisper", "Twitch/Chat", "twitch", &args, |_| true);
-                engine.emit("Twitch", "Whisper", || json!(args));
+                engine.emit("Twitch", "Whisper", || &args);
             }
         }
         "channel.channel_points_custom_reward_redemption.add"
@@ -3904,7 +3950,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "ModeratorAdded", || json!(args));
+            engine.emit("Twitch", "ModeratorAdded", || &args);
         }
         "channel.moderator.remove" => {
             let mut args = Obj::new();
@@ -3921,7 +3967,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "ModeratorRemoved", || json!(args));
+            engine.emit("Twitch", "ModeratorRemoved", || &args);
         }
         "channel.vip.add" => {
             let mut args = Obj::new();
@@ -3931,7 +3977,7 @@ pub(crate) fn handle_notification(
             let uname = event.pointer("/user_name").and_then(Value::as_str).unwrap_or("");
             populate_user_vars(&mut args, uid, ulogin, uname, 2, false);
             engine.fire(T_VIP_ADDED, "VIP Added", "Twitch/Moderation", "twitch", &args, |_| true);
-            engine.emit("Twitch", "VipAdded", || json!(args));
+            engine.emit("Twitch", "VipAdded", || &args);
         }
         "channel.vip.remove" => {
             let mut args = Obj::new();
@@ -3948,7 +3994,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "VipRemoved", || json!(args));
+            engine.emit("Twitch", "VipRemoved", || &args);
         }
         "channel.shield_mode.begin" => {
             engine.set_twitch_shield_mode(true);
@@ -3963,7 +4009,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "ShieldModeBegin", || json!(args));
+            engine.emit("Twitch", "ShieldModeBegin", || &args);
         }
         "channel.shield_mode.end" => {
             engine.set_twitch_shield_mode(false);
@@ -3978,7 +4024,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "ShieldModeEnd", || json!(args));
+            engine.emit("Twitch", "ShieldModeEnd", || &args);
         }
         "channel.shoutout.create" => {
             let mut args = Obj::new();
@@ -4038,7 +4084,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "ShoutoutReceived", || json!(args));
+            engine.emit("Twitch", "ShoutoutReceived", || &args);
         }
         "channel.chat.clear_user_messages" => engine.chat_remove("twitch", "", es(event, "/target_user_id")),
         "channel.chat.clear" => {
@@ -4053,7 +4099,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "ChatCleared", || json!(args));
+            engine.emit("Twitch", "ChatCleared", || &args);
         }
         "channel.chat_settings.update" => {
             if let Some(modes) = twitch_chat_modes(event) {
@@ -4696,25 +4742,18 @@ fn go(engine: &Rc<Engine>, code: u32, name: &str, cat: &str, ev: &str, args: &Ob
         code,
         T_REWARD_REDEMPTION | T_REWARD_CREATED | T_REWARD_UPDATED | T_REWARD_DELETED | T_REWARD_REDEMPTION_UPDATED
     );
-    let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let (id, title) = (
-        text("rewardId"),
-        if text("rewardTitle").is_empty() {
-            text("rewardName")
-        } else {
-            text("rewardTitle")
-        },
-    );
+    let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+    let title = Some(text("rewardTitle")).filter(|t| !t.is_empty());
     engine.fire(code, name, cat, "twitch", args, |t| {
         !reward
             || crate::catalog::matches(
                 "twitch.rewards",
                 t.get("rewardId").and_then(Value::as_str).unwrap_or(""),
-                &id,
-                &title,
+                text("rewardId"),
+                title.unwrap_or_else(|| text("rewardName")),
             )
     });
-    engine.emit("Twitch", ev, || json!(args));
+    engine.emit("Twitch", ev, || args);
 }
 
 /// The event's `user_*` (or `{who}_user_*`) as the user arguments.
@@ -4888,7 +4927,7 @@ fn count_subs(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>, broadcaster
     let rollover = cfg.borrow().twitch.sub_counter_rollover;
     let get = |c: &Config, k: &str| c.counters.get(k).and_then(Value::as_u64).unwrap_or(0);
     let mut hit = None;
-    engine.change(|c| {
+    engine.change_values(|c| {
         let (mut count, mut times) = (get(c, "twitch:subCounter") + n, get(c, "twitch:subCounterRollovers"));
         if rollover > 0 && count >= rollover {
             count %= rollover;
@@ -4946,6 +4985,8 @@ struct Seen {
     channel_badges_for: String,
     /// Their names ("Moderator", "1-Year Subscriber"), by "set/version".
     badge_titles: HashMap<String, String>,
+    /// How many times the badges above changed.
+    badge_changes: u64,
 }
 
 /// A gift bomb waiting for its gifts: trigger, arguments, how many, recipients so far.
@@ -5055,6 +5096,9 @@ fn pyramid(user: (&str, &str, &str), text: &str) -> Option<(bool, Who, String, u
 /// Clears channel-specific Twitch badges when disconnecting or switching rooms, keeping globals.
 fn clear_channel_badges() {
     SEEN.with_borrow_mut(|s| {
+        if !s.channel_badges.is_empty() {
+            s.badge_changes += 1;
+        }
         s.channel_badges.clear();
         s.channel_badges_for.clear();
     });
@@ -5064,6 +5108,9 @@ fn clear_channel_badges() {
 fn prepare_channel_badges(channel_id: &str) {
     SEEN.with_borrow_mut(|s| {
         if s.channel_badges_for != channel_id {
+            if !s.channel_badges.is_empty() {
+                s.badge_changes += 1;
+            }
             s.channel_badges.clear();
             s.channel_badges_for.clear();
             s.channel_badges_for.push_str(channel_id);
@@ -5093,13 +5140,14 @@ pub async fn load_public_badges(channel_id: &str) {
     }
     for (q, at, is_channel) in queries {
         let body = json!({ "query": q }).to_string();
-        let Ok(r) = crate::http::request("POST", "https://gql.twitch.tv/gql", &headers, body.as_bytes()).await else {
+        let Ok(r) = crate::http::read("POST", "https://gql.twitch.tv/gql", &headers, body.as_bytes()).await else {
             continue;
         };
         let Ok(v) = serde_json::from_slice::<Value>(&r.body) else {
             continue;
         };
         SEEN.with_borrow_mut(|s| {
+            s.badge_changes += 1;
             let map = if is_channel {
                 &mut s.channel_badges
             } else {
@@ -5143,6 +5191,11 @@ pub fn badge_title(key: &str) -> Option<String> {
     SEEN.with_borrow(|s| s.badge_titles.get(key).cloned())
 }
 
+/// How many times the badges' pictures and names changed: what was drawn with them is made again.
+pub fn badge_changes() -> u64 {
+    SEEN.with_borrow(|s| s.badge_changes)
+}
+
 /// What twitch.tv's viewer card shows of a user, read without a login: their profile banner (the
 /// picture behind the card, which the Helix API doesn't have), picture and account age. From Twitch's
 /// public web API, asked anonymously with its web client id, as twitch.tv does.
@@ -5157,7 +5210,7 @@ pub async fn public_profile(user_id: &str) -> Option<Value> {
     let q = json!({
         "query": format!("{{ user(id: \"{user_id}\") {{ bannerImageURL createdAt profileImageURL(width: 150) }} }}")
     });
-    let r = crate::http::request("POST", "https://gql.twitch.tv/gql", &headers, q.to_string().as_bytes())
+    let r = crate::http::read("POST", "https://gql.twitch.tv/gql", &headers, q.to_string().as_bytes())
         .await
         .ok()?;
     let v: Value = serde_json::from_slice(&r.body).ok()?;
@@ -5220,11 +5273,6 @@ pub fn points_icon() -> String {
     SEEN.with_borrow(|s| s.points_icon.clone())
 }
 
-/// The primary brand colour of the channel, if known (#RRGGBB).
-pub fn channel_primary_color() -> String {
-    SEEN.with_borrow(|s| s.primary_color.clone())
-}
-
 /// Sets the channel's primary brand colour.
 pub fn set_channel_primary_color(hex: &str) {
     let clean = hex.trim().trim_start_matches('#');
@@ -5249,7 +5297,7 @@ pub async fn load_public_rewards(channel_id: &str) {
     );
     let body = json!({ "query": q }).to_string();
     SEEN.with_borrow_mut(|s| s.rewards_asked = Some(std::time::Instant::now()));
-    let Ok(r) = crate::http::request("POST", "https://gql.twitch.tv/gql", &headers, body.as_bytes()).await else {
+    let Ok(r) = crate::http::read("POST", "https://gql.twitch.tv/gql", &headers, body.as_bytes()).await else {
         return;
     };
     if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
@@ -5497,6 +5545,7 @@ async fn seed(engine: &Rc<Engine>) {
     SEEN.with_borrow_mut(|s| {
         for (is_channel, sets) in [(false, global), (true, own)] {
             let Ok(sets) = sets else { continue };
+            s.badge_changes += 1;
             let map = if is_channel {
                 s.channel_badges_for.clone_from(&chan);
                 &mut s.channel_badges
@@ -6228,7 +6277,7 @@ pub(crate) mod tests {
         absorb_public_rewards(&json!({"customRewards": [{"id": "r7", "title": "Public", "cost": 2}]}));
         assert_eq!(reward_look("r7").unwrap().title, "Own");
         set_channel_primary_color("FFB4CB");
-        assert_eq!(channel_primary_color(), "#FFB4CB");
+        assert_eq!(SEEN.with_borrow(|s| s.primary_color.clone()), "#FFB4CB");
     }
 
     #[test]
@@ -6669,20 +6718,106 @@ pub(crate) mod tests {
         url
     }
 
-    /// A local subscriptions endpoint that answers every request with `status`.
-    async fn mock_subs(status: u16) -> String {
+    /// A local subscriptions endpoint: `status` answers each request, given how many came before it.
+    async fn mock_subs(status: impl Fn(usize) -> u16 + 'static) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/eventsub/subscriptions", listener.local_addr().unwrap());
         tokio::task::spawn_local(async move {
+            let mut asked = 0;
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf).await;
+                let status = status(asked);
+                asked += 1;
                 let reply = format!("HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
                 let _ = stream.write_all(reply.as_bytes()).await;
             }
         });
         url
+    }
+
+    /// An event Twitch had no answer for is asked for again, and only that one.
+    #[test]
+    fn an_event_that_failed_is_asked_for_again() {
+        crate::engine::tests::run(async {
+            let asked = Rc::new(std::cell::Cell::new(0));
+            let count = asked.clone();
+            let url = mock_subs(move |n| {
+                count.set(n + 1);
+                match n {
+                    0 => 503,
+                    9 => 429,
+                    _ => 202,
+                }
+            })
+            .await;
+            SUBS_URL.with_borrow_mut(|s| *s = url);
+            let refused = AtomicBool::new(false);
+            let failed = create_all_subscriptions("s", "t", "1", "1", crate::roles::Role::Broadcaster, &refused).await;
+            let all = asked.get();
+            assert_eq!(failed.len(), 2);
+            assert_eq!(failed[0].0, "channel.chat.message");
+            ask_again("s", "t", failed, &refused).await;
+            assert_eq!(asked.get(), all + 2);
+            SUBS_URL.with_borrow_mut(|s| *s = format!("{HELIX_URL}/eventsub/subscriptions"));
+        });
+    }
+
+    /// The chat's messages first and alone, then the rest a few at a time; none after the login was refused.
+    #[test]
+    fn events_are_asked_for_a_few_at_a_time_and_stop_with_the_login() {
+        use std::cell::Cell;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (refused_at, asked) in [(usize::MAX, 64..=64), (0, 1..=1), (10, 11..=14)] {
+            crate::engine::tests::run(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/eventsub/subscriptions", listener.local_addr().unwrap());
+                let (kinds, now, most) = (
+                    Rc::new(RefCell::new(Vec::new())),
+                    Rc::new(Cell::new(0)),
+                    Rc::new(Cell::new(0)),
+                );
+                let (seen, busy, peak) = (kinds.clone(), now.clone(), most.clone());
+                tokio::task::spawn_local(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let (seen, busy, peak) = (seen.clone(), busy.clone(), peak.clone());
+                        tokio::task::spawn_local(async move {
+                            let mut buf = [0u8; 4096];
+                            while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                                let at = seen.borrow().len();
+                                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                let body: Value = serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+                                seen.borrow_mut().push(body["type"].as_str().unwrap().to_owned());
+                                busy.set(busy.get() + 1);
+                                if at > 0 {
+                                    peak.set(peak.get().max(busy.get()));
+                                } else {
+                                    assert_eq!(busy.get(), 1);
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                                assert!(at > 0 || seen.borrow().len() == 1, "the chat waits for nothing else");
+                                busy.set(busy.get() - 1);
+                                let status = if at >= refused_at { 401 } else { 202 };
+                                let reply = format!("HTTP/1.1 {status} X\r\nContent-Length: 2\r\n\r\n{{}}");
+                                if stream.write_all(reply.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                });
+                SUBS_URL.with_borrow_mut(|s| *s = url);
+                let refused = AtomicBool::new(false);
+                create_all_subscriptions("s", "t", "1", "1", crate::roles::Role::Broadcaster, &refused).await;
+                SUBS_URL.with_borrow_mut(|s| *s = format!("{HELIX_URL}/eventsub/subscriptions"));
+                let kinds = kinds.borrow();
+                assert_eq!(kinds[0], "channel.chat.message");
+                assert!(asked.contains(&kinds.len()), "{}", kinds.len());
+                assert_eq!(refused.load(Ordering::Relaxed), refused_at < 64);
+                assert!(most.get() <= SUBS_AT_ONCE && (refused_at == 0 || most.get() > 1));
+            });
+        }
     }
 
     #[test]
@@ -6740,6 +6875,59 @@ pub(crate) mod tests {
             );
             runner.disconnect();
         });
+    }
+
+    // The words of a message (`input0`...) are only made when something reads them, and a command's own then
+    // take the place of the first ones: those past them are still the message's.
+    #[test]
+    fn the_words_of_a_message_are_there_for_whoever_reads_them() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let words = json!([{"type": 1020, "logLevel": 1, "message": "T %actionName% %input0% %input1% %input2% %inputEscaped3%"}]);
+        let act = |name: &str, on: bool, trigger: Value| json!({"id": name, "name": name, "enabled": on, "triggers": [trigger], "subActions": words});
+        let engine = crate::engine::tests::engine(json!({"actions": [
+            act("command", true, json!({"type": 401, "commandId": "c", "enabled": true})),
+            act("message", false, json!({"type": 133, "enabled": true}))]}));
+        let said = |text: &str| {
+            let event = json!({"chatter_user_id": "2", "chatter_user_login": "ana", "chatter_user_name": "Ana",
+                "message_id": text, "message": {"text": text}});
+            handle_notification(
+                &engine,
+                &Default::default(),
+                engine.cfg_tx(),
+                "channel.chat.message",
+                &event,
+            );
+        };
+        let tells = [(T_CHAT_MESSAGE, "ChatMessage")];
+        let reads = |text: &str| engine.reads_words(text, "Twitch", &tells);
+        let out = crate::engine::tests::run(async {
+            assert!(!reads("!hi"));
+            engine.change(|c| {
+                c.commands = serde_json::from_value(json!([{"id": "c", "name": "hi", "enabled": true, "mode": 0,
+                    "command": "!hi", "location": 0, "sources": 1}]))
+                .unwrap();
+            });
+            assert!(reads("!hi") && !reads("hi"));
+            said("!hi there my friend");
+            crate::engine::tests::settle().await;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let page = [("Twitch".to_owned(), ["ChatMessage".to_owned()].into())].into();
+            engine.listen(1, &page, &tx);
+            assert!(reads("hi"));
+            said("hello page");
+            let heard: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(heard["data"]["input1"], "page");
+            engine.unlisten(1);
+            assert!(!reads("hi"));
+            engine.change(|c| c.actions.actions[1].enabled = true);
+            assert!(reads("hi"));
+            said("a b c");
+            crate::engine::tests::settle().await;
+        });
+        assert_eq!(
+            out,
+            ["T command there my friend friend", "T message a b c %inputEscaped3%"]
+        );
     }
 
     #[test]
@@ -6857,7 +7045,7 @@ pub(crate) mod tests {
                 "payload": {"session": {"id": "s1", "keepalive_timeout_seconds": 10}},
             });
             let url = mock_eventsub(Some(welcome)).await;
-            let subs = mock_subs(401).await;
+            let subs = mock_subs(|_| 401).await;
             SUBS_URL.with_borrow_mut(|s| *s = subs);
             let session = bot_eventsub(engine.clone(), cfg.clone(), url, account("10", "me", "t"));
             let ended = tokio::time::timeout(Duration::from_secs(5), session).await;

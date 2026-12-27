@@ -9,31 +9,6 @@
 //! Triggers:
 //! - 15001: MidiMessage
 
-pub const T_MIDI_MESSAGE: u32 = 15001;
-
-pub const S_KEYBOARD_PRESS: u32 = 1012;
-pub const S_MIDI_NOTE_ON: u32 = 9001;
-pub const S_MIDI_CONTROL_CHANGE: u32 = 9002;
-pub const S_MIDI_GENERIC: u32 = 9003;
-
-/// Format modifier flags (1 = Alt, 2 = Control, 4 = Shift, 8 = Windows) into a human string.
-pub fn format_modifiers(modifiers: u32) -> String {
-    let mut parts = Vec::new();
-    if modifiers & 2 != 0 {
-        parts.push("Control");
-    }
-    if modifiers & 1 != 0 {
-        parts.push("Alt");
-    }
-    if modifiers & 4 != 0 {
-        parts.push("Shift");
-    }
-    if modifiers & 8 != 0 {
-        parts.push("Windows");
-    }
-    parts.join(" + ")
-}
-
 /// Find a named key in the same table used by the hotkey editor.
 fn keyboard_vk(key: &str) -> Option<u16> {
     crate::hotkeys::keys()
@@ -97,16 +72,6 @@ pub fn simulate_keyboard_press(key: &str, modifiers: u32) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn modifier_formatting() {
-        assert_eq!(format_modifiers(0), "");
-        assert_eq!(format_modifiers(1), "Alt");
-        assert_eq!(format_modifiers(2), "Control");
-        assert_eq!(format_modifiers(3), "Control + Alt");
-        assert_eq!(format_modifiers(7), "Control + Alt + Shift");
-        assert_eq!(format_modifiers(15), "Control + Alt + Shift + Windows");
-    }
 
     #[test]
     fn keyboard_press_simulation() {

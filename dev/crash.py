@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Crashes a release build on purpose and checks that it comes back (Linux). About a minute.
 
-    python3 -P dev/crash.py target/release/Streamerz
+    python3 -P dev/crash.py target/release/Streamerz [DISPLAY]
 
 It runs hidden, in its own folder, with a pretend OBS, on the display and the private D-Bus of
 dev/hidden.py. Each crash must bring a new Streamerz that is hidden too, whose server answers and that
@@ -65,7 +65,7 @@ def work():
             "obs": {"connections": [{
                 "id": "c0000000-0000-4000-8000-000000000001", "name": "Test", "host": "127.0.0.1", "port": obs,
                 "password": "", "version": 5, "autoConnect": True, "reconnect": True}]}}))
-        env = dict(os.environ, DISPLAY=":99", HOME=folder, XDG_CONFIG_HOME=folder,
+        env = dict(os.environ, DISPLAY=sys.argv[2] if len(sys.argv) > 2 else ":99", HOME=folder, XDG_CONFIG_HOME=folder,
                    XDG_CACHE_HOME=f"{folder}/cache", XDG_DATA_HOME=f"{folder}/data")
         for key in ("WAYLAND_DISPLAY", "STREAMERZ_CONFIG", "STREAMERZ_DEV"):
             env.pop(key, None)
@@ -93,6 +93,8 @@ def work():
                 print(f"{name}: back and connected to OBS after {time.monotonic() - began:.1f} s", flush=True)
             reports = list(Path(folder).glob("**/logs/crash-*.txt"))
             print(f"{len(reports)} crash reports", flush=True)
+            if len(reports) != 3:
+                raise RuntimeError(f"FAILED: 3 crashes, {len(reports)} reports")
             # Not a fault: one that is only sent, and nobody watches for, doesn't end the program.
             os.kill(pid, signal.SIGABRT)
             until("the last one ends", lambda: running(binary)[0] is None)

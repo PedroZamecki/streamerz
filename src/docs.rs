@@ -2,8 +2,13 @@
 //! (`docs/*.md`), built into the binary so the MCP server answers from them with nothing on disk. Each
 //! entry is a `## Title` section with a `- Kind:` and a `- Code:` line under it.
 
-// (path, text) of every file in docs/, from build.rs.
+// `DOCS`, the (path, text) of every page in docs/reference, where each entry is in them (`REFERENCE`), and the names
+// of the guides (`GUIDES`), from build.rs.
 include!(concat!(env!("OUT_DIR"), "/docs.rs"));
+
+/// The guides, packed: they are read whole and rarely, where the reference is behind every form.
+static GUIDES_PACK: streamerz_common::pack::Pack =
+    streamerz_common::pack::Pack(include_bytes!(concat!(env!("OUT_DIR"), "/guides.pack")));
 
 /// One trigger's or sub-action's page.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,10 +58,7 @@ fn entries_in(file: &'static str, text: &str) -> Vec<Entry> {
 /// Every entry of the reference, parsed from the files (to check `REFERENCE` against).
 #[cfg(test)]
 pub fn entries() -> Vec<Entry> {
-    DOCS.iter()
-        .filter(|(p, _)| p.starts_with("reference/") && !p.ends_with("README.md"))
-        .flat_map(|(p, t)| entries_in(p, t))
-        .collect()
+    DOCS.iter().flat_map(|(p, t)| entries_in(p, t)).collect()
 }
 
 /// Where the page of a `kind` and `code` is in [`REFERENCE`].
@@ -207,27 +209,28 @@ pub fn available(kind: &str, code: u32) -> bool {
     }
     !matches!(code, 1 | 116..=117 | 123 | 143 | 168 | 170 | 172 | 497..=498 | 602 | 705 | 707
         | 801..=802 | 806 | 4013 | 4021..=4022 | 4031 | 5001 | 6001..=6004 | 9001..=9007
-        | 17001 | 17004 | 19001..=19011 | 20001..=20009 | 21001..=21020 | 21301..=21302
+        | 11002..=11004 | 17001 | 17004 | 19001..=19011 | 20001..=20009 | 21001..=21020 | 21301..=21302
         | 21341..=21342 | 21351..=21390 | 21401..=21426 | 21501..=21502 | 23001..=23002
         | 27001..=27012 | 30001..=30004 | 33001..=33012 | 35026..=35027)
 }
 
 /// The public guides and the reference index, by name.
-pub fn guides() -> Vec<&'static str> {
-    DOCS.iter()
-        .map(|(p, _)| *p)
-        .filter(|p| !p.starts_with("reference/") || *p == "reference/README.md")
-        .collect()
+pub fn guides() -> &'static [&'static str] {
+    GUIDES
 }
 
-/// A guide by name (with or without `.md`, any case).
-pub fn guide(name: &str) -> Option<&'static str> {
+/// A guide by name, or a file of the reference (with or without `.md`, any case).
+pub fn guide(name: &str) -> Option<String> {
     // Lower case first, so "GUIDE.MD" loses its extension too.
     let want = name.trim().to_lowercase();
     let want = want.trim_end_matches(".md");
+    let wanted = |path: &str| path.to_lowercase().trim_end_matches(".md") == want;
+    if let Some(name) = GUIDES.iter().find(|name| wanted(name)) {
+        return String::from_utf8(GUIDES_PACK.get(name)?).ok();
+    }
     DOCS.iter()
-        .find(|(p, _)| p.to_lowercase().trim_end_matches(".md") == want)
-        .map(|(_, t)| *t)
+        .find(|(path, _)| wanted(path))
+        .map(|(_, text)| (*text).to_owned())
 }
 
 /// Entries whose title or text has every word of `query`, best first (title matches before text).
@@ -268,6 +271,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn every_guide_reads_as_its_file() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for name in guides() {
+            let file = match *name {
+                "README.md" | "CHAT.md" | "PLUGINS.md" => root.join(name),
+                _ => root.join("docs").join(name.trim_start_matches("docs/")),
+            };
+            assert_eq!(guide(name), std::fs::read_to_string(file).ok(), "{name}");
+        }
+        assert_eq!(guide("overlays"), guide("OVERLAYS.MD"));
+        assert!(guide("reference/triggers/inputs-midi-hotkeys-mouse").is_some_and(|text| text.contains("Mouse Click")));
+        assert_eq!(guide("no such guide"), None);
+    }
 
     #[test]
     fn sections_are_read_by_kind_and_code() {
@@ -371,29 +389,29 @@ mod tests {
     fn the_public_guide_names_are_unique_and_reachable() {
         let names = guides();
         let mut seen = std::collections::HashSet::new();
-        for name in &names {
+        for name in names {
             let key = name.trim_end_matches(".md").to_lowercase();
             assert!(seen.insert(key.clone()), "duplicate guide {name}");
             let text = guide(name).unwrap_or_else(|| panic!("missing guide {name}"));
             assert!(!text.is_empty());
-            assert_eq!(guide(&name.to_uppercase()), Some(text));
+            assert_eq!(guide(&name.to_uppercase()).as_ref(), Some(&text));
             assert_eq!(guide(&key), Some(text));
         }
         assert!(names.contains(&"reference/README.md"));
-        assert_eq!(guide("CHAT"), Some(include_str!("../CHAT.md")));
-        assert_eq!(guide("docs/chat"), Some(include_str!("../docs/CHAT.md")));
+        assert_eq!(guide("CHAT").as_deref(), Some(include_str!("../CHAT.md")));
+        assert_eq!(guide("docs/chat").as_deref(), Some(include_str!("../docs/CHAT.md")));
         assert_eq!(
-            guide("reference/README"),
+            guide("reference/README").as_deref(),
             Some(include_str!("../docs/reference/README.md"))
         );
         for internal in [
-            "REVIEW_1.6.0",
-            "EXTENSIONS_PLAN",
-            "MEMORY-EXPERIMENTS",
+            "PLAN",
+            "RECOVERY",
+            "PERFORMANCE",
             "UNTESTED",
-            "FEATURE-AUDIT",
+            "MODERATION-FEASIBILITY",
             "TESTING",
-            "UI-REVIEW-1.7.1",
+            "UI",
             "no such guide",
         ] {
             assert!(guide(internal).is_none(), "{internal}");

@@ -138,7 +138,7 @@ pub fn emit_cross_moderation_applied(engine: &Rc<Engine>, args: &Obj) {
         args,
         |_| true,
     );
-    engine.emit("Moderation", "CrossPlatformModerationApplied", || json!(args));
+    engine.emit("Moderation", "CrossPlatformModerationApplied", || args);
 }
 
 pub fn emit_linked_moderation_event(engine: &Rc<Engine>, platform: &str, kind: LinkedModerationEvent, args: &Obj) {

@@ -9,6 +9,7 @@ main {
 .vertical main { width:1080px; height:1920px }
 canvas, .cover { position:absolute; inset:0; width:100%; height:100% }
 h1, h2, p { margin:0; font-weight:inherit; font-size:inherit }
+.few { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; overflow-wrap:anywhere }
 .one { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .display { font-family:var(--display),var(--text),sans-serif }
 /* A chat line, as streamerz.line() draws it. */

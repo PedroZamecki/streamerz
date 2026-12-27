@@ -1,22 +1,34 @@
 //! The chat window's side of the engine: every platform's chat (through `Engine::chat`) kept in one
 //! bounded log, recent history from the platform (memory only) merged before a divider,
-//! the emotes seen per platform, and sending to one platform or several with each platform's emote format.
+//! the Kick emotes seen, and sending to one platform or several with each platform's emote format.
 
 use super::Engine;
 use crate::commands::Chat;
 use crate::i18n::tr;
 use crate::model::Obj;
+use crate::packed::Packed;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+/// Every platform, in the order they are listed.
 pub const PLATFORMS: [&str; 4] = ["twitch", "youtube", "kick", "tiktok"];
+
+/// A platform's name as people read it.
+pub fn platform_name(platform: &str) -> &'static str {
+    match platform {
+        "twitch" => "Twitch",
+        "youtube" => "YouTube",
+        "kick" => "Kick",
+        _ => "TikTok",
+    }
+}
 
 /// Historical lines kept per platform across restarts / on room join.
 const KEEP_HISTORY: usize = 100;
-/// Emotes remembered per platform (the most recent).
+/// Kick emotes remembered (the most recent).
 const EMOTES: usize = 300;
 
 fn is_false(b: &bool) -> bool {
@@ -486,9 +498,8 @@ pub struct Log {
     seen_seq: u64,
     /// Incremented when room history / welcome lines are spliced in so UI panes resync cleanly.
     reset_gen: u64,
-    /// Per platform, each emote's raw token (Twitch "Kappa", YouTube ":yt:", Kick "[emote:1:KEKW]") and
-    /// picture URL.
-    emotes: [VecDeque<(String, String)>; 4],
+    /// The Kick emotes seen, as Kick writes them ("[emote:1:KEKW]"): what a name typed here is sent as.
+    kick_emotes: VecDeque<String>,
     /// What each chatter's messages said about them, indexed by platform then user id.
     users: [HashMap<String, Seen>; 4],
     /// Min-heap of `(last_seen, platform_idx, user_id)` for O(log N) exact LRU eviction of `users`.
@@ -541,15 +552,6 @@ pub struct Poll {
     pub over: Option<u64>,
 }
 
-/// What a platform's chat is doing, for the notice over it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ChatState {
-    /// Chat is connected, regardless of whether the stream is live.
-    Connected,
-    /// Not connected.
-    Down,
-}
-
 /// How long a finished poll's card stays.
 const POLL_AFTER: u64 = 20_000;
 
@@ -593,25 +595,27 @@ const ASK_FOR: std::time::Duration = std::time::Duration::from_secs(20);
 /// How long a user card's lookup is reused.
 const CARD_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-/// One thing a chatter said: when, the words, and the emotes in them (name and picture).
-#[derive(Clone, Default)]
-pub struct Said {
-    pub time: String,
-    pub text: String,
-    pub emotes: Vec<(String, String)>,
-}
-
 /// A chatter, as seen in chat this session.
 #[derive(Clone, Default)]
 pub struct Seen {
     /// Their latest message's arguments about them (userName, isSubscribed, pronouns...).
-    pub args: Obj,
+    args: Packed,
     /// Display name or TikTok handle as seen in chat.
     pub name: String,
     pub messages: u32,
-    /// When they first chatted (a time of day), and the recency counter of their latest message.
-    pub first: String,
+    /// The recency counter of their latest message.
     last: u64,
+}
+
+impl Seen {
+    pub fn args(&self) -> Obj {
+        self.args.read()
+    }
+
+    /// One of them, when it is a text.
+    pub fn text(&self, name: &str) -> Option<String> {
+        self.args.get(name)?.as_str().map(str::to_owned)
+    }
 }
 
 /// Unix seconds as a chat line's time, as the user reads times.
@@ -621,28 +625,28 @@ pub fn local_hhmm(unix_secs: i64) -> String {
 
 /// Whether an argument is about the user rather than the message.
 fn about_user(k: &str) -> bool {
-    const ABOUT: [&str; 19] = [
-        "user",
-        "uniqueId",
-        "isSubscribed",
-        "isModerator",
-        "isVip",
-        "isVerified",
-        "isMember",
-        "isSponsor",
-        "isOwner",
-        "isFollow",
-        "pronoun",
-        "follow",
-        "gifter",
-        "member",
-        "months",
-        "subscri",
-        "tier",
-        "profile",
-        "team",
-    ];
-    ABOUT.iter().any(|p| k.starts_with(p))
+    // By their first letter: every argument of every message is asked about.
+    let about: &[&str] = match k.as_bytes().first() {
+        Some(b'u') => &["user", "uniqueId"],
+        Some(b'i') => &[
+            "isSubscribed",
+            "isModerator",
+            "isVip",
+            "isVerified",
+            "isMember",
+            "isSponsor",
+            "isOwner",
+            "isFollow",
+        ],
+        Some(b'p') => &["pronoun", "profile"],
+        Some(b'f') => &["follow"],
+        Some(b'g') => &["gifter"],
+        Some(b'm') => &["member", "months"],
+        Some(b's') => &["subscri"],
+        Some(b't') => &["tier", "team"],
+        _ => &[],
+    };
+    about.iter().any(|p| k.starts_with(p))
 }
 
 fn index(platform: &str) -> Option<usize> {
@@ -660,7 +664,7 @@ pub fn shown(token: &str) -> &str {
 
 /// `text` written for `platform`: Kick emotes as Kick's tags (from `known` or Kick's loaded emote
 /// catalog), Kick tags pasted for another platform as their names. Unicode emoji go as they are.
-pub fn for_platform(text: &str, platform: &str, kick_known: &[String]) -> String {
+pub fn for_platform(text: &str, platform: &str, kick_known: &VecDeque<String>) -> String {
     text.split(' ')
         .map(|w| {
             if platform == "kick" {
@@ -717,19 +721,20 @@ impl Log {
         self.trimmed_total += 1;
     }
 
-    fn record_seen(&mut self, i: usize, user_id: &str, name: &str, args: &Obj, time_fn: impl FnOnce() -> String) {
+    fn record_seen(&mut self, i: usize, user_id: &str, name: &str, args: &Obj) {
         self.seen_seq += 1;
         let last_seen = self.seen_seq;
+        let about = args
+            .iter()
+            .filter(|(k, v)| about_user(k) && !v.is_array() && !v.is_object());
         if let Some(seen) = self.users[i].get_mut(user_id) {
             seen.messages += 1;
             seen.last = last_seen;
             seen.name.clear();
             seen.name.push_str(name);
-            seen.args.clear();
-            for (k, v) in args {
-                if about_user(k) && !v.is_array() && !v.is_object() {
-                    seen.args.insert(k.clone(), v.clone());
-                }
+            // Almost always what they said before.
+            if !seen.args.is(about.clone()) {
+                seen.args = Packed::new(about);
             }
             return;
         }
@@ -750,19 +755,12 @@ impl Log {
                 }
             }
         }
-        let mut kept_args = Obj::new();
-        for (k, v) in args {
-            if about_user(k) && !v.is_array() && !v.is_object() {
-                kept_args.insert(k.clone(), v.clone());
-            }
-        }
         self.users[i].insert(
             user_id.to_owned(),
             Seen {
-                args: kept_args,
+                args: Packed::new(about),
                 name: name.to_owned(),
                 messages: 1,
-                first: time_fn(),
                 last: last_seen,
             },
         );
@@ -868,14 +866,26 @@ impl Log {
         removed
     }
 
-    fn remember_emote(&mut self, i: usize, token: String, url: String) {
-        let seen = &mut self.emotes[i];
-        if let Some(at) = seen.iter().position(|x| x.0 == token) {
+    fn remember_kick_emote(&mut self, name: &str, url: &str) {
+        let token = if let Some(tag) = crate::emotes::kick_tag(name) {
+            tag
+        } else if let Some(id) = url
+            .strip_prefix("https://files.kick.com/emotes/")
+            .and_then(|s| s.strip_suffix("/fullsize"))
+        {
+            let name = shown(name);
+            crate::emotes::remember_kick_tag(name, id);
+            format!("[emote:{id}:{name}]")
+        } else {
+            name.to_owned()
+        };
+        let seen = &mut self.kick_emotes;
+        if let Some(at) = seen.iter().position(|x| *x == token) {
             seen.remove(at);
         } else if seen.len() == EMOTES {
             seen.pop_front();
         }
-        seen.push_back((token, url));
+        seen.push_back(token);
     }
 }
 
@@ -993,6 +1003,7 @@ impl Engine {
             let mut st = self.st.borrow_mut();
             st.kick_chatters = None;
             st.kick_chatters_failed = false;
+            st.chat_log.kick_emotes.clear();
         }
         {
             let log = &mut self.st.borrow_mut().chat_log;
@@ -1002,7 +1013,6 @@ impl Engine {
             log.ended.retain(|p| p != platform);
             if let Some(i) = index(platform) {
                 log.viewers[i] = None;
-                log.emotes[i].clear();
                 log.users[i].clear();
                 log.user_lru.retain(|e| usize::from(e.0 .1) != i);
             }
@@ -1020,7 +1030,9 @@ impl Engine {
         if self.memory_saver {
             return;
         }
-        let Some(p_idx) = index(platform) else { return };
+        if index(platform).is_none() {
+            return;
+        }
         self.role_from_history(platform, &fetched);
         {
             let mut guard = self.chat_log_mut();
@@ -1047,23 +1059,10 @@ impl Engine {
                 f.historical = true;
                 f.note = false;
                 f.welcome = false;
-                for (name, url) in &f.emotes {
-                    let tok = if platform == "kick" {
-                        if let Some(tag) = crate::emotes::kick_tag(name) {
-                            tag
-                        } else if let Some(id) = url
-                            .strip_prefix("https://files.kick.com/emotes/")
-                            .and_then(|s| s.strip_suffix("/fullsize"))
-                        {
-                            crate::emotes::remember_kick_tag(name, id);
-                            format!("[emote:{id}:{name}]")
-                        } else {
-                            name.clone()
-                        }
-                    } else {
-                        name.clone()
-                    };
-                    log.remember_emote(p_idx, tok, url.clone());
+                if platform == "kick" {
+                    for (name, url) in &f.emotes {
+                        log.remember_kick_emote(name, url);
+                    }
                 }
                 if !history.iter().any(|m| same_msg(m, &f)) && !live.iter().any(|lv| same_msg(lv, &f)) {
                     seen.push(f.clone());
@@ -1142,24 +1141,10 @@ impl Engine {
             let mut guard = self.chat_log_mut();
             let log = &mut *guard;
             let Some(i) = index(&c.platform) else { return };
-            for e in &c.emotes {
-                let tok = if c.platform == "kick" {
-                    if let Some(tag) = crate::emotes::kick_tag(&e.0) {
-                        tag
-                    } else if let Some(id) =
-                        e.1.strip_prefix("https://files.kick.com/emotes/")
-                            .and_then(|s| s.strip_suffix("/fullsize"))
-                    {
-                        let name = self::shown(&e.0);
-                        crate::emotes::remember_kick_tag(name, id);
-                        format!("[emote:{id}:{name}]")
-                    } else {
-                        e.0.clone()
-                    }
-                } else {
-                    e.0.clone()
-                };
-                log.remember_emote(i, tok, e.1.clone());
+            if c.platform == "kick" {
+                for (name, url) in &c.emotes {
+                    log.remember_kick_emote(name, url);
+                }
             }
             let listening = self.listening("Chat", "Line");
             // With no history and no line left there is nothing below to match, confirm or keep.
@@ -1168,9 +1153,7 @@ impl Engine {
                 let handle = (c.platform == "tiktok")
                     .then(|| c.args.get("uniqueId").and_then(Value::as_str).filter(|s| !s.is_empty()))
                     .flatten();
-                log.record_seen(i, &c.user_id, handle.unwrap_or(&c.user), &c.args, || {
-                    crate::fmt::shown_time(&crate::fmt::now())
-                });
+                log.record_seen(i, &c.user_id, handle.unwrap_or(&c.user), &c.args);
                 drop(guard);
                 crate::host::chat();
                 return;
@@ -1179,13 +1162,7 @@ impl Engine {
             if c.platform == "twitch" {
                 line.raid_source = self.moderator_bridge.take_raider(&c.msg_id).map(String::into_boxed_str);
             }
-            log.record_seen(
-                i,
-                &c.user_id,
-                line.handle.as_deref().unwrap_or(&c.user),
-                &c.args,
-                || line.time.clone(),
-            );
+            log.record_seen(i, &c.user_id, line.handle.as_deref().unwrap_or(&c.user), &c.args);
             if only_seen {
                 drop(guard);
                 self.chat_to_overlays(&line, &avatar_of(&c.args));
@@ -1455,6 +1432,43 @@ impl Engine {
             .collect()
     }
 
+    /// The lines of the last `ms` milliseconds, oldest first, with how old each is. For a floating chat that starts
+    /// late or again, or shows something else now.
+    pub fn chat_since(self: &Rc<Self>, ms: u64) -> Vec<(u64, Value)> {
+        let now = crate::fmt::now_ms();
+        let age = |line: &Line| now.saturating_sub(line.ts.max(0) as u64);
+        let lines: Vec<Line> = {
+            let state = self.st.borrow();
+            let recent = state.chat_log.lines.iter().rev().take(200);
+            recent
+                .filter(|l| !l.note && !l.welcome && !l.local && !l.deleted && age(l) < ms)
+                .cloned()
+                .collect()
+        };
+        lines
+            .iter()
+            .rev()
+            .map(|line| (age(line), crate::core::chat::overlay_line(self, line, "")))
+            .collect()
+    }
+
+    /// The channels of a Shared Chat in the log, each once, with their platform.
+    pub fn chat_sources(&self) -> Vec<(String, SourceChannel)> {
+        let mut found: Vec<(String, SourceChannel)> = Vec::new();
+        for line in &self.st.borrow().chat_log.lines {
+            let Some(source) = line.source_channel.as_deref() else {
+                continue;
+            };
+            if !found
+                .iter()
+                .any(|(platform, known)| *platform == line.platform && known.id == source.id)
+            {
+                found.push((line.platform.clone(), source.clone()));
+            }
+        }
+        found
+    }
+
     /// The `seq` of the newest line (0: none yet).
     pub fn chat_last_seq(&self) -> u64 {
         self.st.borrow().chat_log.seq
@@ -1489,26 +1503,6 @@ impl Engine {
         }
     }
 
-    /// What chat said about a chatter this session.
-    /// What a chatter said, oldest first: time and text (this session's, and the history read when joining).
-    pub fn chatter_lines(&self, platform: &str, user_id: &str) -> Vec<Said> {
-        let st = self.st.borrow();
-        let mut v: Vec<Said> = st
-            .chat_log
-            .lines
-            .iter()
-            .filter(|l| l.platform == platform && l.user_id == user_id && !l.note && !l.deleted)
-            .map(|l| Said {
-                time: l.time.clone(),
-                text: l.text.clone(),
-                emotes: l.emotes.clone(),
-            })
-            .collect();
-        let drop = v.len().saturating_sub(100);
-        v.drain(..drop);
-        v
-    }
-
     /// Like `chat_sync`, for one chatter's messages (a user card's).
     pub fn chatter_sync(&self, platform: &str, user_id: &str, client_gen: u64, seq: u64) -> (u64, bool, Vec<Line>) {
         let st = self.st.borrow();
@@ -1522,51 +1516,6 @@ impl Engine {
             .cloned()
             .collect();
         (g, full, lines)
-    }
-
-    /// The badges a chatter wore in their last message here, and their names.
-    pub fn chatter_badges(&self, platform: &str, user_id: &str) -> Vec<(String, String, String)> {
-        let st = self.st.borrow();
-        let Some(l) = st
-            .chat_log
-            .lines
-            .iter()
-            .rev()
-            .find(|l| l.platform == platform && l.user_id == user_id && !l.note)
-        else {
-            return Vec::new();
-        };
-        // No badge list from the platform: their roles, drawn as the chat draws them.
-        let roles: Vec<(String, String)> = [
-            ("broadcaster", l.broadcaster),
-            ("moderator", l.moderator && !l.broadcaster),
-            ("vip", l.vip),
-            ("subscriber", l.subscriber),
-        ]
-        .into_iter()
-        .filter(|r| r.1)
-        .map(|r| (r.0.to_string(), String::new()))
-        .collect();
-        let badges = if l.badges.is_empty() { &roles } else { &l.badges };
-        badges
-            .iter()
-            .map(|(k, url)| {
-                // Twitch's pictures come from its badge sets, by set and version.
-                let url = if url.is_empty() && platform == "twitch" {
-                    crate::twitch::badge_url(k)
-                        .or_else(|| crate::twitch::badge_url(&format!("{k}/1")))
-                        .unwrap_or_default()
-                } else {
-                    url.clone()
-                };
-                let title = match platform {
-                    "twitch" => crate::twitch::badge_title(k),
-                    _ => None,
-                }
-                .unwrap_or_else(|| badge_name(k));
-                (k.clone(), url, title)
-            })
-            .collect()
     }
 
     /// A badge's name as the user reads it ("1-Year Subscriber" where the platform says it).
@@ -1820,12 +1769,7 @@ impl Engine {
             "tiktok" => {
                 let mut pic = self
                     .chatter(platform, user_id)
-                    .and_then(|seen| {
-                        seen.args
-                            .get("profilePictureUrl")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
+                    .and_then(|seen| seen.text("profilePictureUrl"))
                     .filter(|u| !u.is_empty());
                 let now = crate::fmt::now_secs();
                 let needs_refresh = match pic.as_deref() {
@@ -1839,9 +1783,8 @@ impl Engine {
                         let st = self.st.borrow();
                         st.chat_log.users[index("tiktok").unwrap()]
                             .get(user_id)
-                            .and_then(|u| u.args.get("uniqueId").and_then(Value::as_str))
+                            .and_then(|u| u.text("uniqueId"))
                             .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
                             .or_else(|| {
                                 st.chat_log
                                     .lines
@@ -1904,24 +1847,6 @@ impl Engine {
             }
         }
         seen
-    }
-
-    /// The emotes seen on `platform`, most recent first: display name and picture URL.
-    pub fn chat_emotes(&self, platform: &str) -> Vec<(String, String)> {
-        let Some(i) = index(platform) else {
-            return Vec::new();
-        };
-        let st = self.st.borrow();
-        let mut seen = std::collections::HashSet::<(&str, &str)>::new();
-        st.chat_log.emotes[i]
-            .iter()
-            .rev()
-            .filter_map(|e| {
-                let name = shown(&e.0);
-                seen.insert((name, e.1.as_str()))
-                    .then(|| (name.to_string(), e.1.clone()))
-            })
-            .collect()
     }
 
     /// Whether a platform is reading chat.
@@ -2178,25 +2103,6 @@ impl Engine {
     /// Whether the platform has reported that its stream ended.
     pub fn chat_stream_ended(&self, platform: &str) -> bool {
         self.st.borrow().chat_log.ended.iter().any(|p| p == platform)
-    }
-
-    /// What `platform`'s chat is doing now, independently of its stream.
-    pub fn chat_state(&self, platform: &str) -> ChatState {
-        if self.chat_connected(platform) {
-            ChatState::Connected
-        } else {
-            ChatState::Down
-        }
-    }
-
-    /// Connects `platform`'s chat (the notice's Reconnect).
-    pub fn chat_reconnect(self: &Rc<Self>, platform: &str) {
-        match platform {
-            "twitch" => self.twitch_start().connect(),
-            "youtube" => self.youtube_start().connect(),
-            "kick" => self.kick_start().connect(),
-            _ => self.tiktok_start().send(crate::tiktok::TikTokCmd::Connect),
-        }
     }
 
     /// The polls and predictions to show now.
@@ -2736,7 +2642,7 @@ impl Engine {
         let remembered = (platform == "tiktok" && line.handle.is_none())
             .then(|| self.chatter(platform, &line.user_id))
             .flatten()
-            .and_then(|s| s.args.get("uniqueId").and_then(Value::as_str).map(str::to_string));
+            .and_then(|s| s.text("uniqueId"));
         format!(
             "@{} {text}",
             line.handle
@@ -2760,14 +2666,10 @@ impl Engine {
             self.chat_note("twitch", "nothing connected to send to".into());
             return Vec::new();
         }
-        let kick_known: Vec<String> = self.st.borrow().chat_log.emotes[2]
-            .iter()
-            .map(|e| e.0.clone())
-            .collect();
         let mut queued = Vec::with_capacity(to.len());
         for &p in to {
             let bot = bot && p != "tiktok";
-            let text = for_platform(text, p, &kick_known);
+            let text = for_platform(text, p, &self.st.borrow().chat_log.kick_emotes);
             // A reply where the platform has them; a mention elsewhere.
             let reply_target = reply.filter(|l| l.platform == p);
             let reply_id = reply_target.filter(|l| !l.msg_id.is_empty() && matches!(p, "twitch" | "kick"));
@@ -3450,7 +3352,7 @@ mod tests {
             for i in 0..11 {
                 e.send_chat_list(&["tiktok"], &format!("reply {i}"), false, false, None);
             }
-            assert_eq!(e.tiktok_waiting(), 10);
+            assert_eq!(e.st.borrow().tiktok_out.len(), 10);
             let notes = |e: &Rc<Engine>| {
                 let (_, _, lines) = e.chat_sync(0, 0);
                 lines
@@ -3467,7 +3369,11 @@ mod tests {
             assert_eq!(notes(&e).len(), 2, "the first goes at once");
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             assert_eq!(notes(&e).len(), 3, "the next one half a second later");
-            assert_eq!(e.tiktok_waiting(), 7, "the third waits its half second out of the line");
+            assert_eq!(
+                e.st.borrow().tiktok_out.len(),
+                7,
+                "the third waits its half second out of the line"
+            );
             let said = notes(&e);
             assert!(said[1].starts_with("not sent: TikTok isn't connected"), "{said:?}");
             let (_, _, lines) = e.chat_sync(0, 0);
@@ -4096,6 +4002,39 @@ mod tests {
     }
 
     #[test]
+    fn floating_chat_shows_again_what_is_still_worth_its_seconds() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(serde_json::json!({"actions":[]}));
+            let now = crate::fmt::now_ms() as i64;
+            for (n, (ago, note, deleted)) in [
+                (90_000, false, false),
+                (20_000, false, false),
+                (9_000, true, false),
+                (8_000, false, true),
+                (5_000, false, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                e.chat_log_mut().lines.push_back(Line {
+                    platform: "twitch".into(),
+                    user: "Sam".into(),
+                    text: format!("line {n}"),
+                    ts: now - ago,
+                    note,
+                    deleted,
+                    ..Default::default()
+                });
+            }
+            let lines = e.chat_since(30_000);
+            let said: Vec<_> = lines.iter().map(|(_, line)| line["text"].as_str().unwrap()).collect();
+            assert_eq!(said, ["line 1", "line 4"]);
+            assert!((20_000..21_000).contains(&lines[0].0), "{}", lines[0].0);
+        });
+    }
+
+    #[test]
     fn memory_saver_forwards_chat_without_keeping_history() {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
@@ -4262,7 +4201,7 @@ mod tests {
 
     #[test]
     fn emotes_per_platform() {
-        let known = vec!["[emote:37226:KEKW]".to_string()];
+        let known = VecDeque::from(["[emote:37226:KEKW]".to_string()]);
         assert_eq!(shown("[emote:37226:KEKW]"), "KEKW");
         assert_eq!(shown(":yt:"), ":yt:");
         assert_eq!(for_platform("hi KEKW 😀", "kick", &known), "hi [emote:37226:KEKW] 😀");
@@ -4486,7 +4425,7 @@ mod tests {
         for _ in 0..5000 {
             roll = roll.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             let who = ((roll >> 16) as usize % 4, format!("u{}", (roll >> 18) % 150));
-            log.record_seen(who.0, &who.1, "n", &args, String::new);
+            log.record_seen(who.0, &who.1, "n", &args);
             order.retain(|o| *o != who);
             order.push(who);
             if order.len() > 256 {
@@ -4596,9 +4535,9 @@ mod tests {
                 e.chat_stream(platform, false);
                 assert_eq!(e.chat_viewers()[i], None);
                 assert!(e.chat_stream_ended(platform));
-                assert_eq!(e.chat_state(platform), ChatState::Connected);
+                assert!(e.chat_connected(platform));
                 e.simulate_chat_connection(platform, Some(false));
-                assert_eq!(e.chat_state(platform), ChatState::Down);
+                assert!(!e.chat_connected(platform));
                 assert!(e
                     .chat_sync(u64::MAX, 0)
                     .2
@@ -4606,7 +4545,7 @@ mod tests {
                     .any(|line| line.platform == platform && line.text == "hello"));
                 e.chat_stream(platform, true);
                 assert!(!e.chat_stream_ended(platform));
-                assert_eq!(e.chat_state(platform), ChatState::Down);
+                assert!(!e.chat_connected(platform));
                 e.chat_stream(platform, false);
                 e.chat_forget(platform);
                 assert!(!e.chat_stream_ended(platform));
@@ -4778,7 +4717,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_emotes_unknown_platform_and_non_adjacent_dedup_and_local_without_history() {
+    fn kick_emotes_are_kept_once_and_forgotten_with_the_channel_and_local_needs_history() {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
             let mut c = crate::Config::default();
@@ -4791,26 +4730,17 @@ mod tests {
             let cfg = std::sync::Arc::new(tx);
             let e = Engine::new(cfg.clone(), |_| {});
 
-            // Unknown platform returns empty instead of Twitch's emotes.
-            {
-                let mut log = e.chat_log_mut();
-                log.remember_emote(0, "Kappa".into(), "https://x/k.png".into());
-                log.remember_emote(2, "[emote:1:KEKW]".into(), "https://x/kekw.png".into());
-                log.remember_emote(2, "[emote:2:LUL]".into(), "https://x/lul.png".into());
-                log.remember_emote(2, "KEKW".into(), "https://x/kekw.png".into());
+            // Said again, an emote is the most recent, not a second one.
+            for (name, id) in [("ZKEKW", "1"), ("ZLUL", "2"), ("ZKEKW", "1")] {
+                let url = format!("https://files.kick.com/emotes/{id}/fullsize");
+                e.chat_log_mut().remember_kick_emote(name, &url);
             }
-            assert!(e.chat_emotes("unknown").is_empty());
-            // Non-adjacent duplicate ("KEKW" + "[emote:1:KEKW]") is deduplicated, keeping most recent order.
             assert_eq!(
-                e.chat_emotes("kick"),
-                vec![
-                    ("KEKW".to_string(), "https://x/kekw.png".to_string()),
-                    ("LUL".to_string(), "https://x/lul.png".to_string()),
-                ]
+                e.st.borrow().chat_log.kick_emotes,
+                ["[emote:2:ZLUL]", "[emote:1:ZKEKW]"]
             );
-            // chat_forget clears emotes of that platform too.
             e.chat_forget("kick");
-            assert!(e.chat_emotes("kick").is_empty());
+            assert!(e.st.borrow().chat_log.kick_emotes.is_empty());
 
             // chat_local returns None when save_history is disabled.
             cfg.send_modify(|c| c.window.chat.save_history = false);

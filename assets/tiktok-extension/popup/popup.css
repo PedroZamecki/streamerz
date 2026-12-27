@@ -32,23 +32,6 @@
   }
 }
 
-@supports (color: light-dark(#000, #fff)) {
-  :root {
-    --canvas: light-dark(#F7F7F8, #101012);
-    --card: light-dark(#FFFFFF, #18181B);
-    --ink: light-dark(#18181B, #FAFAFA);
-    --quiet: light-dark(#52525B, #B4B4BE);
-    --rule: light-dark(#DEDEE3, #303036);
-    --boundary: light-dark(#71717A, #A1A1AA);
-    --accent: light-dark(#6640BC, #C4B5FD);
-    --on-accent: light-dark(#FFFFFF, #142338);
-    --ready: light-dark(#116342, #6EE7B7);
-    --busy: light-dark(#6640BC, #C4B5FD);
-    --attention: light-dark(#81521E, #EDBC7A);
-    --failure: light-dark(#A62730, #FFB4B4);
-  }
-}
-
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 

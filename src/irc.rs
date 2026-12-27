@@ -492,7 +492,7 @@ async fn session(
                 ("Content-Type".to_string(), "application/json".to_string()),
             ];
             let body = serde_json::json!({"query":"query($login: String!) { user(login: $login) { stream { viewersCount } } }", "variables":{"login":count_channel}});
-            let count = match crate::http::request(
+            let count = match crate::http::read(
                 "POST",
                 "https://gql.twitch.tv/gql",
                 &headers,

@@ -349,7 +349,7 @@ pub fn made_up(rule: &Value) -> (u32, crate::model::Obj) {
         let n = json!(worth.round() as u64);
         for key in [
             "bits",
-            "kicks",
+            "kicks.amount",
             "viewers",
             "viewerCount",
             "gifts",
@@ -491,7 +491,7 @@ mod tests {
     fn a_rule_is_played_with_an_event_that_matches_it() {
         let (code, args) = made_up(&json!({"when": "Cheer", "from": "Kick", "min": 500, "max": 0}));
         assert_eq!(code, 35025);
-        assert_eq!(args["kicks"], 500);
+        assert_eq!(args["kicks.amount"], 500);
         let (code, args) = made_up(&json!({"when": "Raid", "from": "Any", "min": 0, "max": 50}));
         assert_eq!((code, args["viewers"].clone()), (107, json!(50)));
         let (code, _) = made_up(&json!({"when": "Gift sub", "from": "TikTok"}));

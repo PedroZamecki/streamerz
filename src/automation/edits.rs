@@ -35,6 +35,7 @@ pub fn shown(widget: &W, value: Option<&Value>) -> Value {
             })
             .unwrap_or_default()
             .into(),
+        W::MouseButton => value.and_then(Value::as_u64).unwrap_or(0).into(),
         W::Checks(_) => value.filter(|v| v.is_array()).cloned().unwrap_or_else(|| json!([])),
         _ => text(value).replace("\r\n", "\n").into(),
     }
@@ -210,8 +211,15 @@ pub fn apply(fields: &[F], original: &Obj, changes: &[Value]) -> Result<Obj, Str
             W::Text | W::Secret => input()?.into(),
             W::MouseButton => value.as_u64().filter(|button| *button <= 5).ok_or_else(invalid)?.into(),
             W::Keys => {
-                let code = value["key"].as_i64().filter(|code| *code != 0).ok_or_else(invalid)?;
-                let modifiers = value["modifiers"].as_u64().ok_or_else(invalid)?;
+                let key = &value["key"];
+                let code = key.as_i64().or_else(|| key.as_str()?.parse().ok());
+                let code = code.filter(|code| *code != 0).ok_or_else(invalid)?;
+                // A mask, or a check box for each.
+                let modifiers = match value["modifiers"].as_u64() {
+                    Some(mask) => mask,
+                    None if value["ctrl"].is_boolean() => crate::hotkeys::mask_of(value),
+                    None => return Err(invalid()),
+                };
                 draft.insert("modifierMask".into(), modifiers.into());
                 code.into()
             }

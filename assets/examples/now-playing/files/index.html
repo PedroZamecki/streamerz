@@ -13,10 +13,11 @@
   #card { position: relative; display: flex; align-items: center; gap: 1.1em; box-sizing: border-box;
     width: 100%; max-width: 30em; padding: .9em 1.3em .9em .9em; border-radius: var(--radius, 18px);
     overflow: hidden; box-shadow: 0 .22em 0 rgba(0, 0, 0, .38);
-    transition: opacity .5s ease, transform .6s cubic-bezier(.2, .8, .2, 1); }
+    transition: opacity .5s ease, transform .6s cubic-bezier(.2, .8, .2, 1), visibility .6s; }
   .right #card { flex-direction: row-reverse; padding: .9em .9em .9em 1.3em; text-align: right; }
-  /* Away: where it waits while nothing plays. Each animation hides it its own way. */
-  #card.away { opacity: 0; }
+  /* Away: where it waits while nothing plays. Each animation hides it its own way. Hidden once it is gone, so the
+     turning cover and a sliding name draw nothing. */
+  #card.away { opacity: 0; visibility: hidden; }
   .slide #card.away { transform: translateX(-110%); }
   .slide.right #card.away { transform: translateX(110%); }
   .pop #card.away { transform: scale(.7); }
@@ -59,7 +60,8 @@
   #progress { display: flex; align-items: center; gap: .6em; margin-top: .5em; font-size: .8em;
     font-variant-numeric: tabular-nums; }
   #track { flex: 1; height: .5em; border-radius: 1em; background: color-mix(in srgb, currentColor 22%, transparent); overflow: hidden; }
-  #bar { height: 100%; width: 0; border-radius: 1em; background: var(--accent, #1db954); transition: width .5s linear; }
+  /* As long as the track and moved, not resized: a width that changes lays the whole page out for every frame. */
+  #bar { height: 100%; border-radius: 1em; background: var(--accent, #1db954); transform: translateX(-100%); transition: transform .5s linear; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -86,7 +88,7 @@ const root = document.documentElement;
 let settings = streamerz.settings;
 let song = null;
 let shownFor = 0;    // The timer of "Show for".
-let ticker = 0;      // Progress timer, running only while the song plays.
+let ticker = 0;      // Progress timer, running only while the song plays and the card shows.
 let layers = 0;      // Which of the two background layers shows (they cross-fade).
 let coverColor = ""; // The liveliest colour of the cover, once it is read.
 let lastCover = null;
@@ -170,7 +172,7 @@ function readCover(url) {
 }
 
 function syncTicker() {
-  const running = !!(song && song.title && song.playing);
+  const running = !!(song && song.title && song.playing) && !$("card").classList.contains("away");
   if (running && !ticker) ticker = setInterval(tick, 500);
   else if (!running && ticker) { clearInterval(ticker); ticker = 0; }
 }
@@ -179,8 +181,7 @@ function show(remeasure = false) {
   const card = $("card");
   const on = !!(song && song.title) && (song.playing || settings.hideWhenPaused === false);
   card.classList.toggle("playing", !!(song && song.playing));
-  syncTicker();
-  if (!on) return card.classList.add("away");
+  if (!on) return away();
 
   set("title", song.title, remeasure);
   set("artist", song.artist || "", remeasure);
@@ -204,12 +205,17 @@ function show(remeasure = false) {
   if (!seconds) {
     clearTimeout(shownFor);
     shownFor = 0;
-    return card.classList.remove("away");
-  }
-  if (!shownFor) {
     card.classList.remove("away");
-    shownFor = setTimeout(() => card.classList.add("away"), seconds * 1000);
+  } else if (!shownFor) {
+    card.classList.remove("away");
+    shownFor = setTimeout(away, seconds * 1000);
   }
+  syncTicker();
+}
+
+function away() {
+  $("card").classList.add("away");
+  syncTicker();
 }
 
 // Text into a line, and whether it is too long to fit (then it slides).
@@ -227,8 +233,9 @@ function set(id, text, force) {
 function tick() {
   if (!song) return;
   const at = streamerz.position(song);
-  $("now").textContent = clock(at);
-  $("bar").style.width = (song.durationMs ? Math.min(100, (at / song.durationMs) * 100) : 0) + "%";
+  const text = clock(at);
+  if ($("now").textContent !== text) $("now").textContent = text;
+  $("bar").style.transform = "translateX(" + ((song.durationMs ? Math.min(100, (at / song.durationMs) * 100) : 0) - 100) + "%)";
 }
 </script>
 </body>

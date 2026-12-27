@@ -10,13 +10,13 @@ Triggers for keyboard shortcuts and mouse clicks, whichever program has focus.
 - Category: Inputs & MIDI/Hotkeys & Mouse
 - Needs: on Windows and X11, nothing. On Wayland, the desktop's Global Shortcuts portal (KDE and GNOME ask you to allow the shortcut; on Hyprland Streamerz binds it); without the portal, allowing Streamerz to read the keyboards
 
-Fires when its key combination is pressed, whichever program has focus. Set the combination by pressing the keys in the trigger's form.
+Fires when its key combination is pressed, whichever program has focus. Pick its key and tick its modifiers in the trigger's form.
 
 ### Fields
 
 | Field | Key | What it holds |
 | --- | --- | --- |
-| Keys | `keyCode` | The key, captured by pressing it. The modifiers (Ctrl, Alt, Shift, Meta) are kept in `modifierMask`. |
+| Keys | `keyCode` | The key, picked from a list. The modifiers ticked beside it (Ctrl, Alt, Shift, Win) are kept in `modifierMask`. |
 
 ### Arguments
 
@@ -51,7 +51,7 @@ Fires on a mouse click anywhere on the screen.
 
 | Field | Key | What it holds |
 | --- | --- | --- |
-| Button | `button` | Streamerz's own: the button that fires it, set by clicking with it (0 or missing: any). |
+| Button | `button` | Streamerz's own: the button that fires it (0 or missing: any). |
 
 ### Arguments
 

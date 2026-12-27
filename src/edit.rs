@@ -2,7 +2,7 @@
 //! the `subActions` lists), moves, new sub-actions and triggers, and import/export of whole sets.
 
 use crate::engine::{uuid, DEFAULT_QUEUE};
-use crate::model::{Action, Obj};
+use crate::model::{s, Action, Obj};
 use crate::Config;
 use serde_json::{json, Value};
 
@@ -307,10 +307,6 @@ pub fn duplicate_action(src: &Action, new_name: &str) -> Action {
     // The children's `parentId` still names the original's containers.
     renumber(&mut dup.sub_actions);
     dup
-}
-
-fn s<'a>(o: &'a Obj, k: &str) -> &'a str {
-    o.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
 /// Whether `a` and `b` are the same item: the same id or name (an empty one names nothing).

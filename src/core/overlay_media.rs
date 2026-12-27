@@ -97,11 +97,6 @@ impl Users {
     }
 }
 
-/// What uses a file: the settings that hold its name, and the pages and code that name it.
-pub fn used_by(c: &crate::Config, group: &str, name: &str) -> Vec<String> {
-    Users::of(c, group, &groups::meta(c, group)).of_file(name)
-}
-
 /// The tab: a list of the files, each with its picture (a local path) and its buttons.
 pub fn section(engine: &Rc<Engine>, group: &str, id: &str) -> Value {
     let config = engine.config();
@@ -400,14 +395,11 @@ mod tests {
             ..Default::default()
         };
         groups::set_meta(&mut c, "Media use", meta).unwrap();
-        assert_eq!(used_by(&c, "Media use", "star.png"), ["Logo", "index.html"]);
-        assert_eq!(used_by(&c, "Media use", "pop.wav"), ["app.js"]);
-        assert!(used_by(&c, "Media use", "lonely.gif").is_empty());
-        assert_eq!(
-            used_by(&c, "Media use", "app.js"),
-            ["index.html"],
-            "a file never uses itself"
-        );
+        let used_by = |name| Users::of(&c, "Media use", &groups::meta(&c, "Media use")).of_file(name);
+        assert_eq!(used_by("star.png"), ["Logo", "index.html"]);
+        assert_eq!(used_by("pop.wav"), ["app.js"]);
+        assert!(used_by("lonely.gif").is_empty());
+        assert_eq!(used_by("app.js"), ["index.html"], "a file never uses itself");
         let _ = groups::set_meta(&mut c, "Media use", groups::Meta::default());
     }
 

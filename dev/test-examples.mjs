@@ -9,6 +9,7 @@ mkdirSync("/tmp/szoverlay", {recursive: true});
 
 const WS = process.env.STREAMERZ_TEST_WS || "ws://127.0.0.1:8095/";
 // PART=sets looks only at the full-canvas looks and PART=widgets at the rest, so two instances share the work.
+// LOOK="Curtain Call" opens the pages of that look alone, while it is being drawn.
 const PART = process.env.PART || "", HTTP_PORT = Number(process.env.STREAMERZ_TEST_HTTP || 7495), CDP = HTTP_PORT + 1839;
 const HTTP = "http://127.0.0.1:" + HTTP_PORT;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -24,7 +25,7 @@ const ask = req => new Promise(r => { const id = "r" + ++n; waiting[id] = r; sz.
 
 // Chromium over the DevTools protocol.
 const chrome = spawn("chromium", ["--headless=new", "--remote-debugging-port=" + CDP, "--no-first-run",
-  "--user-data-dir=/tmp/szoverlay/profile-examples" + PART, "--window-size=900,500", "about:blank"], { stdio: "ignore" });
+  "--user-data-dir=/tmp/szoverlay/profile-examples" + PART + (process.env.LOOK || "").replace(" ", ""), "--window-size=900,500", "about:blank"], { stdio: "ignore" });
 let targets;
 for (let i = 0; i < 50 && !targets; i++) {
   try { targets = await (await fetch(`http://127.0.0.1:${CDP}/json`)).json(); } catch { await sleep(200); }
@@ -646,7 +647,7 @@ try {
   // A dev instance starts with the HTTP server off: the pages are served by it.
   await ask({ request: "StreamerzSave", what: "server_http", item: { autoStart: true, address: "127.0.0.1", port: HTTP_PORT } });
   const examples = (await ask({ request: "StreamerzCoreView", domain: "overlay_examples" })).tables[0].rows;
-  const sets = ["Doodles", "Naturalist", "Arcana", "Tiny Town"], themes = [...sets, "Matrix", "Afterglow", "Meadow"];
+  const sets = ["Doodles", "Naturalist", "Arcana", "Tiny Town", "Front Page", "Departures", "Porthole", "Curtain Call"], themes = [...sets, "Matrix", "Afterglow", "Meadow"];
   check(examples.length === 25 + themes.length, "examples listed: " + examples.map(r => r.id).join(", "));
   for (const e of examples) check((await act("add_example", e.id, "overlay_examples")).status === "ok", `example ${e.id} added`);
   const again = (await ask({ request: "StreamerzCoreView", domain: "overlay_examples" })).tables[0].rows;
@@ -691,7 +692,7 @@ try {
   }
 
   // Full-canvas themes. A burst must leave both messages visible, including during entrance animations.
-  const pages = themes.flatMap(group => ["", "-vertical"].flatMap(suffix =>
+  const pages = themes.filter(name => !process.env.LOOK || name === process.env.LOOK).flatMap(group => ["", "-vertical"].flatMap(suffix =>
     ["background", "starting", "brb", "ending", "frame", "corner", "labels", "alerts", "chat", ...(group === "Tiny Town" ? ["townsfolk"] : [])]
       .map(page => ({ group, page, suffix }))));
   async function themed({ group, page, suffix }) {
@@ -711,7 +712,7 @@ try {
         "document.querySelectorAll('.sz-line').length >= 2"), group + " keeps both messages");
     } else if (page === "alerts" || page === "labels") {
       check(await seen([["Chat.Alert", { platform: "kick", kind: "follow", user: "River", icon: "heart" }]],
-        "document.body.innerText.toLowerCase().includes('river')"), group + " shows the test follower");
+        "document.body.textContent.toLowerCase().includes('river')"), group + " shows the test follower");
       const stored = await ask({ request: "StreamerzGroupVariables", group });
       check(!stored.values.latestFollower, group + " leaves the test out of the saved names");
     } else if (page === "frame" || page === "corner") {

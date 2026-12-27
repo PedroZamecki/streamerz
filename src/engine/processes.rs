@@ -180,70 +180,93 @@ fn list(known: &mut HashMap<u32, Proc>) -> Seen {
     seen
 }
 
+/// Tells `each` every program running now: its id, its parent's and its file name, until it answers false. False when
+/// Windows doesn't say.
 #[cfg(windows)]
-fn list(known: &mut HashMap<u32, Proc>) -> Seen {
+pub fn each_running(mut each: impl FnMut(u32, u32, String) -> bool) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-    };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     // SAFETY: a snapshot handle, read with the documented first/next calls, closed once.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return Seen::default();
+            return false;
         }
         let mut e: PROCESSENTRY32W = std::mem::zeroed();
         e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut now = HashMap::new();
-        let mut ok = Process32FirstW(snap, &mut e) != 0;
-        while ok {
+        let first = Process32FirstW(snap, &mut e) != 0;
+        let mut more = first;
+        while more {
+            let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
             // Exited processes stay in the Toolhelp snapshot with zero threads while an open
             // handle keeps their PID alive (including a parent's Child handle).
-            if e.cntThreads > 0 {
-                let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
-                now.insert(
+            more = (e.cntThreads == 0
+                || each(
                     e.th32ProcessID,
-                    (String::from_utf16_lossy(&e.szExeFile[..len]), e.th32ParentProcessID),
-                );
-            }
-            ok = Process32NextW(snap, &mut e) != 0;
+                    e.th32ParentProcessID,
+                    String::from_utf16_lossy(&e.szExeFile[..len]),
+                ))
+                && Process32NextW(snap, &mut e) != 0;
         }
         CloseHandle(snap);
-        let mut seen = Seen {
-            stopped: forget_gone(known, |pid| now.contains_key(pid)),
-            ..Seen::default()
-        };
-        for (pid, (executable, parent)) in now {
-            if known.contains_key(&pid) {
-                continue;
-            }
-            let mut full = String::new();
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if !h.is_null() {
-                let mut buf = [0u16; 1024];
-                let mut n = buf.len() as u32;
-                if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut n) != 0 {
-                    full = String::from_utf16_lossy(&buf[..n as usize]);
-                }
-                CloseHandle(h);
-            }
-            let name = without_exe(&executable).to_string();
-            known.insert(
-                pid,
-                Proc {
-                    name,
-                    executable,
-                    full_path: full,
-                    parent,
-                },
-            );
-            seen.started.push(pid);
-        }
-        seen
+        first
     }
+}
+
+/// The whole path of a running program, when Windows lets this user know it.
+#[cfg(windows)]
+pub fn image(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut buf = vec![0u16; 4096];
+    let mut n = buf.len() as u32;
+    // SAFETY: a handle opened to ask one thing and closed once. The buffer is as long as it says.
+    let found = unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let found = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut n) != 0;
+        CloseHandle(h);
+        found
+    };
+    found.then(|| String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+#[cfg(windows)]
+fn list(known: &mut HashMap<u32, Proc>) -> Seen {
+    let mut now = HashMap::new();
+    if !each_running(|pid, parent, executable| {
+        now.insert(pid, (executable, parent));
+        true
+    }) {
+        return Seen::default();
+    }
+    let mut seen = Seen {
+        stopped: forget_gone(known, |pid| now.contains_key(pid)),
+        ..Seen::default()
+    };
+    for (pid, (executable, parent)) in now {
+        if known.contains_key(&pid) {
+            continue;
+        }
+        let name = without_exe(&executable).to_string();
+        known.insert(
+            pid,
+            Proc {
+                name,
+                executable,
+                full_path: image(pid).unwrap_or_default(),
+                parent,
+            },
+        );
+        seen.started.push(pid);
+    }
+    seen
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -312,6 +335,22 @@ mod tests {
         assert!(p.is("obs64.eXe"));
         assert!(p.is("obs64"));
         assert!(!p.is("other.ExE"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_running_program_is_found_with_its_whole_path() {
+        let ours = std::env::current_exe().unwrap();
+        let mut found = None;
+        assert!(each_running(|pid, _, name| {
+            if pid == std::process::id() {
+                found = Some((name, image(pid).unwrap()));
+            }
+            found.is_none()
+        }));
+        let (name, path) = found.unwrap();
+        assert!(ours.file_name().unwrap().eq_ignore_ascii_case(&name));
+        assert!(ours.as_os_str().eq_ignore_ascii_case(&path));
     }
 
     /// A program started and ended is seen as new, then gone, with its name and paths.

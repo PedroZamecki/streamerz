@@ -1,0 +1,84 @@
+/* Red velvet, gold fringe, warm bulbs. */
+main { --main:#a3121f; --second:#f0b93a; --display:"Limelight"; --text:"Gabarito"; --ink:#fff4dc; font-weight:600; font-size:30px }
+strong { font-weight:800 }
+address { font-style:normal; display:flex; align-items:center; gap:10px; min-width:0 }
+address img { width:28px; height:28px; padding:3px; background:#fff4dc; border-radius:50% }
+canvas { display:block }
+.plate { display:flex; align-items:center; gap:22px; white-space:nowrap; background:#1b0a0ef2; border:4px solid var(--second); border-radius:16px; padding:0 30px; box-shadow:0 12px 30px #0009 }
+.plate strong { flex:0 1 auto; min-width:0; font-family:var(--display); font-weight:400; color:var(--second) }
+
+.valance { z-index:4; filter:drop-shadow(0 16px 14px #0009) }
+.side { position:absolute; top:0; bottom:0; width:330px; filter:drop-shadow(12px 0 18px #000a); transform-origin:50% 0; animation:hang 7s ease-in-out infinite alternate }
+.side.left { left:-14px } .side.right { right:-14px; scale:-1 1 }
+@keyframes hang { from { transform:skewX(-.35deg) } to { transform:skewX(.5deg) } }
+.rope { position:absolute; left:-20px; top:65.2%; width:47%; height:22px; border-radius:11px; background:repeating-linear-gradient(62deg,var(--second) 0 9px,color-mix(in oklab,var(--second) 60%,#4a1c00) 9px 15px); rotate:-5deg }
+.rope::after { content:""; position:absolute; right:2px; top:14px; width:26px; height:86px; border-radius:8px 8px 3px 3px; background:repeating-linear-gradient(90deg,var(--second) 0 4px,color-mix(in oklab,var(--second) 60%,#4a1c00) 4px 7px); rotate:5deg }
+.stagename { position:absolute; left:50%; top:26px; translate:-50% 0; z-index:6; height:86px; max-width:760px; font-size:27px }
+.stagename strong { font-size:48px; line-height:1 }
+
+/* The front rows. */
+.rows { top:auto; bottom:76px; height:300px }
+.seats { position:absolute; left:50%; width:1538px; margin-left:-769px; bottom:328px; height:330px; display:flex; justify-content:center; align-items:flex-end; gap:22px; overflow:hidden }
+.sz-line, .sz-line:first-child { flex:none; width:290px; margin:0; padding:13px 20px 13px; border:0 solid #0000; border-bottom-width:18px; border-radius:22px 22px 40px 40px; background:conic-gradient(from -45deg at 50% 100%,#fff4dc 90deg,#0000 0) 50% 100%/36px 19px no-repeat border-box,linear-gradient(#fff4dc,#fff4dc) padding-box; color:#2a0b10; font-size:29px; line-height:1.14; animation:said .45s cubic-bezier(.2,1.4,.4,1) both; transform-origin:50% 100% }
+.sz-head { display:block; margin:0 } .sz-name { font-weight:800; color:color-mix(in oklab,var(--main) 86%,#000) !important }
+@keyframes said { from { transform:scale(.3); opacity:0 } }
+
+.bill { position:absolute; left:0; right:0; bottom:0; height:78px; display:grid; grid-template-columns:repeat(4,1fr); background:#14060a; border-top:5px solid var(--second); padding:0 50px; gap:40px }
+.bill div { min-width:0; display:flex; align-items:center; gap:14px }
+.bill small { font-size:25px; color:var(--second); flex:none } .bill b { font-size:33px; font-weight:800; min-width:0 }
+
+/* The alert. */
+.show { position:absolute; inset:0; z-index:5; overflow:hidden }
+.dim { position:absolute; inset:0; background:radial-gradient(ellipse 27% 44% at 50% 36%,#0000 78%,#0a0104b8); animation:show .5s .5s both,away .5s 7s both }
+@keyframes show { from { opacity:0 } } @keyframes away { to { opacity:0 } }
+.wing { top:0; bottom:auto; filter:drop-shadow(0 0 26px #000c) }
+.wing.left { left:0; right:auto; animation:left 1s cubic-bezier(.3,.8,.3,1) both,leftout .9s 6.9s ease-in forwards }
+.wing.right { left:auto; right:0; animation:right 1s cubic-bezier(.3,.8,.3,1) both,rightout .9s 6.9s ease-in forwards }
+@keyframes left { from { transform:translateX(-104%) } } @keyframes leftout { to { transform:translateX(-104%) } }
+@keyframes right { from { transform:translateX(104%) } } @keyframes rightout { to { transform:translateX(104%) } }
+.hung { position:absolute; z-index:1; left:50%; top:612px; margin-left:-510px; border-radius:26px; background:#1b0a0e; border:6px solid var(--second); box-shadow:0 30px 60px #000c; transform-origin:50% -900px; animation:lower 1s .7s cubic-bezier(.2,1.25,.4,1) both,swing 2.4s 1.5s ease-in-out infinite alternate,lift .6s 6.8s ease-in forwards }
+@keyframes lower { from { transform:translateY(-1100px) } } @keyframes swing { from { rotate:-.35deg } to { rotate:.35deg } } @keyframes lift { to { transform:translateY(-1150px) } }
+.line { position:absolute; bottom:100%; left:110px; width:7px; height:1200px; background:repeating-linear-gradient(-55deg,#d9b06a 0 7px,#7a5524 7px 11px) } .line + .line { left:auto; right:110px }
+.bulbs { inset:-6px; animation:twinkle .7s steps(1) infinite } .other { animation-delay:-.35s }
+@keyframes twinkle { 50% { opacity:.35 } }
+.face { position:absolute; inset:40px; border-radius:10px; background:linear-gradient(#fffaf0,#ffeec9); color:#22080c; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:0 26px; box-shadow:inset 0 0 40px #e09a2f66 }
+.face small { font-size:42px; font-weight:700; color:var(--main); line-height:1.1; max-width:100% }
+.user { width:100%; height:128px; display:flex; align-items:center; justify-content:center; font-family:var(--display); line-height:1; white-space:nowrap; overflow:hidden }
+.user.less { height:98px }
+.face p { font-size:32px; line-height:1.15 }
+.rose { position:absolute; left:var(--x); top:-150px; width:60px; animation:rose 2.6s var(--at) cubic-bezier(.4,0,.8,.6) both }
+@keyframes rose { to { transform:translateY(1300px) rotate(var(--turn)) } }
+
+/* Closed, before the show. */
+.house { position:absolute; inset:0; background:#14060a }
+.closed.left { right:auto } .closed.right { left:auto }
+.closed { transform-origin:50% 0; animation:hang 9s ease-in-out infinite alternate }
+.pool { position:absolute; inset:0; background:radial-gradient(ellipse 48% 56% at 50% 47%,#fff0c044,#0000 70%),radial-gradient(ellipse 62% 74% at 50% 46%,#0000 60%,#0a0104b0) }
+.marquee { position:absolute; left:50%; top:262px; translate:-50% 0; border-radius:34px; background:#1b0a0e; border:7px solid var(--second); box-shadow:0 40px 80px #000c }
+.marquee .bulbs { inset:-7px }
+.marquee .face { inset:42px; padding:0 40px }
+.marquee .face small { font-size:44px }
+.marquee h1 { width:100%; height:200px; display:flex; align-items:center; justify-content:center; font-family:var(--display); font-weight:400; line-height:1 }
+.marquee p { font-size:46px }
+.until { position:absolute; left:0; right:0; top:760px; display:flex; align-items:center; justify-content:center; gap:30px; text-shadow:0 4px 20px #000 }
+.until span { font-size:46px } .until time { font-family:var(--display); font-size:132px; line-height:1; color:var(--second); font-variant-numeric:tabular-nums }
+.low { position:absolute; left:50%; bottom:58px; translate:-50% 0; height:92px; font-size:31px } .low strong { font-size:52px }
+
+.corner { border-radius:0 }
+.corner .drape { left:-14px; right:auto; top:-8px } .corner .drape.other { left:auto; right:-14px; scale:-1 1 }
+.corner .top { left:-14px; top:-20px; filter:drop-shadow(0 5px 5px #0008) }
+.corner .tag { position:absolute; left:50%; top:calc(100% - 4px); translate:-50% 0; height:56px; padding:0 22px; font-size:22px; gap:14px; border-width:3px; max-width:108% }
+.corner .tag strong { font-size:32px } .corner address img { width:23px; height:23px }
+
+.vertical .side { width:210px }
+.vertical .stagename { top:170px }
+.vertical .rows { bottom:190px; height:420px }
+.vertical .seats { width:976px; margin-left:-488px; bottom:558px; height:460px; gap:20px }
+.vertical .sz-line { width:310px !important; font-size:33px }
+.vertical .bill { height:196px; grid-template-columns:1fr 1fr; gap:0 34px; padding:10px 54px 26px }
+.vertical .bill small { font-size:26px } .vertical .bill b { font-size:34px }
+.vertical .dim { background:radial-gradient(ellipse 40% 34% at 50% 38%,#0000 78%,#0a0104b8) }
+.vertical .hung { top:1130px; margin-left:-480px } .vertical .hung .user { height:170px } .vertical .hung .user.less { height:140px } .vertical .hung .face p { font-size:40px }
+.vertical .marquee { top:470px } .vertical .marquee h1 { height:320px } .vertical .marquee p { font-size:50px }
+.vertical .until { top:1180px; flex-direction:column; gap:0 } .vertical .until time { font-size:200px }
+.vertical .low { bottom:240px; height:110px } .vertical .low strong { font-size:60px }

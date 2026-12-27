@@ -150,7 +150,9 @@ pub fn trigger_categorize(name: &str) -> String {
     }
     // OBS Studio
     else if let Some(rest) = name.strip_prefix("Obs") {
-        if rest.contains("Scene") {
+        if crate::core::face::TRIGGERS.iter().any(|t| t.3 == name) {
+            "OBS Studio/Face Filters".into()
+        } else if rest.contains("Scene") {
             "OBS Studio/Scenes & Sources".into()
         } else if rest.contains("Streaming") || rest.contains("Recording") {
             "OBS Studio/Streaming & Recording".into()
@@ -230,8 +232,6 @@ pub fn trigger_categorize(name: &str) -> String {
     // Inputs & MIDI
     else if name.starts_with("Midi") {
         "Inputs & MIDI/MIDI Controller".into()
-    } else if name.starts_with("SpeechToText") {
-        "Inputs & MIDI/Voice Control".into()
     } else if name.starts_with("Key") || name.starts_with("Mouse") || name.starts_with("Input") {
         "Inputs & MIDI/Hotkeys & Mouse".into()
     }
@@ -326,7 +326,7 @@ pub fn trigger_categorize(name: &str) -> String {
         "Core/Sounds".into()
     } else if name == "SpeechStarted" || name == "SpeechEnded" {
         "Core/Voices".into()
-    } else if name == "OverlayControlChanged" {
+    } else if matches!(name, "OverlayControlChanged" | "FloatingChatChanged") {
         "Core/Overlays".into()
     } else if name.contains("Custom")
         || name.starts_with("RawAction")
@@ -483,8 +483,8 @@ not one you made). clipUrl holds the clip's address."
         14007 => "Fires when OBS Studio begins video recording.".into(),
         14008 => "Fires when OBS Studio stops video recording.".into(),
         15001 => "Fires when an incoming MIDI message (note or CC) is received from a device.".into(),
-        16001 => "Fires when its key combination is pressed, whichever program has focus. Set it by \
-            pressing the keys; on Wayland the desktop may ask you to allow it."
+        16001 => "Fires when its key combination is pressed, whichever program has focus. Pick its key \
+            and tick its modifiers; on Wayland the desktop may ask you to allow it."
             .into(),
         16002 => "Fires on a mouse click anywhere (mouse.button: 1 left, 2 right, 3 middle, 4 back, \
             5 forward). On Wayland, allow mouse access once in the trigger."
@@ -598,6 +598,12 @@ fn sub_action_summary(code: u32, name: &str, category: &str) -> String {
 }
 
 pub(crate) fn trigger_item_title(code: u32, raw_name: &str) -> String {
+    if code == 99886 {
+        return crate::i18n::tr("windows.changed").into();
+    }
+    if code == 99882 {
+        return crate::i18n::tr("floating.changed").into();
+    }
     match code {
         99940..=99955 => crate::i18n::lookup(&format!("pear.type.{code}"))
             .unwrap_or(raw_name)
@@ -732,7 +738,9 @@ pub fn sub_action_pick_items() -> Vec<PickItem> {
             };
             PickItem {
                 id: code as usize,
-                title: if let Some(title) = player_title(code) {
+                title: if (99882..=99886).contains(&code) {
+                    super::labels::sub_title(code.into())
+                } else if let Some(title) = player_title(code) {
                     title.to_string()
                 } else if code == 99802 {
                     crate::i18n::tr("spotify.action_name").to_string()
@@ -818,6 +826,9 @@ mod tests {
         let desc35027 = trigger_description(35027, "KickAdBreakEnd", "Ad Break End", "Kick/Channel & Stream");
         assert_eq!(desc35027, crate::i18n::tr("limits.ads"));
         assert!(!crate::docs::available("trigger", 35027));
+        // TreatStream only sends its treats here: nothing says it connected.
+        assert!(crate::docs::available("trigger", 11001));
+        assert!((11002..=11004).all(|code| !crate::docs::available("trigger", code)));
         let desc41013 = trigger_description(41013, "TikTokRoomPin", "Room Pin", "TikTok/Chat");
         assert!(desc41013.contains("pinned or unpinned"));
 

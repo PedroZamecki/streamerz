@@ -100,7 +100,7 @@ pub static TEST_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 pub static TEST_BINARY: Mutex<Option<PathBuf>> = Mutex::new(None);
 #[cfg(test)]
 pub static TEST_ENGINE_URL: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 pub static TEST_PAREC: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// File name of the voice worker binary for this OS.
@@ -943,7 +943,7 @@ pub fn import_recording(source: &Path, id: &str) -> Result<(String, u64), String
     std::fs::create_dir_all(&rec_dir).map_err(|e| format!("{}: {e}", rec_dir.display()))?;
     let filename = format!("{}.wav", safe_folder(id));
     let dest = rec_dir.join(&filename);
-    std::fs::write(&dest, &wav).map_err(|e| format!("{}: {e}", dest.display()))?;
+    crate::fileio::write_atomic(&dest, &wav).map_err(|e| format!("{}: {e}", dest.display()))?;
     Ok((filename, duration_ms))
 }
 

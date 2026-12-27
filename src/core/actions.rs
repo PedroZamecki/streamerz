@@ -7,9 +7,9 @@
 use crate::automation::requirements::Kind;
 use crate::automation::{catalog as picker, edits, entities, labels, schema};
 use crate::edit::{self, Path};
-use crate::engine::Engine;
+use crate::engine::{platform_name, Engine, PLATFORMS};
 use crate::i18n::{tr, trf};
-use crate::model::{Action, Obj};
+use crate::model::{s as field, Action, Obj};
 use crate::types::{name, SUB_ACTION_INFO, TRIGGERS};
 use schema::{F, W};
 use serde_json::{json, Value};
@@ -363,10 +363,6 @@ fn action_tree(config: &crate::Config, ready: &super::requirements::Readiness) -
         "nodes": nodes, "buttons": buttons.into_iter().map(plain).collect::<Vec<_>>()})
 }
 
-fn field<'a>(object: &'a Obj, key: &str) -> &'a str {
-    object.get(key).and_then(Value::as_str).unwrap_or_default()
-}
-
 pub(super) fn trigger_id(trigger: &Obj, index: usize) -> String {
     let id = field(trigger, "id");
     if id.is_empty() {
@@ -616,13 +612,13 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "editor": open.map(|action| {
             let mut model = editor(&config, action, &ready);
             if let Some(run) = engine.history().iter().rev().find(|record|
-                record.action_id == action.id && record.args.get("isTest") == Some(&Value::Bool(true))) {
+                record.action_id == action.id && record.arg("isTest") == Some(Value::Bool(true))) {
                 let key = match run.outcome.status() {
                     "failed" => "automation.failed",
                     "completed_with_skips" => "automation.completed_with_skips",
                     _ => "automation.completed",
                 };
-                model["lastTest"] = json!({"id": run.args.get("runningActionId"),
+                model["lastTest"] = json!({"id": run.run_id,
                     "text": trf("automation.last_test", &[("when", &crate::fmt::shown_iso(&run.queued_at, true)),
                         ("result", tr(key))]), "outcome": run.outcome,
                     "hint": tr("automation.completed_hint"), "details": tr("automation.run_details")});
@@ -875,20 +871,20 @@ fn trigger_platform(code: u32) -> Option<&'static str> {
     labels::trigger_logo(code)?
         .strip_prefix("brands/")?
         .strip_suffix(".svg")
-        .filter(|p| ["twitch", "youtube", "kick", "tiktok"].contains(p))
+        .filter(|p| PLATFORMS.contains(p))
 }
 
 fn template_platforms(made: &crate::templates::Made) -> Vec<&'static str> {
     let mut platforms = Vec::new();
     for trigger in made.actions.iter().flat_map(|a| &a.triggers) {
         if let Some(p) = trigger_platform(edit::kind(trigger) as u32) {
-            if ["twitch", "youtube", "kick", "tiktok"].contains(&p) && !platforms.contains(&p) {
+            if PLATFORMS.contains(&p) && !platforms.contains(&p) {
                 platforms.push(p);
             }
         }
     }
     if !made.commands.is_empty() || !made.timers.is_empty() {
-        for p in ["twitch", "youtube", "kick", "tiktok"] {
+        for p in PLATFORMS {
             if !platforms.contains(&p) {
                 platforms.push(p);
             }
@@ -945,9 +941,7 @@ pub(crate) fn add_template_with(
         if let Some(options) = options {
             let enabled = options.get("enable").and_then(Value::as_bool) == Some(true);
             let selected = |p: &str| options.get(p).and_then(Value::as_bool) == Some(true);
-            if !template_platforms(&made).is_empty()
-                && !["twitch", "youtube", "kick", "tiktok"].iter().any(|p| selected(p))
-            {
+            if !template_platforms(&made).is_empty() && !PLATFORMS.iter().any(|p| selected(p)) {
                 return Err(tr("automation.recipe_platform_required").into());
             }
             if enabled && template.name == "automation.template_gifts" && field(options, "reply").trim().is_empty() {
@@ -963,8 +957,7 @@ pub(crate) fn add_template_with(
             }
             made.actions.retain(|action| {
                 action.triggers.iter().all(|t| {
-                    trigger_platform(edit::kind(t) as u32)
-                        .is_none_or(|p| !["twitch", "youtube", "kick", "tiktok"].contains(&p) || selected(p))
+                    trigger_platform(edit::kind(t) as u32).is_none_or(|p| !PLATFORMS.contains(&p) || selected(p))
                 })
             });
             for action in &mut made.actions {
@@ -1207,7 +1200,7 @@ fn form_fields(config: &crate::Config, fields: &[F], item: &Obj) -> Vec<Value> {
                 W::Checks(options) => {
                     let options: Vec<Value> = options
                         .iter()
-                        .map(|id| match crate::engine::PLATFORMS.contains(id) {
+                        .map(|id| match PLATFORMS.contains(id) {
                             true => json!({"id": id, "label": platform_name(id), "brand": id}),
                             false => json!({"id": id, "label": schema::check_label(id)}),
                         })
@@ -1215,13 +1208,30 @@ fn form_fields(config: &crate::Config, fields: &[F], item: &Obj) -> Vec<Value> {
                     value["widget"] = json!({"kind": "checks", "options": options});
                 }
                 W::Color => value["widget"] = json!({"kind": "color"}),
+                W::Keys => {
+                    let number = |key: &str| item.get(key).and_then(Value::as_i64).unwrap_or(0);
+                    let (widget, now) = crate::hotkeys::keys_field(number(key), number("modifierMask"));
+                    (value["widget"], value["value"]) = (widget, now);
+                }
+                W::MouseButton => {
+                    let names: Vec<&str> = (0..=5).map(crate::hotkeys::button_name).collect();
+                    value["widget"] = json!({"kind": "pick", "options": names});
+                }
+                W::Access(mouse) => {
+                    if let Value::Object(access) = crate::hotkeys::access_field(*mouse) {
+                        value
+                            .as_object_mut()
+                            .into_iter()
+                            .for_each(|field| field.extend(access.clone()));
+                    }
+                }
                 W::Who | W::Message(_) => {
                     value["widget"] = json!({"kind": "text"});
                     value["other"] = true.into();
                 }
                 _ => {}
             }
-            if key.is_empty() {
+            if key.is_empty() && !matches!(widget, W::Access(_)) {
                 value["hidden"] = true.into();
             }
             if let Some((list, strict)) = choices(config, widget) {
@@ -1422,6 +1432,12 @@ fn automation_form(
     {
         out["okLabel"] = tr("btn.add").into();
     }
+    if edit::kind(&item) == 99886 {
+        let field = &mut out["fields"][0];
+        field["choices"] = super::floating::choices(engine).into();
+        field["other"] = true.into();
+        field["label"] = tr("windows.one").into();
+    }
     if !trigger {
         // A field that only counts for one pick shows with it.
         for (index, (key, _, _)) in fields.unwrap_or(&[]).iter().enumerate() {
@@ -1584,7 +1600,7 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             let any = platforms.iter().any(|p| configured(p));
             let mut item =
                 obj(json!({"id":"", "enable":false, "reply":"", "giftId":"", "rewardId":"", "scene":"", "source":""}));
-            for p in ["twitch", "youtube", "kick", "tiktok"] {
+            for p in PLATFORMS {
                 item.insert(p.into(), json!(platforms.contains(&p) && (!any || configured(p))));
             }
             if let Some((_, meta)) = made.groups.first() {
@@ -1877,9 +1893,10 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
     }
     let form = form_for(engine, request)?;
     let fields = fields_of(engine, &parts, &form)?;
-    let item = entities::draft_with(form.clone(), fields, request)?;
+    let mut item = entities::draft_with(form.clone(), fields, request)?;
     let part = |at: usize| parts.get(at).map(String::as_str).unwrap_or_default();
     if matches!(part(1), "trigger_add" | "trigger_edit" | "sub_add" | "sub_edit") {
+        super::floating::bind(engine, &mut item);
         let original = form["item"].as_object().cloned().unwrap_or_default();
         if edit::kind(&item) != edit::kind(&original) {
             return Err(trf(
@@ -2287,7 +2304,7 @@ pub(super) fn group_settings_form_with(config: &crate::Config, group: &str, over
                 field
             }
             crate::groups::Kind::Platforms => {
-                let options: Vec<Value> = crate::groups::PLATFORMS
+                let options: Vec<Value> = PLATFORMS
                     .iter()
                     .map(|p| json!({"id": p, "label": platform_name(p), "brand": p}))
                     .collect();
@@ -2413,15 +2430,6 @@ pub(super) fn group_settings_form_with(config: &crate::Config, group: &str, over
         out["warnings"] = json!(deduped);
     }
     out
-}
-
-fn platform_name(platform: &str) -> &'static str {
-    match platform {
-        "twitch" => "Twitch",
-        "youtube" => "YouTube",
-        "kick" => "Kick",
-        _ => "TikTok",
-    }
 }
 
 /// A file of this computer picked for a `file` setting, as a file of the group: its name made
@@ -2884,7 +2892,7 @@ fn test_sub(engine: &Rc<Engine>, action_id: &str, sub: Obj, label: String, group
         .iter()
         .rev()
         .find(|record| record.action_id == action_id)
-        .map(|record| record.args.clone())
+        .map(|record| record.args())
         .unwrap_or_default();
     args.insert("isTest".into(), true.into());
     let engine = engine.clone();
@@ -3021,13 +3029,10 @@ pub fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         }
         "run_details" => {
             let runs = engine.history();
-            let run = runs
-                .iter()
-                .find(|record| record.args.get("runningActionId").and_then(Value::as_str) == Some(item))
-                .ok_or_else(item_gone)?;
+            let run = runs.iter().find(|record| record.run_id == item).ok_or_else(item_gone)?;
             Ok(json!({"values": {"title": run.name,
                 "hint": run.outcome.error.as_deref().unwrap_or(tr("automation.completed_hint")),
-                "rows": run.after.iter().map(|(name, value)| json!({"name": name, "value": crate::vars::text(value)})).collect::<Vec<_>>()}}))
+                "rows": run.after().iter().map(|(name, value)| json!({"name": name, "value": crate::vars::text(value)})).collect::<Vec<_>>()}}))
         }
         "refresh" => accepted(),
         "action_toggle" => {
@@ -3371,6 +3376,71 @@ mod tests {
             assert_eq!(std::fs::read(file).unwrap(), b"\x89PNG\r\n\x1a\nbytes");
             assert!(node("Plain")["iconFile"].is_null());
             let _ = std::fs::remove_file(file);
+        });
+    }
+
+    #[test]
+    fn a_key_or_a_mouse_button_is_picked_in_the_triggers_form() {
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let action = add_action(&engine, "Work", "");
+            let id = action.strip_prefix("a:").unwrap().to_owned();
+            let form = |kind: &str, code: &str, item: &str| {
+                ask(
+                    &engine,
+                    json!({"request": "StreamerzEntityForm", "kind": kind, "actionId": id, "code": code, "itemId": item}),
+                )
+            };
+            let save = |form: &Value, item: &str, value: Value| {
+                ask(
+                    &engine,
+                    json!({"request": "StreamerzEditEntity", "kind": form["kind"], "itemId": item,
+                        "changes": [{"field": 0, "value": value}]}),
+                )
+            };
+            let trigger = |at: usize| Value::Object(engine.config().actions.actions[0].triggers[at].clone());
+
+            let keys = form("act:trigger_add", "16001", "");
+            let mut value = keys["fields"][0]["value"].clone();
+            assert_eq!(keys["fields"][0]["widget"]["kind"], "parts", "{keys}");
+            assert_eq!(value["key"], "");
+            assert_eq!(
+                save(&keys, "", value.clone())["status"],
+                "error",
+                "a combination needs a key"
+            );
+            value["ctrl"] = true.into();
+            value["shift"] = true.into();
+            value["key"] = "-4095".into();
+            let saved = save(&keys, "", value);
+            assert_eq!(saved["status"], "ok", "{saved}");
+            assert_eq!(trigger(0)["keyCode"], -4095);
+            assert_eq!(trigger(0)["modifierMask"], 3);
+            let item = saved["saved"].as_str().unwrap();
+            let again = form("act:trigger_edit", "", item);
+            let shown = &again["fields"][0]["value"];
+            assert_eq!(
+                shown,
+                &json!({"ctrl": true, "shift": true, "alt": false, "win": false, "key": "-4095"})
+            );
+            // An assistant sends the mask as it is saved.
+            assert_eq!(save(&again, item, json!({"key": 112, "modifiers": 8}))["status"], "ok");
+            assert_eq!(
+                (&trigger(0)["keyCode"], &trigger(0)["modifierMask"]),
+                (&json!(112), &json!(8))
+            );
+
+            let mouse = form("act:trigger_add", "16002", "");
+            assert_eq!(
+                mouse["fields"][0]["widget"]["options"].as_array().map(Vec::len),
+                Some(6)
+            );
+            assert_eq!(mouse["fields"][0]["value"], 0);
+            assert_eq!(save(&mouse, "", json!(2))["status"], "ok");
+            assert_eq!(trigger(1)["button"], 2);
+            // How it is caught here is said under the button, never saved.
+            assert!(mouse["fields"][1]["note"].as_str().is_some_and(|note| !note.is_empty()));
+            assert_ne!(mouse["fields"][1]["hidden"], true);
         });
     }
 
@@ -4430,7 +4500,7 @@ mod tree_tests {
         edit::renumber(&mut subs);
         Action {
             id: "act".into(),
-            sub_actions: subs,
+            sub_actions: subs.into(),
             ..Default::default()
         }
     }
@@ -4632,7 +4702,7 @@ mod tree_tests {
     fn index_ids_count_places_as_the_tree_does() {
         // One entry of the inner list isn't an object: the ids by place still find what they show.
         let action = Action {
-            sub_actions: vec![obj(json!({"type": 99900, "subActions": ["junk", {"type": 1009}]}))],
+            sub_actions: vec![obj(json!({"type": 99900, "subActions": ["junk", {"type": 1009}]}))].into(),
             ..Default::default()
         };
         let rows = sub_nodes(

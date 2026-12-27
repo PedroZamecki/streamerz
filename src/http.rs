@@ -1,8 +1,10 @@
 //! A small HTTP/1.1 client over tokio, with TLS from the OS (SChannel on Windows, OpenSSL on Linux).
-//! ponytail: one connection per request (Connection: close); keep-alive per host when the platforms
-//! poll their APIs.
+//! A connection is closed after its answer, unless the request may be sent twice ([`read`], the downloads):
+//! those go over one kept from the request before.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::io::Write;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -27,7 +29,7 @@ const MAX_BODY: usize = 16 << 20;
 const MAX_HEAD: usize = 64 << 10;
 
 /// scheme, host, port, path and query.
-fn parse(url: &str) -> Result<(bool, String, u16, String), String> {
+pub(crate) fn parse(url: &str) -> Result<(bool, String, u16, String), String> {
     let (tls, rest) = match url.split_once("://") {
         Some((s, r)) if s.eq_ignore_ascii_case("https") => (true, r),
         Some((s, r)) if s.eq_ignore_ascii_case("http") => (false, r),
@@ -108,10 +110,32 @@ fn authority(tls: bool, host: &str, port: u16) -> String {
 /// Send a request, following up to 5 redirects. Headers are (name, value); a body gets its
 /// Content-Length.
 pub async fn request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+    send(method, url, headers, body, false).await
+}
+
+/// `request` for what may be asked twice, whatever its method, as it only reads. It goes over the connection of
+/// the one before when there is one, and is sent again when that one turns out dead. Never for what does
+/// something (a message, an address the user gave): it could be done twice.
+pub async fn read(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+    send(method, url, headers, body, true).await
+}
+
+/// A call to an API whose GETs only read, as every platform's do.
+pub async fn call(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+    send(method, url, headers, body, method == "GET").await
+}
+
+async fn send(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    twice: bool,
+) -> Result<Response, String> {
     let mut url = url.to_string();
     let (mut method, mut body, mut headers) = (method, body, Cow::Borrowed(headers));
     for _ in 0..6 {
-        let r = tokio::time::timeout(TIMEOUT, once(method, &url, &headers, body))
+        let r = tokio::time::timeout(TIMEOUT, once(method, &url, &headers, body, twice))
             .await
             .map_err(|_| format!("{}: timed out", site(&url)))??;
         match follow(&url, r.status, &r.headers, &mut headers)? {
@@ -163,7 +187,7 @@ pub async fn request_once(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<Response, String> {
-    tokio::time::timeout(TIMEOUT, once(method, url, headers, body))
+    tokio::time::timeout(TIMEOUT, once(method, url, headers, body, false))
         .await
         .map_err(|_| format!("{}: timed out", site(url)))?
 }
@@ -176,7 +200,9 @@ pub async fn request_within(
     body: &[u8],
     limit: std::time::Duration,
 ) -> Option<Result<Response, String>> {
-    tokio::time::timeout(limit, once(method, url, headers, body)).await.ok()
+    tokio::time::timeout(limit, once(method, url, headers, body, false))
+        .await
+        .ok()
 }
 
 /// Where a redirect points, if `status` is one: its Location, against `url` when it is relative.
@@ -257,10 +283,9 @@ pub async fn download(
     max: u64,
 ) -> Result<Download, String> {
     use sha2::Digest;
-    use std::io::Write;
     let (mut url, mut headers) = (url.to_string(), Cow::Borrowed(headers));
     for _ in 0..6 {
-        let mut open = tokio::time::timeout(TIMEOUT, open("GET", &url, &headers, b""))
+        let mut open = tokio::time::timeout(TIMEOUT, open("GET", &url, &headers, b"", false, true))
             .await
             .map_err(|_| format!("{}: timed out", site(&url)))??;
         if let Some(next) = follow(&url, open.status, &open.headers, &mut headers)? {
@@ -287,8 +312,10 @@ pub async fn download(
         if let Some(e) = failed.or_else(|| file.flush().err()) {
             return Err(format!("{}: {e}", to.display()));
         }
+        let status = open.status;
+        open.done();
         return Ok(Download {
-            status: open.status,
+            status,
             len: len as u64,
             complete,
             sha256: crate::fmt::hex(&hash.finalize()),
@@ -310,7 +337,7 @@ pub async fn download_resumable(
     mut on_progress: impl FnMut(u64, Option<u64>) -> bool,
 ) -> Result<Download, String> {
     use sha2::Digest;
-    use std::io::{Read, Write};
+    use std::io::Read;
     let mut have = std::fs::metadata(to).map(|m| m.len()).unwrap_or(0);
     if have > max {
         have = 0;
@@ -321,7 +348,7 @@ pub async fn download_resumable(
         if have > 0 && !req_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("range")) {
             req_headers.push(("Range".into(), format!("bytes={have}-")));
         }
-        let mut open = tokio::time::timeout(TIMEOUT, open("GET", &url, &req_headers, b""))
+        let mut open = tokio::time::timeout(TIMEOUT, open("GET", &url, &req_headers, b"", false, true))
             .await
             .map_err(|_| format!("{}: timed out", site(&url)))??;
         if let Some(next) = follow(&url, open.status, &open.headers, &mut headers)? {
@@ -501,25 +528,155 @@ struct Open {
     headers: Vec<(String, String)>,
     io: Box<dyn Io>,
     rest: Vec<u8>,
+    /// Where it is connected, when the connection can take another request after this answer.
+    keep: Option<Site>,
 }
 
-async fn once(method: &str, url: &str, headers: &[(String, String)], body_bytes: &[u8]) -> Result<Response, String> {
-    let mut open = open(method, url, headers, body_bytes).await?;
-    let mut out = Vec::new();
-    let (_, complete) = body(&mut open, method, MAX_BODY, &mut |piece: &[u8]| {
-        out.extend_from_slice(piece);
-        true
+impl Open {
+    /// Its body was read: the connection waits for the next request, if it can.
+    fn done(self) {
+        if let Some(site) = self.keep {
+            park(site, self.io);
+        }
+    }
+}
+
+/// TLS or not, the host and the port.
+type Site = (bool, String, u16);
+
+/// A connection waiting for the next request to its site.
+struct Idle {
+    site: Site,
+    io: Box<dyn Io>,
+    since: std::time::Instant,
+}
+
+/// How long a connection waits for its next request: a chat is read every 1 to 10 seconds.
+#[cfg(not(test))]
+const KEEP: std::time::Duration = std::time::Duration::from_secs(12);
+#[cfg(test)]
+const KEEP: std::time::Duration = std::time::Duration::from_millis(300);
+const MAX_IDLE: usize = 4;
+/// The longest a kept connection may take to answer. A network that is gone (another Wi-Fi, a computer that
+/// slept) says nothing, so the request then goes over a new one.
+#[cfg(not(test))]
+const KEPT_ANSWERS: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(test)]
+const KEPT_ANSWERS: std::time::Duration = std::time::Duration::from_millis(200);
+
+thread_local! {
+    /// The kept connections, the oldest first, and the task that drops them.
+    static IDLE: RefCell<(Vec<Idle>, Option<tokio::task::JoinHandle<()>>)> = const { RefCell::new((Vec::new(), None)) };
+}
+
+/// Keeps a connection whose answer was read to its end.
+fn park(site: Site, io: Box<dyn Io>) {
+    IDLE.with_borrow_mut(|(idle, dropping)| {
+        if idle.len() == MAX_IDLE {
+            idle.remove(0);
+        }
+        let since = std::time::Instant::now();
+        idle.push(Idle { site, io, since });
+        if dropping.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+            *dropping = Some(tokio::spawn(drop_idle()));
+        }
+    });
+}
+
+/// Drops the connections nobody asked for in [`KEEP`]. Ends with the last one: nothing wakes an idle program.
+async fn drop_idle() {
+    while let Some(wait) = IDLE.with_borrow_mut(|(idle, _)| {
+        idle.retain(|i| i.since.elapsed() < KEEP);
+        idle.first().map(|oldest| KEEP.saturating_sub(oldest.since.elapsed()))
+    }) {
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// The newest connection to `site` that the other side didn't close meanwhile.
+fn kept(site: &Site) -> Option<Box<dyn Io>> {
+    IDLE.with_borrow_mut(|(idle, _)| loop {
+        let at = idle.iter().rposition(|i| i.site == *site)?;
+        let mut io = idle.remove(at).io;
+        // Nothing to read is right: an end, an error or bytes nobody asked for are not.
+        let mut byte = [0];
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        if std::pin::Pin::new(&mut io)
+            .poll_read(&mut cx, &mut tokio::io::ReadBuf::new(&mut byte))
+            .is_pending()
+        {
+            return Some(io);
+        }
     })
-    .await?;
+}
+
+/// A body kept in memory, up to [`MAX_BODY`]: a few KB of gzip can hold gigabytes.
+#[derive(Default)]
+struct Whole(Vec<u8>);
+
+impl Write for Whole {
+    fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
+        if piece.len() > MAX_BODY - self.0.len() {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(piece);
+        Ok(piece.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn once(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body_bytes: &[u8],
+    twice: bool,
+) -> Result<Response, String> {
+    // Whoever asks for a coding gets the bytes as they came.
+    let gzip = !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"));
+    let mut open = open(method, url, headers, body_bytes, gzip, twice).await?;
+    let coded = |(k, v): &(String, String)| {
+        k.eq_ignore_ascii_case("content-encoding")
+            && (v.eq_ignore_ascii_case("gzip") || v.eq_ignore_ascii_case("x-gzip"))
+    };
+    let mut out = Whole::default();
+    let complete = if gzip && open.headers.iter().any(coded) {
+        let mut gz = flate2::write::MultiGzDecoder::new(out);
+        let mut unzip = |piece: &[u8]| gz.write_all(piece).is_ok();
+        let (len, complete) = body(&mut open, method, MAX_BODY, &mut unzip).await?;
+        // The headers of the bytes sent, not of the body handed on.
+        open.headers
+            .retain(|header| !coded(header) && !header.0.eq_ignore_ascii_case("content-length"));
+        // An answer without a body (to a HEAD, a 304) may still name its coding.
+        out = match gz.finish() {
+            Ok(out) => out,
+            Err(_) if len == 0 => Whole::default(),
+            Err(_) => {
+                return Err(format!(
+                    "{}: the answer's gzip is cut short, broken or over 16 MB",
+                    site(url)
+                ))
+            }
+        };
+        complete
+    } else {
+        let mut add = |piece: &[u8]| out.write_all(piece).is_ok();
+        body(&mut open, method, MAX_BODY, &mut add).await?.1
+    };
     // Half an answer would pass for the whole one (a JSON cut short, a file missing its end).
     if !complete {
         return Err(format!("{}: the answer was cut short or is over 16 MB", site(url)));
     }
-    Ok(Response {
+    let answer = Response {
         status: open.status,
-        headers: open.headers,
-        body: out,
-    })
+        headers: std::mem::take(&mut open.headers),
+        body: out.0,
+    };
+    open.done();
+    Ok(answer)
 }
 
 /// The request line and headers, up to the blank line before the body.
@@ -529,6 +686,8 @@ fn request_head(
     path: &str,
     headers: &[(String, String)],
     len: usize,
+    gzip: bool,
+    keep: bool,
 ) -> Result<String, String> {
     // A line break in a name or value would start another header (or another request).
     let broken = |s: &str| s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0));
@@ -538,10 +697,16 @@ fn request_head(
     if let Some((k, _)) = headers.iter().find(|(k, v)| broken(k) || k.contains(':') || broken(v)) {
         return Err(format!("bad HTTP header {k:?}"));
     }
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+    if !keep {
+        req += "Connection: close\r\n";
+    }
     let has = |name: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
     if !has("user-agent") {
         req += "User-Agent: Streamerz\r\n";
+    }
+    if gzip {
+        req += "Accept-Encoding: gzip\r\n";
     }
     for (k, v) in headers {
         req += &format!("{k}: {v}\r\n");
@@ -577,37 +742,77 @@ async fn reach(host: &str, port: u16) -> std::io::Result<TcpStream> {
     TcpStream::connect((host, port)).await
 }
 
-/// Sends the request and reads the response's head.
-async fn open(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<Open, String> {
+/// Sends the request (saying a gzipped answer will do, with `gzip`) and reads the response's head. What may
+/// be sent `twice` goes over a kept connection first.
+async fn open(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    gzip: bool,
+    twice: bool,
+) -> Result<Open, String> {
     let (tls, host, port, path) = parse(url)?;
-    let tcp = reach(&host, port).await.map_err(|e| format!("{host}:{port}: {e}"))?;
-    let mut io: Box<dyn Io> = if tls {
+    let head = request_head(
+        method,
+        &authority(tls, &host, port),
+        &path,
+        headers,
+        body.len(),
+        gzip,
+        twice,
+    )?;
+    // In one piece: a second write waits for the other side to confirm the first. Not a big file's copy.
+    let (start, rest) = body.split_at(body.len().min(16 << 10));
+    let request = (&[head.as_bytes(), start].concat()[..], rest);
+    let site = (tls, host, port);
+    if let Some(io) = twice.then(|| kept(&site)).flatten() {
+        if let Ok(Ok(open)) = tokio::time::timeout(KEPT_ANSWERS, answer(io, request, Some(&site))).await {
+            return Ok(open);
+        }
+        // The network may have changed: the other ones are as old.
+        IDLE.with_borrow_mut(|(idle, _)| idle.clear());
+    }
+    let (_, host, port) = &site;
+    let tcp = reach(host, *port).await.map_err(|e| format!("{host}:{port}: {e}"))?;
+    let io: Box<dyn Io> = if tls {
         let c = tokio_native_tls::TlsConnector::from(tls_connector()?);
-        Box::new(c.connect(&host, tcp).await.map_err(|e| format!("{host}: {e}"))?)
+        Box::new(c.connect(host, tcp).await.map_err(|e| format!("{host}: {e}"))?)
     } else {
         Box::new(tcp)
     };
-    let req = request_head(method, &authority(tls, &host, port), &path, headers, body.len())?;
-    io.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
-    io.write_all(body).await.map_err(|e| e.to_string())?;
+    answer(io, request, twice.then_some(&site))
+        .await
+        .map_err(|e| format!("{}: {e}", authority(tls, host, *port)))
+}
+
+/// Sends a request, in two parts, and reads the response's head.
+async fn answer(mut io: Box<dyn Io>, request: (&[u8], &[u8]), site: Option<&Site>) -> Result<Open, String> {
+    io.write_all(request.0).await.map_err(|e| e.to_string())?;
+    io.write_all(request.1).await.map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     loop {
-        if let Some((status, headers, len)) = head(&raw).map_err(|e| format!("{}: {e}", site(url)))? {
+        if let Some((status, headers, len)) = head(&raw)? {
             let rest = raw.split_off(len);
             // An interim answer (100 Continue, 103 Early Hints) comes before the real one.
             if (100..200).contains(&status) && status != 101 {
                 raw = rest;
                 continue;
             }
+            let closes = |(k, v): &(String, String)| {
+                k.eq_ignore_ascii_case("connection") && v.split(',').any(|o| o.trim().eq_ignore_ascii_case("close"))
+            };
+            let stays = raw.starts_with(b"HTTP/1.1") && status != 101 && !headers.iter().any(closes);
             return Ok(Open {
                 status,
                 headers,
                 io,
                 rest,
+                keep: site.filter(|_| stays).cloned(),
             });
         }
         if read_more(&mut io, &mut raw).await? == 0 {
-            return Err(format!("{}: connection closed", site(url)));
+            return Err("connection closed".into());
         }
     }
 }
@@ -651,8 +856,10 @@ async fn body(
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.clone())
     };
+    let site = open.keep.take();
     // These never have a body, whatever their headers say.
     if method == "HEAD" || matches!(open.status, 204 | 304) {
+        open.keep = site.filter(|_| open.rest.is_empty());
         return Ok((0, true));
     }
     // Chunked is always the last coding ("gzip, chunked").
@@ -681,6 +888,8 @@ async fn body(
             };
             buf.drain(..line_end + 2);
             if size == 0 {
+                // The last line comes with it, but for trailers nobody sends.
+                open.keep = site.filter(|_| buf == b"\r\n");
                 return Ok((total, true));
             }
             if size > limit - total {
@@ -716,10 +925,11 @@ async fn body(
                 return Ok((total, false));
             }
         }
-        buf.clear();
         if total == want {
+            open.keep = site.filter(|_| buf.len() == take);
             return Ok((total, true));
         }
+        buf.clear();
         if total >= limit {
             return Ok((total, false));
         }
@@ -826,7 +1036,7 @@ mod tests {
         assert_eq!(authority(true, "::1", 443), "[::1]");
         assert_eq!(authority(true, "a.com", 8443), "a.com:8443");
         assert_eq!(
-            request_head("GET", "[::1]:8080", "/a", &[], 0).unwrap(),
+            request_head("GET", "[::1]:8080", "/a", &[], 0, false, false).unwrap(),
             "GET /a HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: close\r\nUser-Agent: Streamerz\r\n\r\n"
         );
     }
@@ -949,6 +1159,7 @@ mod tests {
                 headers,
                 io: Box::new(tokio::io::join(tokio::io::empty(), tokio::io::sink())),
                 rest: wire[len..].to_vec(),
+                keep: None,
             };
             let mut out = Vec::new();
             let (n, complete) = body(&mut open, method, limit, &mut |p: &[u8]| {
@@ -1051,6 +1262,244 @@ mod tests {
         });
     }
 
+    /// What a local server that sends each of `answers` in turn gives one GET each, and what it was asked.
+    fn answered(answers: Vec<Vec<u8>>) -> Vec<(String, Result<Response, String>)> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port());
+            let mut got = Vec::new();
+            for answer in answers {
+                let serve = async {
+                    let (mut s, _) = l.accept().await.unwrap();
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap();
+                    // The client may hang up halfway: that is what some answers are about.
+                    let _ = s.write_all(&answer).await;
+                    String::from_utf8_lossy(&buf[..n]).into_owned()
+                };
+                let (asked, r) = tokio::join!(serve, request("GET", &url, &[], b""));
+                got.push((asked, r));
+            }
+            got
+        })
+    }
+
+    fn gzip(body: &[u8]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(body).unwrap();
+        gz.finish().unwrap()
+    }
+
+    fn zipped(body: &[u8]) -> Vec<u8> {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: GZIP\r\nETag: 1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        [head.as_bytes(), body].concat()
+    }
+
+    #[test]
+    fn a_gzipped_answer_is_handed_on_unzipped() {
+        let page = "<p>live</p>".repeat(20_000);
+        let mut two = gzip(b"first, ");
+        two.extend(gzip(b"second"));
+        let got = answered(vec![
+            zipped(&gzip(page.as_bytes())),
+            zipped(&two),
+            zipped(b""),
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\nxy".to_vec(),
+        ]);
+        assert!(got[0].0.contains("\r\nAccept-Encoding: gzip\r\n"));
+        let first = got[0].1.as_ref().unwrap();
+        assert_eq!(first.text(), page);
+        assert_eq!(first.headers, [("ETag".to_string(), "1".to_string())]);
+        let text = |i: usize| got[i].1.as_ref().unwrap().text();
+        assert_eq!(
+            (text(1).as_str(), text(2).as_str(), text(3).as_str()),
+            ("first, second", "", "xy")
+        );
+    }
+
+    /// A gzip that ends early, has a wrong byte or grows without end is a failed request, never half a page.
+    #[test]
+    fn a_broken_or_endless_gzip_is_a_failed_request() {
+        let whole = gzip(&b"some words, some words".repeat(50));
+        let mut wrong = whole.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        let bomb = gzip(&vec![0; MAX_BODY + 1]);
+        assert!(bomb.len() < 20_000);
+        let cut = [
+            &b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n"[..],
+            &whole[..whole.len() / 2],
+        ]
+        .concat();
+        for (asked, r) in answered(vec![
+            zipped(&whole[..whole.len() - 3]),
+            zipped(&wrong),
+            zipped(b"not gzip at all"),
+            zipped(&bomb),
+            cut,
+        ]) {
+            assert!(r.is_err(), "{asked}");
+        }
+    }
+
+    /// Whoever asks for a coding, and a download, gets the bytes as they were sent.
+    #[test]
+    fn a_download_and_a_coding_asked_for_are_left_alone() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port());
+            let body = gzip(b"signed");
+            let answer = zipped(&body);
+            let server = tokio::spawn(async move {
+                let mut asked = Vec::new();
+                for _ in 0..2 {
+                    let (mut s, _) = l.accept().await.unwrap();
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap();
+                    asked.push(String::from_utf8_lossy(&buf[..n]).to_lowercase());
+                    s.write_all(&answer).await.unwrap();
+                }
+                asked
+            });
+            let own = [("Accept-encoding".to_string(), "gzip, br".to_string())];
+            assert_eq!(request("GET", &url, &own, b"").await.unwrap().body, body);
+            let file = std::env::temp_dir().join(format!("streamerz-gz-{}", crate::engine::uuid()));
+            let got = download(&url, &[], &file, 1 << 20).await.unwrap();
+            assert!(got.complete);
+            assert_eq!(std::fs::read(&file).unwrap(), body);
+            std::fs::remove_file(file).unwrap();
+            let asked = server.await.unwrap();
+            assert!(asked[0].contains("gzip, br") && !asked[1].contains("accept-encoding"));
+        });
+    }
+
+    /// Sends what `ask` asks to a local server that follows `script`: for each connection, the answer to each
+    /// request on it; an empty one hangs up instead, and `...` says nothing. The requests, by connection.
+    fn over_connections<F: std::future::Future<Output = ()>>(
+        script: &'static [&'static [&'static str]],
+        ask: impl FnOnce(String) -> F,
+    ) -> Vec<Vec<String>> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port());
+            let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = got.clone();
+            let server = tokio::spawn(async move {
+                for (at, answers) in script.iter().enumerate() {
+                    let (mut s, _) = l.accept().await.unwrap();
+                    seen.lock().unwrap().push(Vec::new());
+                    let seen = seen.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        for answer in *answers {
+                            let n = s.read(&mut buf).await.unwrap();
+                            if n == 0 {
+                                return;
+                            }
+                            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            seen.lock().unwrap()[at].push(request);
+                            match *answer {
+                                "" => return,
+                                "..." => std::future::pending().await,
+                                answer => s.write_all(answer.as_bytes()).await.unwrap(),
+                            }
+                        }
+                        // Open until the client hangs up.
+                        while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+                    });
+                }
+                std::future::pending::<()>().await;
+            });
+            ask(url).await;
+            server.abort();
+            let got = got.lock().unwrap().clone();
+            got
+        })
+    }
+
+    async fn reads(url: &str, times: usize) {
+        for _ in 0..times {
+            let r = read("POST", url, &[], b"q").await.unwrap();
+            assert_eq!((r.status, r.text().as_str()), (200, "ok"));
+        }
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const CHUNKED: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+
+    #[test]
+    fn reads_share_a_connection_and_nothing_else_does() {
+        let got = over_connections(&[&[OK, CHUNKED, OK, OK], &[OK]], |url| async move {
+            reads(&url, 3).await;
+            // It may do something: a connection of its own, closed after it, and the kept one stays.
+            assert_eq!(request("POST", &url, &[], b"do").await.unwrap().status, 200);
+            reads(&url, 1).await;
+        });
+        assert_eq!((got[0].len(), got[1].len()), (4, 1));
+        assert!(got[0]
+            .iter()
+            .all(|r| !r.contains("Connection:") && r.ends_with("\r\n\r\nq")));
+        assert!(got[1][0].contains("\r\nConnection: close\r\n"));
+    }
+
+    /// Closed while it waited, closed as it was asked, or gone without a word: asked again over a new one.
+    #[test]
+    fn a_kept_connection_that_died_is_replaced() {
+        let got = over_connections(
+            &[&[OK, ""], &[OK, "..."], &[OK]],
+            |url| async move { reads(&url, 3).await },
+        );
+        assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2, 1]);
+        // What isn't answered the first time over a new one is an error, as ever.
+        let got = over_connections(&[&[""], &[OK]], |url| async move {
+            assert!(read("GET", &url, &[], b"").await.is_err());
+            reads(&url, 1).await;
+        });
+        assert_eq!(got.len(), 2);
+    }
+
+    #[test]
+    fn a_connection_that_ends_with_its_answer_is_not_kept() {
+        let got = over_connections(
+            &[
+                &["HTTP/1.1 200 OK\r\nConnection: x, Close\r\nContent-Length: 2\r\n\r\nok"],
+                &["HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok"],
+                &["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokmore"],
+                &[OK],
+            ],
+            |url| async move { reads(&url, 4).await },
+        );
+        assert_eq!(got.len(), 4);
+    }
+
+    #[test]
+    fn kept_connections_are_few_and_end_by_themselves() {
+        let waiting = || IDLE.with_borrow(|(idle, _)| idle.len());
+        over_connections(&[&[OK], &[OK], &[OK], &[OK], &[OK]], |url| async move {
+            let one = || reads(&url, 1);
+            tokio::join!(one(), one(), one(), one(), one());
+            assert_eq!(waiting(), MAX_IDLE);
+            tokio::time::sleep(KEEP * 2).await;
+            assert_eq!(waiting(), 0);
+            // Nothing is left that would wake an idle program.
+            assert!(IDLE.with_borrow(|(_, dropping)| dropping.as_ref().unwrap().is_finished()));
+        });
+    }
+
     /// Text from chat often lands in a Fetch URL address: it must reach the server as one request.
     #[test]
     fn request_targets_are_encoded_and_lines_cannot_be_injected() {
@@ -1066,14 +1515,23 @@ mod tests {
         assert_eq!(path("http://h/?q=a%2Bb&r=[1]").unwrap(), "/?q=a%2Bb&r=[1]");
         assert!(path("http://h/x\r\nHost: evil").is_err());
         assert!(path("http://h/x\ty").is_err());
-        let ok = |k: &str, v: &str| request_head("GET", "h", "/", &[(k.into(), v.into())], 0);
+        let ok = |k: &str, v: &str| request_head("GET", "h", "/", &[(k.into(), v.into())], 0, false, false);
         assert!(ok("X-Test", "a b").unwrap().contains("X-Test: a b\r\n"));
         assert!(ok("X-Test", "a\r\nX-Evil: 1").is_err());
         assert!(ok("X-Test\n", "a").is_err());
         assert!(ok("X:Test", "a").is_err());
-        assert!(request_head("GET /x HTTP/1.1\r\n", "h", "/", &[], 0).is_err());
-        let post = request_head("POST", "h", "/", &[("User-Agent".into(), "Mine".into())], 0).unwrap();
-        assert!(post.ends_with("User-Agent: Mine\r\nContent-Length: 0\r\n\r\n"));
+        assert!(request_head("GET /x HTTP/1.1\r\n", "h", "/", &[], 0, false, false).is_err());
+        let post = request_head(
+            "POST",
+            "h",
+            "/",
+            &[("User-Agent".into(), "Mine".into())],
+            0,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(post.ends_with("Accept-Encoding: gzip\r\nUser-Agent: Mine\r\nContent-Length: 0\r\n\r\n"));
         assert!(!post.contains("Streamerz"));
     }
 

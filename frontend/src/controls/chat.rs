@@ -5,8 +5,9 @@
 //! core for just the lines newer than the last one it has. Pictures are files the core downloaded:
 //! the page asks for the ones it shows and draws them when they land.
 use super::emotes::{EmotePicker, Picked};
+use super::flow::{Flow, Look};
 use super::images::{Pictures, MAX_PENDING};
-use super::layer::OnTop;
+use super::layer::{OnHover, OnTop};
 use super::reads::Reads;
 use super::sections::Sections;
 use crate::send;
@@ -196,13 +197,41 @@ fn columns(chat: &Value) -> Vec<(usize, Option<&Value>)> {
     }
 }
 
+/// The core leaves out the parts of the page (and its texts) the window has already: they move from `old` to
+/// `new`. Whether something of the page came with this answer.
+fn keep_unsent(old: &mut Value, new: &mut Value) -> bool {
+    let (Some(old), Some(new)) = (old["chat"].as_object_mut(), new["chat"].as_object_mut()) else {
+        return true;
+    };
+    let (page, texts) = (new.contains_key("platforms"), new.contains_key("texts"));
+    if !page {
+        for (key, value) in std::mem::take(old) {
+            if !new.contains_key(&key) {
+                new.insert(key, value);
+            }
+        }
+    } else if !texts {
+        if let Some(texts) = old.remove("texts") {
+            new.insert("texts".into(), texts);
+        }
+    }
+    page || texts
+}
+
 /// Whether two reads of the page differ only in how far they read.
 fn same_page(before: &Value, now: &Value) -> bool {
     let (Some(before), Some(now)) = (before["chat"].as_object(), now["chat"].as_object()) else {
         return false;
     };
-    let far = |key: &str| matches!(key, "seq" | "gen" | "reset" | "lines" | "gone" | "trimmed");
+    let far = |key: &str| {
+        matches!(
+            key,
+            "seq" | "gen" | "reset" | "lines" | "gone" | "trimmed" | "look" | "page"
+        )
+    };
     now.iter()
+        // The texts come once: `words` tells when they change.
+        .filter(|(key, _)| *key != "texts" || !now.contains_key("words"))
         .all(|(key, value)| far(key) || before.get(key) == Some(value))
 }
 
@@ -227,6 +256,8 @@ pub struct ChatView {
     /// The chat's words, shared by every line drawn (and TikTok's own: Mute, Block and its mutes).
     line_texts: std::rc::Rc<Value>,
     tiktok_texts: std::rc::Rc<Value>,
+    /// The line whose hover buttons were pressed last (see [`OnHover`]).
+    bar_pressed: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     /// The box of "Message all".
     all_input: Entity<InputState>,
     reply: Option<(u64, String, String)>,
@@ -333,6 +364,7 @@ impl ChatView {
             model: Value::Null,
             line_texts: std::rc::Rc::default(),
             tiktok_texts: std::rc::Rc::default(),
+            bar_pressed: Default::default(),
             all_input,
             reply: None,
             images: Pictures::new("chat:images", BATCH, REMEMBERED, MAX_PENDING),
@@ -372,6 +404,7 @@ impl ChatView {
         send(
             json!({"request": "StreamerzCoreView", "domain": "chat", "gen": self.generation, "seq": self.seq,
             "have": self.lines.len(), "look": self.model["chat"]["look"], "trimmed": self.trimmed,
+            "page": self.model["chat"]["page"], "words": self.model["chat"]["words"],
             "id": format!("chat:read:{}", self.read_token)}),
         );
     }
@@ -446,8 +479,20 @@ impl ChatView {
             Some(Value::Array(lines)) => lines,
             _ => Vec::new(),
         };
-        let chat = &value["chat"];
+        let rows = self.rows();
+        let paged = keep_unsent(&mut self.model, &mut value);
+        let same = !paged || same_page(&self.model, &value);
+        self.model = value;
+        let chat = &self.model["chat"];
         let replaced = chat["reset"] == true;
+        let gone: HashSet<u64> = chat["gone"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect();
+        let (trimmed_total, generation) = (chat["trimmed"].as_u64().unwrap_or(0), chat["gen"].as_u64().unwrap_or(0));
+        let next_seq = chat["seq"].as_u64().unwrap_or(0);
         if replaced {
             self.read_token = self.read_token.wrapping_add(1);
             self.lines.clear();
@@ -480,9 +525,7 @@ impl ChatView {
         }
         // The lines the core trimmed off for its limits since the last read go here too.
         let before = self.lines.len();
-        let rows = self.rows();
-        if let Some(gone) = chat["gone"].as_array().filter(|gone| !gone.is_empty()) {
-            let gone: HashSet<u64> = gone.iter().filter_map(Value::as_u64).collect();
+        if !gone.is_empty() {
             self.lines
                 .retain(|line| !line["seq"].as_u64().is_some_and(|seq| gone.contains(&seq)));
         }
@@ -500,21 +543,21 @@ impl ChatView {
         } else if !fresh_empty {
             self.append_panes(before, cx);
         }
-        self.trimmed = chat["trimmed"].as_u64().unwrap_or(0);
-        self.generation = chat["gen"].as_u64().unwrap_or(0);
-        let next_seq = chat["seq"].as_u64().unwrap_or(0);
+        self.trimmed = trimmed_total;
+        self.generation = generation;
         self.seq = if replaced { next_seq } else { self.seq.max(next_seq) };
         // Under the mouse, a busy chat holds its new lines: only their count changes.
-        let still = !replaced && !trimmed && !unpaused && rows == self.rows() && same_page(&self.model, &value);
-        self.model = value;
-        if *self.line_texts != self.model["chat"]["texts"] {
-            let texts = self.model["chat"]["texts"].clone();
-            self.tiktok_texts = std::rc::Rc::new(tiktok_texts(&texts));
-            self.line_texts = std::rc::Rc::new(texts);
+        let still = !replaced && !trimmed && !unpaused && same && rows == self.rows();
+        if !same {
+            if *self.line_texts != self.model["chat"]["texts"] {
+                let texts = self.model["chat"]["texts"].clone();
+                self.tiktok_texts = std::rc::Rc::new(tiktok_texts(&texts));
+                self.line_texts = std::rc::Rc::new(texts);
+            }
+            self.me = value_me(&self.model);
+            self.wants_pictures = self.platforms_wait();
+            self.sync_view(window, cx);
         }
-        self.me = value_me(&self.model);
-        self.wants_pictures = self.platforms_wait();
-        self.sync_view(window, cx);
         if let Some(reply) = &self.reply {
             if !self.lines.iter().any(|line| line["seq"] == reply.0) {
                 self.reply = None;
@@ -1280,12 +1323,16 @@ impl ChatView {
                 }
                 cx.notify();
             }
-            "options" => {
+            "options" | "floating" => {
                 if !failed {
                     let sections = cx.new(|cx| Sections::new(value, "chat:opt".into(), window, cx));
                     self.options = Some(sections.clone());
                     let owner = cx.entity().downgrade();
-                    let title = self.texts()["options"].as_str().unwrap_or_default().to_owned();
+                    let title = if operation == "floating" {
+                        crate::i18n::tr("floating.title").to_owned()
+                    } else {
+                        self.texts()["options"].as_str().unwrap_or_default().to_owned()
+                    };
                     window.open_dialog(cx, move |dialog, window, cx| {
                         let owner = owner.clone();
                         let close = crate::controls::dialog::close_footer(cx);
@@ -1316,7 +1363,9 @@ impl ChatView {
                     if options.update(cx, |options, cx| {
                         options.apply(&operation["opt:".len()..], value, window, cx)
                     }) {
-                        send(json!({"request": "StreamerzCoreView", "domain": "chat_options", "id": "chat:optread"}));
+                        send(
+                            json!({"request": "StreamerzCoreView", "domain": options.read(cx).domain(), "id": "chat:optread"}),
+                        );
                     }
                 }
                 self.refresh();
@@ -2380,18 +2429,11 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
     let name_color =
         crate::theme::text_from(line["color"].as_str().unwrap_or_default(), cx).unwrap_or(theme.foreground);
     let text_color = if deleted { muted } else { theme.foreground };
-    let mut body = div()
-        .id(("line-content", at))
-        .flex()
-        .flex_wrap()
-        .items_start()
-        .body()
-        .gap_x(px(SPACE_XS))
-        .flex_1()
-        .min_w_0();
+    let mut body = Flow::new(SPACE_XS);
+    let mut content = div().id(("line-content", at)).body().flex_1().min_w_0();
     if let Some(orig) = line["original"].as_str().filter(|_| deleted) {
         let orig = format!("Deleted: {orig}");
-        body = body.tooltip(move |window, cx| Tooltip::new(orig.clone()).build(window, cx));
+        content = content.tooltip(move |window, cx| Tooltip::new(orig.clone()).build(window, cx));
     }
     if let Some(source) = line["sourceChannel"].as_object() {
         let ch_name = source
@@ -2511,6 +2553,11 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         body = body.child(picture(Some(file), height));
     }
     let action = line["action"] == true;
+    let look = Look {
+        color: if action { name_color } else { text_color },
+        italic: action,
+        struck: deleted,
+    };
     let mut emotes = 0;
     let mut words = 0;
     for part in line["parts"].as_array().into_iter().flatten() {
@@ -2520,21 +2567,18 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                 let name = word.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
                 let is_mention = !deleted && name.len() > 1 && name.starts_with('@');
                 let ours = is_mention && me.iter().any(|mine| *mine == name[1..].to_lowercase());
-                let (chip, rest) = if is_mention {
-                    word.split_at(name.len())
-                } else {
-                    (word, "")
-                };
-                let target_user = if is_mention {
-                    name[1..].to_owned()
-                } else {
-                    String::new()
-                };
+                if !is_mention {
+                    body = body.word(word.to_owned(), look);
+                    continue;
+                }
+                let (chip, rest) = word.split_at(name.len());
+                let target_user = name[1..].to_owned();
                 let line_plat = line["platform"].as_str().unwrap_or("twitch").to_owned();
-                let word_el = div()
-                    .id(("word", at.wrapping_mul(1024).wrapping_add(words)))
-                    .when(is_mention, |el| {
-                        el.cursor_pointer().on_click(move |_, _, _| {
+                body = body.child(
+                    div()
+                        .id(("word", at.wrapping_mul(1024).wrapping_add(words)))
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| {
                             send(json!({
                                 "request": "StreamerzChat",
                                 "op": "card",
@@ -2543,12 +2587,8 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                                 "id": "chat:card"
                             }));
                         })
-                    });
-                body = body.child(
-                    word_el
-                        .text_color(if action { name_color } else { text_color })
+                        .text_color(look.color)
                         .when(action, |word| word.italic())
-                        .when(deleted, |word| word.line_through())
                         .when(ours, |word| {
                             word.px(px(SPACE_XS))
                                 .rounded(theme.radius)
@@ -2559,7 +2599,14 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                         .child(chip.to_owned()),
                 );
                 if !rest.is_empty() {
-                    body = body.child(div().text_color(text_color).child(rest.to_owned()));
+                    body = body.word(
+                        rest.to_owned(),
+                        Look {
+                            color: text_color,
+                            italic: false,
+                            struck: false,
+                        },
+                    );
                 }
             }
         } else if let Some(emote) = part["e"].as_str() {
@@ -2650,7 +2697,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
     if let Some(file) = line["gif"].as_str().and_then(|url| images.get(url)) {
         body = body.child(picture(Some(file), 96.));
     }
-    body.into_any_element()
+    content.child(body).into_any_element()
 }
 
 impl ChatView {
@@ -2788,37 +2835,118 @@ impl ChatView {
             );
         }
         column = column.child(main_row);
-        let acts: Vec<String> = line["acts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|act| act.as_str().map(str::to_owned))
-            .collect();
-        let texts = if line["platform"] == "tiktok" {
-            self.tiktok_texts.clone()
-        } else {
-            self.line_texts.clone()
-        };
-        let text = line["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|part| {
-                part["t"]
-                    .as_str()
-                    .or_else(|| part["raw"].as_str())
-                    .or_else(|| part["e"].as_str())
-                    .unwrap_or_default()
-            })
-            .collect::<String>();
-        let (user_id, who) = (
-            line["userId"].as_str().unwrap_or_default().to_owned(),
-            line["user"].as_str().unwrap_or_default().to_owned(),
-        );
         let view = this.downgrade();
         let shown = self.shown(seq);
         // The actions of this message, on the line while the pointer is over it (the right click has them too).
+        // One pressed is kept: its menu may be open with the pointer elsewhere.
         let group = SharedString::from(format!("line-{at}"));
+        let has_bar = line["acts"].as_array().is_some_and(|acts| !acts.is_empty()) || self.quick(line).is_some();
+        let bar = has_bar.then(|| {
+            let (view, group) = (this.clone(), group.clone());
+            OnHover::new(self.bar_pressed.get() == Some(at), move |_, cx| {
+                view.read(cx).bar(pane, row, group, &view, cx)
+            })
+        });
+        let hover = theme.muted.opacity(0.35);
+        // Ours, waiting for the platform's copy: dimmed until it comes.
+        let pending = line["pending"] == true;
+        div()
+            .id(("line", at))
+            .opacity(if pending { shown * 0.5 } else { shown })
+            .relative()
+            .group(group)
+            .hover(move |style| style.bg(hover))
+            .flex()
+            .flex_col()
+            .px(px(SPACE_SM))
+            .py(px(SPACE_XS))
+            .body()
+            .when_some(accent, |row, accent| row.border_l_2().border_color(accent))
+            .child(column)
+            .children(bar)
+            .context_menu(move |mut menu, window, cx| {
+                let Some(chat) = view.upgrade() else {
+                    return menu;
+                };
+                let chat = chat.read(cx);
+                let Some(line) = chat.lines.iter().rfind(|line| line["seq"].as_u64().unwrap_or(0) == seq) else {
+                    return menu;
+                };
+                let (acts, texts, text) = (acts_of(line), chat.texts_for(line).clone(), said(line));
+                let quick = chat.quick(line).map(|(actions, target)| (actions.clone(), target));
+                let own = |key: &str| line[key].as_str().unwrap_or_default().to_owned();
+                let (user_id, who, platform) = (own("userId"), own("user"), own("platform"));
+                let label = |key: &str| texts[key].as_str().unwrap_or_default().to_owned();
+                let item = |text: String, icon: &str| PopupMenuItem::new(text).icon(Icon::empty().path(format!("icons/{icon}.svg")));
+                if !user_id.is_empty() {
+                    let view = view.clone();
+                    menu = menu.item(item(label("userInfo"), "user").on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |_, _| {
+                            send(json!({"request": "StreamerzChat", "op": "card", "seq": seq, "id": "chat:card"}));
+                        });
+                    }));
+                }
+                if let Some((quick, target)) = quick {
+                    menu = menu.submenu_with_icon(Some(Icon::empty().path("icons/zap.svg")), crate::i18n::tr("chat.quick_actions"),
+                        window, cx, move |submenu, _, _| quick_menu(submenu, &quick, &target));
+                }
+                for act in &acts {
+                    match act.as_str() {
+                        "reply" => {
+                            let (view, who, text) = (view.clone(), who.clone(), text.clone());
+                            menu = menu.item(item(label("reply"), "corner-up-left").on_click(move |_, window, cx| {
+                                let (who, text) = (who.clone(), text.clone());
+                                let _ = view.update(cx, |this, cx| this.start_reply(seq, who, text, window, cx));
+                            }));
+                        }
+                        "copy" => {
+                            let text = text.clone();
+                            menu = menu.item(item(label("copy"), "copy").on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            }));
+                        }
+                        "pin" | "timeout" => {
+                            let (act, durations) = (act.clone(), texts[if act == "pin" { "pins" } else { "timeouts" }].clone());
+                            let icon = Icon::empty().path(format!("icons/{}.svg", act_icon(&act, &platform)));
+                            menu = menu.submenu_with_icon(Some(icon), label(&act), window, cx, move |mut submenu, _, _| {
+                                for choice in durations.as_array().into_iter().flatten() {
+                                    let (secs, name) = (choice[0].as_u64().unwrap_or(0), choice[1].as_str().unwrap_or_default().to_owned());
+                                    let act = act.clone();
+                                    submenu = submenu.item(PopupMenuItem::new(name).on_click(move |_, _, _| {
+                                        send(json!({"request": "StreamerzChat", "op": "act", "seq": seq, "act": act, "secs": secs, "id": "chat:act"}));
+                                    }));
+                                }
+                                submenu
+                            });
+                        }
+                        other => {
+                            let act = other.to_owned();
+                            menu = menu.item(item(label(other), act_icon(other, &platform)).on_click(move |_, _, _| {
+                                send(json!({"request": "StreamerzChat", "op": "act", "seq": seq, "act": act, "id": "chat:act"}));
+                            }));
+                        }
+                    }
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    /// The buttons of a line, over its right end while the pointer is on it.
+    fn bar(&self, pane: usize, row: usize, group: SharedString, this: &Entity<Self>, cx: &App) -> AnyElement {
+        let line = (self.panes.get(pane))
+            .and_then(|pane| pane.at.get(row))
+            .and_then(|at| self.lines.get(*at));
+        let Some(line) = line else {
+            return div().into_any_element();
+        };
+        let at = pane * 100_000 + row;
+        let theme = cx.theme();
+        let (acts, texts, text) = (acts_of(line), self.texts_for(line), said(line));
+        let seq = line["seq"].as_u64().unwrap_or(0);
+        let who = line["user"].as_str().unwrap_or_default().to_owned();
+        let view = this.downgrade();
+        let pressed = self.bar_pressed.clone();
         let mut bar = div()
             .absolute()
             .top(px(-SPACE_XS))
@@ -2832,7 +2960,8 @@ impl ChatView {
             .border_color(theme.border)
             .bg(theme.popover)
             .invisible()
-            .group_hover(group.clone(), |style| style.visible())
+            .group_hover(group, |style| style.visible())
+            .capture_any_mouse_down(move |_, _, _| pressed.set(Some(at)))
             // Over the sender's name: Reply replies, it never also opens their card.
             .keeps_presses();
         for (index, act) in acts.iter().enumerate() {
@@ -2878,94 +3007,52 @@ impl ChatView {
                     .into_any_element(),
             });
         }
+        if let Some((quick, target)) = self.quick(line) {
+            bar = bar.child(quick_button(("line-quick-actions", at), quick.clone(), target));
+        }
+        bar.into_any_element()
+    }
+
+    /// The chat's words for a line's platform.
+    fn texts_for(&self, line: &Value) -> &Value {
+        if line["platform"] == "tiktok" {
+            &self.tiktok_texts
+        } else {
+            &self.line_texts
+        }
+    }
+
+    /// The user's own actions a line offers, and what they are run on.
+    fn quick(&self, line: &Value) -> Option<(&Value, Value)> {
         let scope = if line["event"].as_str().is_none_or(str::is_empty) {
             "message"
         } else {
             "event"
         };
         let quick = &self.model["chat"]["quickActions"][scope];
-        let has_quick = line["note"] != true && line["deleted"] != true && has_quick_actions(quick);
-        let target = has_quick.then(|| json!({"scope":scope, "seq":seq}));
-        if let Some(target) = &target {
-            bar = bar.child(quick_button(("line-quick-actions", at), quick.clone(), target.clone()));
-        }
-        let quick = has_quick.then(|| quick.clone());
-        let has_bar = !acts.is_empty() || has_quick;
-        let hover = theme.muted.opacity(0.35);
-        // Ours, waiting for the platform's copy: dimmed until it comes.
-        let pending = line["pending"] == true;
-        let platform = line["platform"].as_str().unwrap_or_default().to_owned();
-        div()
-            .id(("line", at))
-            .opacity(if pending { shown * 0.5 } else { shown })
-            .relative()
-            .group(group)
-            .hover(move |style| style.bg(hover))
-            .flex()
-            .flex_col()
-            .px(px(SPACE_SM))
-            .py(px(SPACE_XS))
-            .body()
-            .when_some(accent, |row, accent| row.border_l_2().border_color(accent))
-            .child(column)
-            .when(has_bar, |row| row.child(bar))
-            .context_menu(move |mut menu, window, cx| {
-                let label = |key: &str| texts[key].as_str().unwrap_or_default().to_owned();
-                let item = |text: String, icon: &str| PopupMenuItem::new(text).icon(Icon::empty().path(format!("icons/{icon}.svg")));
-                if !user_id.is_empty() {
-                    let view = view.clone();
-                    menu = menu.item(item(label("userInfo"), "user").on_click(move |_, _, cx| {
-                        let _ = view.update(cx, |_, _| {
-                            send(json!({"request": "StreamerzChat", "op": "card", "seq": seq, "id": "chat:card"}));
-                        });
-                    }));
-                }
-                if let (Some(quick), Some(target)) = (&quick, &target) {
-                    let (quick, target) = (quick.clone(), target.clone());
-                    menu = menu.submenu_with_icon(Some(Icon::empty().path("icons/zap.svg")), crate::i18n::tr("chat.quick_actions"),
-                        window, cx, move |submenu, _, _| quick_menu(submenu, &quick, &target));
-                }
-                for act in &acts {
-                    match act.as_str() {
-                        "reply" => {
-                            let (view, who, text) = (view.clone(), who.clone(), text.clone());
-                            menu = menu.item(item(label("reply"), "corner-up-left").on_click(move |_, window, cx| {
-                                let (who, text) = (who.clone(), text.clone());
-                                let _ = view.update(cx, |this, cx| this.start_reply(seq, who, text, window, cx));
-                            }));
-                        }
-                        "copy" => {
-                            let text = text.clone();
-                            menu = menu.item(item(label("copy"), "copy").on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                            }));
-                        }
-                        "pin" | "timeout" => {
-                            let (act, durations) = (act.clone(), texts[if act == "pin" { "pins" } else { "timeouts" }].clone());
-                            let icon = Icon::empty().path(format!("icons/{}.svg", act_icon(&act, &platform)));
-                            menu = menu.submenu_with_icon(Some(icon), label(&act), window, cx, move |mut submenu, _, _| {
-                                for choice in durations.as_array().into_iter().flatten() {
-                                    let (secs, name) = (choice[0].as_u64().unwrap_or(0), choice[1].as_str().unwrap_or_default().to_owned());
-                                    let act = act.clone();
-                                    submenu = submenu.item(PopupMenuItem::new(name).on_click(move |_, _, _| {
-                                        send(json!({"request": "StreamerzChat", "op": "act", "seq": seq, "act": act, "secs": secs, "id": "chat:act"}));
-                                    }));
-                                }
-                                submenu
-                            });
-                        }
-                        other => {
-                            let act = other.to_owned();
-                            menu = menu.item(item(label(other), act_icon(other, &platform)).on_click(move |_, _, _| {
-                                send(json!({"request": "StreamerzChat", "op": "act", "seq": seq, "act": act, "id": "chat:act"}));
-                            }));
-                        }
-                    }
-                }
-                menu
-            })
-            .into_any_element()
+        (line["note"] != true && line["deleted"] != true && has_quick_actions(quick))
+            .then(|| (quick, json!({"scope": scope, "seq": line["seq"].as_u64().unwrap_or(0)})))
     }
+}
+
+/// What may be done to a line.
+fn acts_of(line: &Value) -> Vec<String> {
+    let acts = line["acts"].as_array().into_iter().flatten();
+    acts.filter_map(|act| act.as_str().map(str::to_owned)).collect()
+}
+
+/// A line's message as text, its pictures by name.
+fn said(line: &Value) -> String {
+    let parts = line["parts"].as_array().into_iter().flatten();
+    parts
+        .map(|part| {
+            part["t"]
+                .as_str()
+                .or_else(|| part["raw"].as_str())
+                .or_else(|| part["e"].as_str())
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 /// The icon of a line's action, the same on its hover bar, its menu and the user card: on TikTok a
@@ -4319,6 +4406,10 @@ impl Render for ChatView {
             .when(history_off && chat["connected"] == false && chat["canEnableHistory"] == true, |bar| {
                 bar.child(history_button(&text("enableHistory"), &text("historyOffAbout")))
             })
+            .child(Button::new("chat-floating").small().ghost().icon(Icon::empty().path("icons/app-window.svg"))
+                .accessibility_label(crate::i18n::tr("floating.title").to_owned())
+                .tooltip(crate::i18n::tr("floating.title").to_owned())
+                .on_click(|_,_,_|send(json!({"request":"StreamerzCoreView","domain":"floating_chat","id":"chat:floating"}))))
             .child(
                 Button::new("chat-options")
                     .small()
@@ -4645,6 +4736,71 @@ mod tests {
                     "texts": {"sendPlaceholder": "Send"}
                 }
             })
+        }
+
+        // The core leaves out what the window has: it stays, and what comes takes its place.
+        #[gpui_kit::test]
+        fn what_the_core_leaves_out_stays_as_it_was(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "parts": [{"t": "hi"}]});
+            let mut whole = base_chat(vec![line(1)], true, 1);
+            whole["chat"]["page"] = 7.into();
+            whole["chat"]["words"] = 8.into();
+            whole["chat"]["hoverPause"] = false.into();
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    view.update_model(whole.clone(), window, cx);
+                    let news = json!({"domain": "chat", "chat": {"gen": 1, "reset": false, "seq": 2, "lines": [line(2)],
+                        "gone": [], "page": 7, "words": 8}});
+                    view.update_model(news, window, cx);
+                    assert_eq!(view.panes[0].seqs, [1, 2]);
+                    for key in ["platforms", "texts", "view", "hoverPause"] {
+                        assert_eq!(view.model["chat"][key], whole["chat"][key], "{key}");
+                    }
+                    let mut page = whole.clone();
+                    page["chat"].as_object_mut().unwrap().remove("texts");
+                    page["chat"]["reset"] = false.into();
+                    page["chat"]["view"] = "side".into();
+                    page["chat"]["page"] = 9.into();
+                    view.update_model(page, window, cx);
+                    assert_eq!(view.model["chat"]["view"], "side");
+                    assert_eq!(view.model["chat"]["texts"], whole["chat"]["texts"]);
+                    crate::SENT.with_borrow_mut(Vec::clear);
+                    view.reads = Default::default();
+                    view.refresh();
+                    let asked = crate::SENT.with_borrow(|sent| sent[0].clone());
+                    assert_eq!((&asked["page"], &asked["words"]), (&json!(9), &json!(8)));
+                });
+            })
+            .unwrap();
+        }
+
+        // Every line on screen built its buttons on every draw, seen or not.
+        #[gpui_kit::test]
+        fn a_lines_buttons_are_built_under_the_mouse_and_kept_once_pressed(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "time": "12:00", "acts": ["copy", "timeout"], "parts": [{"t": "hi"}]});
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    let mut model = base_chat(vec![line(1), line(2)], true, 2);
+                    model["chat"]["hoverPause"] = false.into();
+                    model["chat"]["texts"]["timeouts"] = json!([[60, "1 minute"]]);
+                    view.update_model(model, window, cx);
+                });
+                window.render_frame(cx);
+                let button = |row: usize, index: usize| ("line-act", row * 8 + index);
+                assert!(window.try_find(button(0, 0)).is_none());
+                window.hover(("time", 1usize), cx);
+                window.render_frame(cx);
+                assert!(window.try_find(button(0, 0)).is_some() && window.try_find(button(1, 0)).is_none());
+                // Its menu stays open with the mouse on another line.
+                window.click(button(0, 1), cx);
+                window.render_frame(cx);
+                window.hover(("time", 2usize), cx);
+                window.render_frame(cx);
+                assert!(window.try_find(button(0, 1)).is_some() && window.try_find(button(1, 1)).is_some());
+            })
+            .unwrap();
         }
 
         fn new_chat(cx: &mut TestAppContext) -> (WindowHandle<gpui_kit::base::Root>, Entity<ChatView>) {

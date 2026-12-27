@@ -182,6 +182,7 @@ const EXTERNAL: &[&str] = &[
 ];
 
 const MIXED: &[&str] = &[
+    "floating_chat",
     "chat",
     "sounds",
     "voices",
@@ -194,6 +195,7 @@ const MIXED: &[&str] = &[
     "overlay_look",
     "overlay_art",
     "overlay_history",
+    "obs_face",
     "obs_transitions",
     "obs_lighter",
 ];
@@ -268,6 +270,7 @@ pub fn category(name: &str) -> &'static str {
     if matches!(
         name,
         "chat"
+            | "floating_chat"
             | "chat_out"
             | "inject_chat"
             | "search_channels"
@@ -300,19 +303,6 @@ pub fn category(name: &str) -> &'static str {
     "automation"
 }
 
-/// The categories in the order the explorer shows them, with their label keys.
-pub const CATEGORIES: &[(&str, &str)] = &[
-    ("setup", "mcp.category.setup"),
-    ("automation", "mcp.category.automation"),
-    ("core", "mcp.category.core"),
-    ("chat", "mcp.category.chat"),
-    ("obs", "mcp.category.obs"),
-    ("overlays", "mcp.category.overlays"),
-    ("media", "mcp.category.media"),
-    ("assistant", "mcp.category.assistant"),
-    ("advanced", "mcp.category.advanced"),
-];
-
 fn op(args: &Value) -> &str {
     args["op"].as_str().unwrap_or_default()
 }
@@ -321,6 +311,7 @@ fn op(args: &Value) -> &str {
 /// asked for the operation: a list stays a read, a play is external, a delete is always asked.
 pub fn classify(name: &str, args: &Value) -> Class {
     match name {
+        "floating_chat" if matches!(op(args), "" | "read" | "list" | "shot") => return Class::Allow,
         "request" => return Class::Refuse("raw requests are not available to the assistant"),
         "ui" => return Class::Refuse("the window's test tools are not available to the assistant"),
         "answer_prompt" => return Class::Refuse("only you can answer a question Streamerz asks"),
@@ -384,6 +375,7 @@ pub fn classify(name: &str, args: &Value) -> Class {
                 "obs_preflight" => matches!(op(args), "" | "check"),
                 "kick_follows" => matches!(op(args), "" | "status"),
                 "overlay_preview" => op(args) == "status",
+                "obs_face" => matches!(op(args), "gallery" | "list" | "status" | "picture" | "art"),
                 "obs_transitions" => matches!(op(args), "list" | "preview"),
                 "obs_lighter" => matches!(op(args), "list" | "check" | "stop"),
                 _ => false,
@@ -513,7 +505,8 @@ mod tests {
     fn every_registered_tool_has_an_effect_and_a_category() {
         for name in names() {
             assert_ne!(effect(name), Effect::Unknown, "{name} is not classified");
-            assert!(CATEGORIES.iter().any(|(id, _)| *id == category(name)), "{name}");
+            let label = format!("mcp.category.{}", category(name));
+            assert!(crate::i18n::lookup(&label).is_some(), "{name}: {label}");
             assert!(describe(name).is_some());
         }
         for name in TESTABLE {

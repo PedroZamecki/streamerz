@@ -925,3 +925,96 @@ fn the_wide_page_lists_the_chats_and_says_which_one_works(cx: &mut TestAppContex
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn live_beats_and_typing_leave_timeline_and_sidebar_cached(cx: &mut TestAppContext) {
+    let (handle, drawer) = open(cx, true);
+    let notified = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let count = notified.clone();
+    let _watch = cx.update(|cx| cx.observe(&drawer, move |_, _| count.set(count.get() + 1)));
+    let mut model = at_work();
+    model["activity"] = json!({"live":{"phase":"thinking","text":"Thinking","heard":1,"since":1,"phaseSince":1,"quietAfter":20,"stuckAfter":90}});
+    cx.update_window(handle, |_, window, cx| {
+        window.activate_window();
+        drawer.read(cx).host_size.set(size(px(920.), px(720.)));
+        news(&drawer, &model, window, cx);
+        assert!(window.try_find("ai-live").is_some());
+        assert!(drawer.read(cx).live_line.read(cx).is_beating());
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    // What the setup itself changed is told once the update ends: count from after it.
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        drawer.read(cx).timeline_renders.set(0);
+        drawer.read(cx).side_renders.set(0);
+    })
+    .unwrap();
+    notified.set(0);
+    // Five live beats redraw only the live line, never the timeline or sidebar.
+    for _ in 0..5 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(450));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+    }
+    assert_eq!(notified.get(), 0, "live beats must not notify AiDrawer");
+    assert_eq!(
+        drawer.read_with(cx, |d, _| (d.timeline_renders.get(), d.side_renders.get())),
+        (0, 0),
+        "live beats must not redraw timeline or sidebar"
+    );
+    // Asking a question hides the live line and stops its timer.
+    model["rev"] = 2.into();
+    model["activity"]["live"]["phase"] = "asking".into();
+    cx.update_window(handle, |_, window, cx| {
+        news(&drawer, &model, window, cx);
+        assert!(window.try_find("ai-live").is_none());
+        assert!(!drawer.read(cx).live_line.read(cx).is_beating());
+    })
+    .unwrap();
+    // Typing in the composer notifies only when empty flips, never per keystroke.
+    model["rev"] = 3.into();
+    model["state"] = "ready".into();
+    model["workingId"] = Value::Null;
+    cx.update_window(handle, |_, window, cx| {
+        news(&drawer, &model, window, cx);
+        window.draw(cx).clear(cx);
+        let composer = drawer.read(cx).composer.clone();
+        composer.update(cx, |input, cx| input.replace_all("h", window, cx));
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        drawer.read(cx).timeline_renders.set(0);
+        drawer.read(cx).side_renders.set(0);
+        notified.set(0);
+        let composer = drawer.read(cx).composer.clone();
+        for text in [
+            "he",
+            "hel",
+            "hell",
+            "hello",
+            "hello ",
+            "hello w",
+            "hello wo",
+            "hello wor",
+            "hello worl",
+            "hello world",
+        ] {
+            composer.update(cx, |input, cx| input.replace_all(text, window, cx));
+            window.draw(cx).clear(cx);
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(notified.get(), 0, "non-empty typing must not notify AiDrawer");
+    assert_eq!(
+        drawer.read_with(cx, |d, _| (d.timeline_renders.get(), d.side_renders.get())),
+        (0, 0),
+        "typing must not redraw timeline or sidebar"
+    );
+}

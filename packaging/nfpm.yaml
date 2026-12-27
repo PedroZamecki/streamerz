@@ -55,6 +55,9 @@ overrides:
       - zlib1g
     recommends:
       - xdg-utils
+      - libwebkit2gtk-4.1-0
+      - gstreamer1.0-plugins-good
+      - gstreamer1.0-pulseaudio
   rpm:
     # By library, so the same package fits Fedora and openSUSE (their package names differ).
     depends:
@@ -65,6 +68,9 @@ overrides:
       - libbrotlidec.so.1()(64bit)
       - libzstd.so.1()(64bit)
       - libz.so.1()(64bit)
+    recommends:
+      - libwebkit2gtk-4.1.so.0()(64bit)
+      - libgstautodetect.so()(64bit)
   archlinux:
     depends:
       - libx11
@@ -76,6 +82,9 @@ overrides:
       - zlib
     recommends:
       - xdg-utils
+      - webkit2gtk-4.1
+      - gst-plugins-good
+      - gst-plugin-pipewire
 
 rpm:
   group: Applications/Multimedia

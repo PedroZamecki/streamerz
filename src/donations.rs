@@ -72,11 +72,8 @@ pub const T_THRONE_GIFT_CROWDFUNDED: u32 = 37003;
 // 7. TipeeeStream Trigger (10001)
 pub const T_TIPEEESTREAM_DONATION: u32 = 10001;
 
-// 8. TreatStream Triggers (11001..=11004)
+// 8. TreatStream Trigger (11001)
 pub const T_TREATSTREAM_TREAT: u32 = 11001;
-pub const T_TREATSTREAM_AUTHENTICATED: u32 = 11002;
-pub const T_TREATSTREAM_CONNECTED: u32 = 11003;
-pub const T_TREATSTREAM_DISCONNECTED: u32 = 11004;
 
 // 9. DonorDrive Triggers (3001..=3003)
 pub const T_DONORDRIVE_DONATION: u32 = 3001;
@@ -264,7 +261,7 @@ impl DonationsConfig {
 /// Fire a donation/shop trigger and emit the matching WebSocket event.
 fn fire_event(engine: &Rc<Engine>, platform: &str, source: &str, (code, trigger, ev): (u32, &str, &str), args: &Obj) {
     engine.fire(code, trigger, platform, source, args, |_| true);
-    engine.emit(platform, ev, || json!(args));
+    engine.emit(platform, ev, || args);
 }
 
 pub fn handle_kofi(engine: &Rc<Engine>, data: &Value) {
@@ -383,7 +380,7 @@ fn se_fire(engine: &Rc<Engine>, code: u32, name: &str, args: &Obj, amount: Optio
     engine.fire(code, name, "StreamElements", "streamelements", args, |t| {
         amount.is_none_or(|a| in_range(t, a))
     });
-    engine.emit("StreamElements", name, || json!(args));
+    engine.emit("StreamElements", name, || args);
 }
 
 /// A StreamElements event: its type ("tip", "merch", "redemption", "connected", ...) and its `data`.
@@ -479,7 +476,7 @@ fn sl_fire(engine: &Rc<Engine>, code: u32, name: &str, args: &Obj, amount: Optio
     engine.fire(code, name, "Streamlabs", "streamlabs", args, |t| {
         amount.is_none_or(|a| in_range(t, a))
     });
-    engine.emit("Streamlabs", name, || json!(args));
+    engine.emit("Streamlabs", name, || args);
 }
 
 /// A Streamlabs event: its type ("donation", "merch", "streamlabscharitydonation", "connected", ...)
@@ -906,7 +903,7 @@ pub fn handle_donordrive(engine: &Rc<Engine>, event: &str, data: &Value) {
     let profile = dd_profile(&data["profile"], &data["profile"]["donations"]);
     let fire = |code: u32, name: &str, args: &Obj| {
         engine.fire(code, name, "DonorDrive", "donordrive", args, |_| true);
-        engine.emit("DonorDrive", name, || json!(args));
+        engine.emit("DonorDrive", name, || args);
     };
     if event.eq_ignore_ascii_case("profileupdated") || event == "profile" {
         return fire(
@@ -2092,24 +2089,6 @@ impl Engine {
         }
     }
 
-    /// Connect all donation services again now.
-    pub fn donations_retry(self: &Rc<Self>) {
-        let cfg = self.config().donations.clone();
-        let mut live = self.donations.borrow_mut();
-        let changed = self.sync_provider(&mut live, &cfg, auth::Provider::StreamElements, true)
-            | self.sync_provider(&mut live, &cfg, auth::Provider::Streamlabs, true);
-        self.sync_donordrive(
-            &mut live,
-            &cfg.donordrive_instance,
-            &cfg.donordrive_participant_id,
-            true,
-        );
-        drop(live);
-        if changed {
-            crate::host::changed();
-        }
-    }
-
     /// Start, restart or stop the donation connections to match the settings.
     pub fn donations_sync(self: &Rc<Self>) {
         let cfg = self.config().donations.clone();
@@ -2469,8 +2448,8 @@ mod tests {
             crate::engine::tests::settle().await;
             let history = e.history();
             assert_eq!(history.len(), 1);
-            assert_eq!(history[0].args["userId"], 101);
-            assert_eq!(history[0].args["messageId"], "one:0");
+            assert_eq!(history[0].args()["userId"], 101);
+            assert_eq!(history[0].args()["messageId"], "one:0");
         });
     }
 
@@ -2928,13 +2907,13 @@ mod tests {
             drop(task);
             sl2_srv.await.unwrap();
 
-            // 4. donations_retry clears stale failures even when config is unchanged.
+            // 4. Trying one again clears its stale failure even when the settings are unchanged.
             e.donations_sync();
-            crate::core::status::record_failure("streamelements", crate::core::status::Failure::Handshake);
-            crate::core::status::record_failure("streamlabs", crate::core::status::Failure::Handshake);
-            e.donations_retry();
-            assert!(crate::core::status::failure("streamelements").is_none());
-            assert!(crate::core::status::failure("streamlabs").is_none());
+            for provider in ["streamelements", "streamlabs"] {
+                crate::core::status::record_failure(provider, crate::core::status::Failure::Handshake);
+                e.donations_retry_one(provider);
+                assert!(crate::core::status::failure(provider).is_none());
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         });
         assert!(out.iter().any(|x| x == "T SL_DOWN"), "{out:?}");

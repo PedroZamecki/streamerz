@@ -349,9 +349,6 @@ fn own_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -359,7 +356,7 @@ fn own_file(path: &Path) -> bool {
             return false;
         }
     }
-    true
+    metadata.is_file()
 }
 
 /// Where an update for `path` is staged: (.new, .version, .part).
@@ -648,11 +645,38 @@ trap 'rm -f -- "$TMP"' EXIT HUP INT TERM
 cp -- "$NEW" "$TMP" && chmod 755 "$TMP" && mv -fT -- "$TMP" "$TARGET" && rm -f -- "$NEW" "$TARGET.part" "$TARGET.old" "$TARGET.version"
 "#;
 
-/// Runs `shell` in the first of `terms` that starts, and waits for it. Only the first: trying the next
-/// while the user types the password in it would open a second. gnome-terminal returns at once unless
-/// told to wait.
+/// The terminals to try, the user's own first.
 #[cfg(unix)]
-fn in_terminal(terms: &[String], shell: &str) {
+pub(crate) fn terminals() -> Vec<String> {
+    let mut terms: Vec<String> = std::env::var("TERMINAL").into_iter().collect();
+    terms.extend(
+        [
+            "xdg-terminal-exec",
+            "kgx",
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "alacritty",
+            "kitty",
+            "foot",
+            "xterm",
+        ]
+        .map(String::from),
+    );
+    terms
+}
+
+/// `text` as one word for the shell.
+#[cfg(unix)]
+pub(crate) fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Runs `shell` in the first of `terms` that starts, and waits for it; false when none did. Only the
+/// first: trying the next while the user types the password in it would open a second. gnome-terminal
+/// returns at once unless told to wait.
+#[cfg(unix)]
+pub(crate) fn in_terminal(terms: &[String], shell: &str) -> bool {
     for t in terms {
         let mut c = std::process::Command::new(t);
         match t.rsplit('/').next().unwrap_or(t) {
@@ -663,9 +687,10 @@ fn in_terminal(terms: &[String], shell: &str) {
         }
         if let Ok(mut child) = c.args(["sh", "-c", shell]).spawn() {
             let _ = child.wait();
-            return;
+            return true;
         }
     }
+    false
 }
 
 #[cfg(unix)]
@@ -686,32 +711,16 @@ fn apply_elevated_unix(path: &Path, new: &Path) -> Result<(), String> {
 
     // Fallback: sudo in a terminal emulator
     let shell = format!(
-        "echo '{}'; echo; sudo /bin/sh -c '{}' sh '{}' '{}' && echo && echo '{}'; printf '{}'; read _",
-        crate::i18n::tr("update.terminal_why").replace('\'', "'\\''"),
-        script.replace('\'', "'\\''"),
-        path_str.replace('\'', "'\\''"),
-        new_str.replace('\'', "'\\''"),
-        crate::i18n::tr("input.terminal_done").replace('\'', "'\\''"),
-        crate::i18n::tr("input.terminal_close").replace('\'', "'\\''"),
+        "echo {}; echo; sudo /bin/sh -c {} sh {} {} && echo && echo {}; printf %s {}; read _",
+        quoted(crate::i18n::tr("update.terminal_why")),
+        quoted(script),
+        quoted(path_str),
+        quoted(new_str),
+        quoted(crate::i18n::tr("input.terminal_done")),
+        quoted(crate::i18n::tr("input.terminal_close")),
     );
 
-    let mut terms: Vec<String> = std::env::var("TERMINAL").into_iter().collect();
-    terms.extend(
-        [
-            "xdg-terminal-exec",
-            "kgx",
-            "gnome-terminal",
-            "konsole",
-            "xfce4-terminal",
-            "alacritty",
-            "kitty",
-            "foot",
-            "xterm",
-        ]
-        .map(String::from),
-    );
-
-    in_terminal(&terms, &shell);
+    in_terminal(&terminals(), &shell);
 
     if !new.exists() {
         Ok(())
@@ -1425,7 +1434,8 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             terms.push(path.display().to_string());
         }
-        super::in_terminal(&terms, "true");
+        assert!(super::in_terminal(&terms, "true"));
+        assert!(!super::in_terminal(&terms[..1], "true"));
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "first\n");
         std::fs::remove_dir_all(dir).unwrap();
     }

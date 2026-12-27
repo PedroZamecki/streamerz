@@ -5,6 +5,18 @@
 use crate::fmt::{self, Num};
 use crate::model::Obj;
 use serde_json::Value;
+use std::borrow::Cow;
+
+/// Where `%name%` finds its value.
+pub trait Names {
+    fn value(&self, name: &str) -> Option<Cow<'_, Value>>;
+}
+
+impl Names for Obj {
+    fn value(&self, name: &str) -> Option<Cow<'_, Value>> {
+        self.get(name).map(Cow::Borrowed)
+    }
+}
 
 /// A value as .NET's ToString() writes it (True/False, 15-digit doubles, nothing for null).
 pub fn text(v: &Value) -> String {
@@ -69,15 +81,15 @@ fn generic(name: &str, format: Option<&str>) -> Option<String> {
 }
 
 /// One `%name%` or `%name:format%`, or None when there's no such variable.
-fn arg(inner: &str, args: &Obj) -> Option<String> {
+fn arg(inner: &str, args: &dyn Names) -> Option<String> {
     let (name, format) = match inner.split_once(':') {
         Some((n, f)) if !f.is_empty() => (n, Some(f)),
         _ => (inner, None),
     };
-    if let Some(v) = args.get(name) {
-        return Some(match (format, num(v)) {
-            (Some(f), Some(n)) => fmt::number(n, f).unwrap_or_else(|| text(v)),
-            _ => text(v),
+    if let Some(v) = args.value(name) {
+        return Some(match (format, num(&v)) {
+            (Some(f), Some(n)) => fmt::number(n, f).unwrap_or_else(|| text(&v)),
+            _ => text(&v),
         });
     }
     generic(name, format)
@@ -86,7 +98,7 @@ fn arg(inner: &str, args: &Obj) -> Option<String> {
 /// Replace `%name%` and `~global~` in a single pass so values substituted from one cannot trigger
 /// substitution of the other. Unknown names stay, and their closing mark can open the next one
 /// ("50% off %user%" works).
-pub fn simple(s: &str, args: &Obj, globals: &Obj) -> String {
+pub fn simple(s: &str, args: &dyn Names, globals: &Obj) -> String {
     if !s.contains(['%', '~']) {
         return s.into();
     }
@@ -154,7 +166,7 @@ fn find_func_end(after_open: &str) -> Option<usize> {
     None
 }
 
-fn expand_funcs(s: &str, args: &Obj, depth: usize) -> String {
+fn expand_funcs(s: &str, args: &dyn Names, depth: usize) -> String {
     if depth >= MAX_FUNC_DEPTH || !s.contains('$') {
         return s.into();
     }
@@ -180,7 +192,7 @@ fn expand_funcs(s: &str, args: &Obj, depth: usize) -> String {
                         fmt::general(v)
                     }
                     "length(" => inner.encode_utf16().count().to_string(),
-                    _ => args.get(inner.as_str()).map(text).unwrap_or_default(),
+                    _ => args.value(&inner).map(|v| text(&v)).unwrap_or_default(),
                 };
                 rest = &after[f.len() + end + 2..];
             }
@@ -194,7 +206,7 @@ fn expand_funcs(s: &str, args: &Obj, depth: usize) -> String {
 }
 
 /// Everything: arguments, persisted globals, then inline functions.
-pub fn expand(s: &str, args: &Obj, globals: &Obj) -> String {
+pub fn expand(s: &str, args: &dyn Names, globals: &Obj) -> String {
     let s = simple(s, args, globals);
     expand_funcs(&s, args, 0)
 }

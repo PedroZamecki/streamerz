@@ -51,6 +51,40 @@ impl<R: AsyncBufRead + Unpin> Reader<R> {
     }
 }
 
+/// The answer to a window that says which one it has (`print`, the number that came with it): the word that it is
+/// still the same, or the new one with its number. Any other request gets the answer as it is.
+pub fn unless_held(mut answer: Value, request: &Value) -> Value {
+    let Some(held) = request["print"].as_u64() else {
+        return answer;
+    };
+    let print = fingerprint(&answer);
+    if held == print {
+        return serde_json::json!({"same": true});
+    }
+    answer["print"] = print.into();
+    answer
+}
+
+/// A number that changes when `value` does: a window tells the one of what it holds, and isn't sent the same again.
+/// It fits a JSON number any reader keeps whole.
+pub fn fingerprint(value: &impl serde::Serialize) -> u64 {
+    use std::hash::Hasher;
+    struct Sink(std::hash::DefaultHasher);
+    impl io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = Sink(Default::default());
+    // Only a map with odd keys can fail, and the models have none.
+    let _ = serde_json::to_writer(&mut sink, value);
+    sink.0.finish() >> 11
+}
+
 pub async fn write(writer: &mut (impl AsyncWrite + Unpin), value: &Value) -> io::Result<()> {
     if !value.is_object() {
         return Err(io::Error::new(
@@ -73,6 +107,24 @@ pub async fn write(writer: &mut (impl AsyncWrite + Unpin), value: &Value) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_answer_isnt_sent_again() {
+        let answer = serde_json::json!({"domain": "timers", "tables": []});
+        assert_eq!(unless_held(answer.clone(), &serde_json::json!({})), answer);
+        let first = unless_held(answer.clone(), &serde_json::json!({"print": 0}));
+        assert_eq!(first["domain"], "timers");
+        assert_eq!(
+            unless_held(answer.clone(), &serde_json::json!({"print": first["print"]})),
+            serde_json::json!({"same": true})
+        );
+        let mut changed = answer;
+        changed["tables"] = 1.into();
+        assert_eq!(
+            unless_held(changed, &serde_json::json!({"print": first["print"]}))["tables"],
+            1
+        );
+    }
     use serde_json::json;
     use tokio::io::BufReader;
 

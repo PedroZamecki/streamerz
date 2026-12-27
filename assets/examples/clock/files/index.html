@@ -20,12 +20,14 @@ let settings = {};
 
 function draw() {
   const now = new Date();
-  time.textContent = now.toLocaleTimeString([], {
+  const text = now.toLocaleTimeString([], {
     hour: "2-digit",
     minute: "2-digit",
     second: settings.seconds ? "2-digit" : undefined,
     hour12: settings.format === "12 hours",
   });
+  // Writing the same text again would still lay the page out and draw it.
+  if (time.textContent !== text) time.textContent = text;
 }
 
 // onSettings runs once now and again whenever a setting changes, without reloading the page.

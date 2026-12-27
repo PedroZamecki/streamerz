@@ -120,13 +120,20 @@ page. Each one is short and commented, made to be read:
 | Naturalist | Cut-out engravings of flowers, birds and butterflies that flap; the waiting screen is a postcard whose postmark counts down | the same |
 | Arcana | A tarot table: cards of 1909 that turn over for each alert, a sky wheel, a candle that burns down with the countdown, a raven | the same |
 | Tiny Town | A pixel village: your viewers walk in it when they chat, a raid marches in, day, dusk or night | the same, and a page of the villagers alone |
+| Front Page | A newspaper printed while you stream: the camera is its photo, chat writes letters to the editor, an alert is an extra edition that spins in | the same, and its own camera places and alert sounds |
+| Departures | A station hall: a split-flap board announces each alert, chat is printed on tickets, a train goes through while they wait | the same |
+| Porthole | Inside a submarine: a round camera, chat outside a second window, and whoever arrives is a contact on the sonar | the same |
+| Curtain Call | A theatre: the camera is the whole stage, chat is the front rows, and the curtain closes in for a sign with bulbs | the same |
 | Matrix | Green code rain, a terminal countdown and a camera with rotating socials | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 | Afterglow | Shooting stars over a neon sunset, a striped sun and electric blue frames | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 | Meadow | A hillside cottage, drifting petals and cream paper name plates | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 
-Doodles, Naturalist, Arcana and Tiny Town are **sets**: they share `assets/examples/kit` (the countdown, names,
-alert queue, chat and scenes) and each brings only its drawing in `theme.js` and `theme.css`. Their pictures are in
-the public domain or CC0, credited in each one's `CREDITS.txt`.
+Doodles, Naturalist, Arcana, Tiny Town, Front Page, Departures, Porthole and Curtain Call are **sets**: they share
+`assets/examples/kit` (the countdown, names, alert queue, chat and scenes) and each brings only its drawing in
+`theme.js` and `theme.css`. A set may bring its own `scenes.json` too, to put the camera somewhere else, and a
+`sound(alert, {tone, noise})` that plays its alerts with a few notes in place of the kit's bell; the volume is the same
+setting. The first four use pictures in the public domain or CC0, credited in each one's `CREDITS.txt`; the rest are
+drawn by their own code.
 
 Their source is in `assets/examples/<name>`: a `template.json` and a `files` folder, exactly what a
 `.streamerz` file holds when unpacked. `dev/test-examples.mjs` opens each one in a browser.
@@ -283,6 +290,12 @@ hold now. The Countdown to example has three.
 To take one in, press **Import** and give the file's path or its `https` address. Before anything
 changes you read what it holds, what its pages may do, and whether it is new, updates one you have
 (what you set there stays) or replaces one of the same name.
+
+An update keeps your values, and whatever you changed yourself: files, actions, commands and timers you didn't touch
+take the new version, and new ones come in turned off. An older version than yours is only installed after asking.
+
+If a new version of yours renames a setting, say so in `meta.template.migrations`, once for each older version:
+`{"1.0.0": {"addedReply": "msgAdded"}}` moves what someone on 1.0.0 had in `addedReply` to `msgAdded`.
 
 ## In the page
 

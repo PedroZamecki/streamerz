@@ -4,7 +4,7 @@
 use super::pages::{button, button_if, confirm, danger};
 use super::view::{column, note};
 use crate::automation::schema::{F, W};
-use crate::engine::Engine;
+use crate::engine::{speech::number, Engine};
 use crate::i18n::{tr, trf};
 use crate::model::Obj;
 use crate::sound;
@@ -648,23 +648,14 @@ pub fn external_form(engine: &Rc<Engine>, kind: &str) -> Option<Result<Value, St
     })
 }
 
-fn text(item: &Obj, key: &str) -> String {
+/// A text without the spaces and quotes around it (a path pasted from the file manager).
+pub(super) fn text(item: &Obj, key: &str) -> String {
     item.get(key)
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim()
         .trim_matches('"')
         .to_string()
-}
-
-fn number(item: &Obj, key: &str, or: f64) -> f64 {
-    item.get(key)
-        .and_then(|v| {
-            v.as_f64()
-                .or_else(|| v.as_str().and_then(|s| crate::fmt::parse_number(s.trim())))
-        })
-        .filter(|n| n.is_finite())
-        .unwrap_or(or)
 }
 
 pub fn save_external(engine: &Rc<Engine>, kind: &str, item: Obj) -> Option<Result<Value, String>> {

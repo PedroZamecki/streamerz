@@ -33,6 +33,14 @@ pub const OBS: Addon = Addon {
     tag: "v",
     protocol: 2,
 };
+// A separate, explicitly requested file in the OBS release's signed list.
+// Excluded from ALL so startup, automatic updates and the main module never fetch it.
+pub const FACE: Addon = Addon {
+    id: "obs-face",
+    repo: OBS.repo,
+    tag: OBS.tag,
+    protocol: OBS.protocol,
+};
 pub const BROWSER: Addon = Addon {
     id: "browser-extension",
     repo: crate::tiktok_bridge::EXTENSION_REPO,
@@ -60,7 +68,7 @@ const RETRY: [u64; 2] = if cfg!(test) { [0, 0] } else { [1, 4] };
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     schema: u64,
-    id: String,
+    pub(crate) id: String,
     pub version: String,
     /// Names this exact build, as the add-on itself says it when it runs.
     pub build: String,
@@ -251,6 +259,37 @@ pub fn version_of(addon: &Addon, digest: &[u8; 32]) -> Option<String> {
             files.any(|file| file.sha256.eq_ignore_ascii_case(&digest))
         })
         .map(|package| package.manifest.version)
+}
+
+/// The optional filter travels under the OBS release key. Keep only this
+/// file in the installation plan, so the ordinary module can never replace it.
+pub async fn face() -> Result<Package, Failure> {
+    let ext = if cfg!(windows) { "dll" } else { "so" };
+    if local::folder(&OBS).is_some() {
+        if local::package(&FACE).is_none() {
+            local::build(&FACE).await?;
+        }
+        return local::package(&FACE).ok_or(Failure::Build);
+    }
+    let mut package = released(&OBS).await?;
+    let name = format!("streamerz-face-{}-x86_64.{ext}", std::env::consts::OS);
+    let sum = package.listed(&OBS, &name, KEYS).ok_or(Failure::None)?;
+    let url = format!(
+        "https://github.com/{}/releases/download/v{}/{name}",
+        OBS.repo, package.manifest.version
+    );
+    let path = package.extra(&OBS, &name, &url, KEYS).await?;
+    let size = fs::metadata(path).map_err(|_| Failure::Disk)?.len();
+    package.manifest.id = FACE.id.into();
+    package.manifest.files = vec![File {
+        name,
+        size,
+        sha256: sum,
+        os: Some(std::env::consts::OS.into()),
+        arch: Some("x86_64".into()),
+        target: None,
+    }];
+    Ok(package)
 }
 
 /// Firefox's own copy of the browser extension: signed by Mozilla, and in our signed list.

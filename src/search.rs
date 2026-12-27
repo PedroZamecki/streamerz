@@ -63,8 +63,7 @@ async fn twitch(query: &str) -> Vec<Found> {
                   profileImageURL(width: 50) followers { totalCount } stream { id } } } } }",
         "variables": {"q": query},
     });
-    let Ok(r) = crate::http::request("POST", "https://gql.twitch.tv/gql", &headers, q.to_string().as_bytes()).await
-    else {
+    let Ok(r) = crate::http::read("POST", "https://gql.twitch.tv/gql", &headers, q.to_string().as_bytes()).await else {
         return Vec::new();
     };
     serde_json::from_slice::<Value>(&r.body)
@@ -97,7 +96,7 @@ async fn kick(query: &str) -> Vec<Found> {
         crate::commands::url_encode(query)
     );
     let h = [("Accept".to_string(), "application/json".to_string())];
-    let Ok(r) = crate::http::request("GET", &url, &h, b"").await else {
+    let Ok(r) = crate::http::read("GET", &url, &h, b"").await else {
         return Vec::new();
     };
     serde_json::from_slice::<Value>(&r.body)
@@ -168,7 +167,7 @@ async fn youtube(query: &str) -> Vec<Found> {
         "https://www.youtube.com/results?search_query={}&sp=EgIQAg%253D%253D",
         crate::commands::url_encode(query)
     );
-    let Ok(r) = crate::http::request("GET", &url, &headers, b"").await else {
+    let Ok(r) = crate::http::read("GET", &url, &headers, b"").await else {
         return Vec::new();
     };
     let marker = b"var ytInitialData = ";

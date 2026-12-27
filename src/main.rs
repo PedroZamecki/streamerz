@@ -21,7 +21,6 @@ mod comeback;
 mod commands;
 pub mod core;
 mod crash;
-pub mod decks;
 #[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(not(windows))]
@@ -59,6 +58,7 @@ mod overlay_preview;
 mod overlay_shot;
 mod overlays;
 mod package;
+mod packed;
 mod pear;
 mod platform_args;
 pub mod ports;
@@ -227,6 +227,10 @@ pub struct Config {
     software_render: bool,
     /// Paint with the desktop's accent and, when it has one (Omarchy, KDE), its palette (Settings, Appearance).
     desktop_colors: bool,
+    /// How the face filters follow a face, when it isn't `automatic`.
+    face_quality: String,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    camera_timing: std::collections::BTreeMap<String, std::collections::BTreeMap<String, core::face::timing::Options>>,
     autostart: bool,
     /// Keep [DEBUG] lines in the log.
     debug_log: bool,
@@ -380,6 +384,8 @@ impl Default for Config {
             animations: true,
             software_render: false,
             desktop_colors: true,
+            face_quality: String::new(),
+            camera_timing: Default::default(),
             autostart: false,
             debug_log: false,
             actions: model::ActionsFile::default(),
@@ -470,6 +476,13 @@ pub struct WindowState {
     /// Platforms whose chat is taken out of the Chat page's views (put back from Options).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat_hidden: Vec<String>,
+    #[serde(
+        default,
+        alias = "floatingChat",
+        deserialize_with = "core::floating::windows",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub floating_windows: Vec<core::floating::Settings>,
     /// Selected target platform in "All together" chat view's input bar.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub chat_all_platform: String,
@@ -628,6 +641,7 @@ impl Default for WindowState {
             chat_youtube_tag: true,
             chat_as_broadcaster: Vec::new(),
             chat_hidden: Vec::new(),
+            floating_windows: Vec::new(),
             chat_all_platform: String::new(),
             favorite_emotes: Vec::new(),
             emote_use: Vec::new(),
@@ -793,10 +807,6 @@ pub fn set_debug_log(on: bool) {
     DEBUG_LOG.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn debug_log() -> bool {
-    DEBUG_LOG.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// What the window and tray show. Shared by the tasks.
 struct Status {
     /// The last LOG_LINES log lines (level, when in unix seconds, text), and how many were ever logged
@@ -806,20 +816,6 @@ struct Status {
 }
 
 const LOG_LINES: usize = 200;
-
-/// How many lines were ever logged (to tell which lines came after a moment).
-pub fn log_count() -> u64 {
-    let mut n = 0;
-    status(|s| n = s.logged);
-    n
-}
-
-/// The log's last `n` lines, without their levels.
-pub fn log_tail(n: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    status(|s| out = s.log.iter().rev().take(n).rev().map(|(_, _, l)| l.clone()).collect());
-    out
-}
 
 /// The log's last `n` lines with their levels: "[WARN] text" (the dev WebSocket's GetLog).
 pub fn log_tail_tagged(n: usize) -> Vec<String> {
@@ -1274,20 +1270,39 @@ struct CorruptedConfig {
     recovered_backup: bool,
 }
 
-/// The config, else its `.bak`, else the defaults. Written back, so new settings show up in the
-/// file; an invalid or unreadable file is left alone, copied aside by the next save, and reported as a
+/// The settings read at start are written as they were: the file stays, its `.bak` becomes a copy of it, as
+/// saving it again would do. False when only a save does what is left: the file is readable by others.
+fn keep_as_saved(path: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path)?.permissions()) & 0o077 != 0 {
+        return Ok(false);
+    }
+    let backup = with(path, ".bak");
+    if std::fs::read(path)? != std::fs::read(&backup).unwrap_or_default() {
+        std::fs::copy(path, backup)?;
+    }
+    Ok(true)
+}
+
+/// The config, else its `.bak`, else the defaults. Written back when it isn't what the file says, so new
+/// settings show up in it; an invalid or unreadable file is left alone, copied aside by the next save, and reported as a
 /// `StreamerzError`.
 fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
     enum ReadConfigError {
         Io(std::io::Error),
         Parse(serde_json::Error),
     }
-    let read = |p: &Path| -> Result<Config, ReadConfigError> {
+    // The config, and what the file says when a save would only write that again.
+    let read = |p: &Path| -> Result<(Config, Option<serde_json::Value>), ReadConfigError> {
         let text = std::fs::read_to_string(p).map_err(ReadConfigError::Io)?;
         let mut value = serde_json::from_str::<serde_json::Value>(&text).map_err(ReadConfigError::Parse)?;
-        mark_setup_done(&mut value);
+        drop(text);
+        let whole = !mark_setup_done(&mut value) && !secrets::any_plain(&mut value);
         secrets::open(&mut value);
-        serde_json::from_value::<Config>(value).map_err(ReadConfigError::Parse)
+        // A copy: reading from a borrowed value would be all of the settings' reading code once more (180 KB).
+        let saved = whole.then(|| value.clone());
+        let config = serde_json::from_value(value).map_err(ReadConfigError::Parse)?;
+        Ok((config, saved))
     };
     let recover = |detail: String| -> (Config, Option<CorruptedConfig>) {
         SAVING
@@ -1300,7 +1315,7 @@ fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
             recovered_backup,
         };
         match read(&with(path, ".bak")) {
-            Ok(mut backup) => {
+            Ok((mut backup, _)) => {
                 backup.own_channels();
                 usergroups::migrate(&mut backup.groups);
                 warn("using its .bak, the previous version".into());
@@ -1317,13 +1332,16 @@ fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
             }
         }
     };
-    let mut c = match read(path) {
-        Ok(c) => c,
+    let (mut c, saved) = match read(path) {
+        Ok(found) => found,
         // A new profile says what it uses in the first step of Quick Configure.
-        Err(ReadConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Config {
-            modules_off: core::modules::ASKED.map(|service| service.id().to_owned()).to_vec(),
-            ..Config::default()
-        },
+        Err(ReadConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            let new = Config {
+                modules_off: core::modules::ASKED.map(|service| service.id().to_owned()).to_vec(),
+                ..Config::default()
+            };
+            (new, None)
+        }
         Err(ReadConfigError::Io(e)) => return recover(e.to_string()),
         Err(ReadConfigError::Parse(e)) => return recover(e.to_string()),
     };
@@ -1336,18 +1354,23 @@ fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
             c.overlay_key = format!("{:016x}{:016x}", math::secure_u64(), math::secure_u64());
         }
     }
-    let _ = save_to(path, &c);
+    let mut now = serde_json::to_value(&c).unwrap_or_default();
+    if saved.is_none_or(|saved| saved != now) || !keep_as_saved(path).unwrap_or(false) {
+        let _ = write_value(path, &mut now);
+    }
     (c, None)
 }
 
-/// A profile saved before Quick Configure existed was set up already: it reads as done.
-fn mark_setup_done(value: &mut serde_json::Value) {
-    if let Some(object) = value.as_object_mut() {
-        object.entry("setup_completed").or_insert(true.into());
-    }
+/// A profile saved before Quick Configure existed was set up already: it reads as done. Whether it was one.
+fn mark_setup_done(value: &mut serde_json::Value) -> bool {
+    let Some(object) = value.as_object_mut().filter(|o| !o.contains_key("setup_completed")) else {
+        return false;
+    };
+    object.insert("setup_completed".into(), true.into());
+    true
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn load_from(path: &Path) -> Config {
     let (config, corrupt) = load_from_with_report(path);
     if let Some(corrupt) = corrupt {
@@ -1672,6 +1695,17 @@ fn attach_parent_console() {
 }
 
 fn main() {
+    #[cfg(feature = "dev-ui")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--floating-proof") {
+        return streamerz_frontend::floating::proof::run();
+    }
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--floating-chat") {
+        if let Err(error) = streamerz_floating::run(streamerz_frontend::asset) {
+            eprintln!("Streamerz: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // The audio process (sound.rs): plays what Streamerz pipes to it, nothing else is started.
     let mut args = std::env::args_os();
     if args.nth(1).is_some_and(|a| a == "--sound-output") {
@@ -1912,6 +1946,8 @@ fn main() {
                 save_later(c);
             });
             engine::set_current(&e, crash_tx);
+            e.floating_allowed.set(true);
+            core::floating::sync(&e);
             engine::Engine::forget_saved_chat_history();
             e.load_community();
             e.add_builtins();
@@ -2210,6 +2246,48 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
         crate::error::clear_all_active_for_test();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A start that changes nothing writes nothing: only the copy a save would have made, once.
+    #[test]
+    fn settings_are_written_at_start_only_when_they_changed() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = damaged_dir("unchanged");
+        load_from(&path);
+        let write = |value: &serde_json::Value| {
+            // Not as a save lays it out, so a save shows.
+            std::fs::write(&path, value.to_string()).unwrap();
+            value.to_string()
+        };
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&read(&path)).unwrap();
+        value["dark"] = false.into();
+        let same = write(&value);
+        for _ in 0..2 {
+            assert!(!load_from(&path).dark);
+            assert_eq!((read(&path), read(&with(&path, ".bak"))), (same.clone(), same.clone()));
+        }
+        // A setting this version adds, and one the file has as plain text: written back.
+        value.as_object_mut().unwrap().remove("dark");
+        let older = write(&value);
+        load_from(&path);
+        assert!(read(&path) != older && read(&path).contains("\"dark\": true"));
+        assert_eq!(read(&with(&path, ".bak")), older);
+        value = serde_json::from_str(&read(&path)).unwrap();
+        value["kick"]["clientSecret"] = "s".into();
+        let plain = write(&value);
+        load_from(&path);
+        assert_ne!(read(&path), plain);
+        // Readable by others: a save makes it private again.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            write(&serde_json::to_value(load_from(&path)).unwrap());
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
+            load_from(&path);
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
