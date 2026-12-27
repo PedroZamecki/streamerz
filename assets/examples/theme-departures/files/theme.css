@@ -75,3 +75,6 @@ section > .clockface { position:absolute; left:-68px; top:-58px }
 .vertical .grand { left:50px; top:150px; width:980px }
 .vertical .count { right:52px; top:1204px } .vertical .hang { left:80px; top:1190px }
 .vertical .foot { left:52px; top:1450px } .vertical .track { bottom:0 }
+
+main { --mark:linear-gradient(var(--second) 47%,#532d13 47% 53%,var(--second) 53%) }
+.ticket { --mark:var(--blue) }

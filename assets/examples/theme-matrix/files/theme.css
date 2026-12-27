@@ -1,3 +1,4 @@
+@import "marks.css";
 * { box-sizing:border-box }
 body { margin:0; overflow:hidden }
 [hidden] { display:none !important }
@@ -124,3 +125,5 @@ nav img { width:44px }
 aside img { width:64px; height:64px; padding:14px }
 aside::after { content:""; width:38px; height:62px; background:repeating-linear-gradient(-60deg,var(--accent) 0 5px,transparent 5px 10px) }
 .sz-line { font-size:1.05em; line-height:1.05 }
+
+main { --mark:repeating-linear-gradient(#91ffc4 0 2px,var(--accent) 2px 4px) }

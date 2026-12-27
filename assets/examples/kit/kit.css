@@ -1,3 +1,4 @@
+@import "marks.css";
 /* What every page of the set needs. The look itself is in theme.css. */
 * { box-sizing:border-box }
 body { margin:0; overflow:hidden }

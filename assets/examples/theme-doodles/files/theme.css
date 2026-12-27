@@ -118,3 +118,5 @@ address img { width:34px; height:34px }
 .vertical .sz-line { font-size:40px }
 .vertical .tray small { font-size:28px; line-height:1.2 }
 .vertical .tray b { font-size:42px }
+
+main { --mark:repeating-linear-gradient(116deg,var(--dark) 0 2px,color-mix(in oklab,var(--dark) 68%,var(--main)) 2px 3px); --tilt:rotate(-9deg) skewX(-6deg) }

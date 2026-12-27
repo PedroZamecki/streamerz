@@ -743,6 +743,8 @@ try {
     if (page === "chat") {
       check(await seen(["First", "Second"].map(user => ["Chat.Line", { platform: "kick", user, text: "Welcome!" }]),
         "document.querySelectorAll('.sz-line').length >= 2"), group + " keeps both messages");
+      check(await t.js("[...document.querySelectorAll('.sz-platform')].some(img => getComputedStyle(img).maskImage !== 'none')"),
+        group + " cuts the chat mark out of its own material");
     } else if (page === "alerts" || page === "labels") {
       check(await seen([["Chat.Alert", { platform: "kick", kind: "follow", user: "River", icon: "heart" }]],
         "document.body.textContent.toLowerCase().includes('river')"), group + " shows the test follower");

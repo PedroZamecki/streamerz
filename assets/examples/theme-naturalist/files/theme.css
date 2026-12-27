@@ -125,3 +125,5 @@ section > .butterfly { left:96px; top:-92px; width:210px; rotate:12deg }
 .vertical .slip b { font-size:62px }
 .vertical .sz-line { font-size:40px }
 .vertical .sz-name { font-size:50px }
+
+main { --mark:linear-gradient(16deg,var(--pen),#576a8d 46%,var(--pen) 55%); --tilt:rotate(-8deg) }

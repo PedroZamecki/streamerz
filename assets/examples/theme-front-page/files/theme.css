@@ -95,3 +95,5 @@ strong { font-weight:400 }
 .vertical .middle { grid-column:1/-1; order:-1; height:330px }
 .vertical .story h2 { font-size:40px }
 .vertical .belt { bottom:150px }
+
+main { --mark:repeating-linear-gradient(135deg,var(--ink) 0 3px,#4c433b 3px 4px) }

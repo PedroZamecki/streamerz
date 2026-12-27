@@ -1,3 +1,4 @@
+@import "marks.css";
 * { box-sizing:border-box }
 body { margin:0; overflow:hidden }
 [hidden] { display:none !important }
@@ -102,3 +103,5 @@ h2 { font:italic 700 38px/1 "Fraunces",serif; letter-spacing:0; text-transform:n
 [data-canvas=vertical] em { display:block; margin:0 }
 [data-canvas=vertical] article { padding-bottom:340px }
 [data-canvas=vertical] article footer { bottom:198px }
+
+main { --mark:linear-gradient(35deg,#315738 52%,#527a3b 52%); --tilt:rotate(-6deg) }

@@ -113,3 +113,6 @@ time { position:absolute; left:1130px; top:884px; width:630px; font:120px/1.2 va
 .vertical .sz-name { font-size:54px }
 .latest img { background:none }
 .vertical .corner .name strong { max-width:100% }
+
+main { --mark:var(--leaf) }
+address { --mark:linear-gradient(#ffebaa,var(--second) 42%,#b27e2f 55%,#fff0b3) }

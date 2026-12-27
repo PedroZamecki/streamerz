@@ -397,7 +397,7 @@ For every item:
   models, played and created from scratch by sub-actions and MCP.
 - [ ] Add-ons install and update with OBS open, then say to restart OBS.
 - [ ] More overlay sets (Liner Notes, Mission Control, Night Market).
-- [ ] Every set draws the platform icons in its own style.
+- [x] Every set draws the platform icons in its own style.
 - [x] Overlays show only once everything in them is loaded.
 - [ ] Website: new sample streamers (none reused from Departures), widgets that really work (music, camera, hype
   train), the sound button on the overlay preview, previews shown when loaded, smooth on phones.

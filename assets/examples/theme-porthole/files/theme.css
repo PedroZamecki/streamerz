@@ -83,3 +83,7 @@ address img { width:30px; height:30px; padding:3px; background:#fff8e4; border-r
 .vertical .words { left:70px; right:70px; top:200px; width:auto; text-align:center }
 .vertical .words h1 { height:400px; justify-content:center }
 .vertical .sub { left:-60px; top:1050px }
+
+main { --mark:linear-gradient(140deg,#fff4c4,var(--main) 48%,#ffed98 52%,var(--second)) }
+.sz-line { --mark:var(--green) }
+.brass { --mark:var(--deep) }
