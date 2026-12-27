@@ -131,33 +131,45 @@ fn svg(data: &[u8], size: i32, [b, g, r]: Ink) -> Option<Picture> {
 }
 
 /// A decoded frame, `w` by `h`, as a canvas.
-fn draw(frame: &image::RgbaImage, w: u32, h: u32, fit: Fit) -> Canvas {
+fn draw(frame: image::RgbaImage, w: u32, h: u32, fit: Fit) -> Canvas {
     let sized = if frame.dimensions() == (w, h) {
-        frame.clone()
+        frame
     } else {
-        image::imageops::resize(frame, w, h, image::imageops::FilterType::Triangle)
+        image::imageops::resize(&frame, w, h, image::imageops::FilterType::Triangle)
     };
     let mut raw = sized.into_raw();
-    for pixel in raw.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    if fit.mods.pixel_bits() != 0 {
+    let swapped = fit.mods.pixel_bits() != 0;
+    if swapped {
+        for pixel in raw.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
         raw = modify(&raw, w as usize, h as usize, fit.mods.pixel_bits());
     }
+    let grey = fit.mods.is_grey();
+    let (half_w, half_h, radius) = (w as f32 / 2., h as f32 / 2., w.min(h) as f32 / 2.);
     for (at, pixel) in raw.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        if fit.mods.is_grey() {
-            let grey = (u32::from(pixel[0]) * 18 + u32::from(pixel[1]) * 183 + u32::from(pixel[2]) * 54) / 255;
-            pixel[..3].fill(grey as u8);
+        if !swapped {
+            pixel.swap(0, 2);
         }
-        let mut alpha = f32::from(pixel[3]);
-        if fit.round {
+        if grey {
+            let g = (u32::from(pixel[0]) * 18 + u32::from(pixel[1]) * 183 + u32::from(pixel[2]) * 54) / 255;
+            pixel[..3].fill(g as u8);
+        }
+        let alpha = if fit.round {
             let (x, y) = ((at as u32 % w) as f32 + 0.5, (at as u32 / w) as f32 + 0.5);
-            let far = (x - w as f32 / 2.).hypot(y - h as f32 / 2.);
-            alpha *= (w.min(h) as f32 / 2. - far + 0.5).clamp(0., 1.);
-        }
-        pixel[3] = alpha as u8;
-        for color in &mut pixel[..3] {
-            *color = ((u32::from(*color) * alpha as u32 + 127) / 255) as u8;
+            let far = (x - half_w).hypot(y - half_h);
+            let a = (f32::from(pixel[3]) * (radius - far + 0.5).clamp(0., 1.)) as u8;
+            pixel[3] = a;
+            u32::from(a)
+        } else {
+            u32::from(pixel[3])
+        };
+        if alpha == 0 {
+            pixel[..3].fill(0);
+        } else if alpha < 255 {
+            for color in &mut pixel[..3] {
+                *color = ((u32::from(*color) * alpha + 127) / 255) as u8;
+            }
         }
     }
     Canvas {
@@ -235,7 +247,7 @@ fn decode(data: &[u8], fit: Fit) -> Option<Picture> {
                 }
                 continue;
             }
-            frames.push((place(draw(frame.buffer(), dw, dh, fit)), delay));
+            frames.push((place(draw(frame.into_buffer(), dw, dh, fit)), delay));
             if frames.len() > 2 && frames.len() * (wide * tall * 4) as usize > LARGEST {
                 let mut kept: Vec<(Canvas, Duration)> = Vec::with_capacity(frames.len() / 2 + 1);
                 for (at, frame) in frames.drain(..).enumerate() {
@@ -253,7 +265,7 @@ fn decode(data: &[u8], fit: Fit) -> Option<Picture> {
         reader = image::ImageReader::new(Cursor::new(data)).with_guessed_format().ok()?;
         reader.limits(limits);
         let image = reader.decode().ok()?.into_rgba8();
-        frames.push((place(draw(&image, dw, dh, fit)), DEFAULT_DELAY));
+        frames.push((place(draw(image, dw, dh, fit)), DEFAULT_DELAY));
     }
     Some(Picture {
         w: wide as i32,

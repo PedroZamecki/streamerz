@@ -147,6 +147,15 @@ impl Paint {
         let o = &v["settings"];
         let on = |key: &str, unset: bool| o[key].as_bool().unwrap_or(unset);
         let number = |key: &str, unset: u64, least: u64, most: u64| o[key].as_u64().unwrap_or(unset).clamp(least, most);
+        let old_style = self.style.clone();
+        let old_family = self.text.family.clone();
+        let old_text_size = self.text_size;
+        let old_bar = (
+            self.style.tones,
+            self.title.clone(),
+            self.lock.clone(),
+            self.hint.clone(),
+        );
         if let Some(appearance) = v.get("appearance") {
             self.style.tones = Tones::of(&Colors::from_appearance(appearance));
         }
@@ -176,15 +185,34 @@ impl Paint {
         let names = v["me"].as_array().into_iter().flatten().filter_map(Value::as_str);
         self.style.me = names.map(str::to_lowercase).collect();
         self.text_size = number("textSize", 16, 10, 40) as f32;
+        self.style.size = (self.text_size * self.scale).round();
         self.ttl = Duration::from_secs(number("seconds", 30, 1, 300));
         self.newest_first = on("newestFirst", false);
         self.locked = o["locked"] != false;
         self.over = self.over.filter(|_| !self.locked);
         self.title = v["title"].as_str().unwrap_or_default().into();
         self.lock = v["lockLabel"].as_str().unwrap_or_default().into();
-        let samples = v["samples"].as_array().cloned().unwrap_or_default();
-        self.samples = samples.into_iter().map(|line| self.row(line, Duration::ZERO)).collect();
-        self.restyle();
+        let samples = v["samples"].as_array().map_or(&[][..], Vec::as_slice);
+        if self.samples.len() != samples.len() || self.samples.iter().zip(samples).any(|(had, next)| had.value != *next)
+        {
+            self.samples = samples
+                .iter()
+                .map(|line| self.row(line.clone(), Duration::ZERO))
+                .collect();
+        }
+        if self.style != old_style || self.text.family != old_family || self.text_size != old_text_size {
+            self.restyle();
+        } else {
+            if self.locked
+                || old_bar.0 != self.style.tones
+                || old_bar.1 != self.title
+                || old_bar.2 != self.lock
+                || old_bar.3 != self.hint
+            {
+                self.bar = None;
+            }
+            self.whole = true;
+        }
     }
 
     /// The window was made again: nothing of it is on the screen.
@@ -252,14 +280,22 @@ impl Paint {
 
     /// Pictures that arrived after their lines.
     pub fn files(&mut self, files: &Value) {
+        let Some(files) = files.as_object() else { return };
         for row in &mut self.rows {
-            for (url, path) in files.as_object().into_iter().flatten() {
-                if row.value["files"].get(url).is_some_and(Value::is_null) {
-                    row.value["files"][url] = path.clone();
-                    row.art = None;
-                    // Drawn again in its place, whether its height changes or not.
-                    self.shown.retain(|shown| shown.id != row.id);
+            let Some(row_files) = row.value.get_mut("files").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            let mut changed = false;
+            for (url, path) in files {
+                if row_files.get(url).is_some_and(Value::is_null) {
+                    row_files.insert(url.clone(), path.clone());
+                    changed = true;
                 }
+            }
+            if changed {
+                row.art = None;
+                // Drawn again in its place, whether its height changes or not.
+                self.shown.retain(|shown| shown.id != row.id);
             }
         }
     }
@@ -388,15 +424,16 @@ impl Paint {
 
         // Which lines fit, the newest first, and where.
         let mut shown = Vec::new();
+        let mut indices = Vec::new();
         let mut room = area.h - top;
         let (style, text, pictures) = (&self.style, &mut self.text, &mut self.pictures);
-        let rows: &mut dyn DoubleEndedIterator<Item = &mut Row> = if sample {
-            &mut self.samples.iter_mut()
+        let rows: &mut dyn DoubleEndedIterator<Item = (usize, &mut Row)> = if sample {
+            &mut self.samples.iter_mut().enumerate()
         } else {
-            &mut self.rows.iter_mut()
+            &mut self.rows.iter_mut().enumerate()
         };
         let (mut above, mut below) = (top, area.h);
-        for row in rows.rev() {
+        for (index, row) in rows.rev() {
             // What isn't seen keeps only its words.
             if room <= 0 {
                 row.art = None;
@@ -435,6 +472,7 @@ impl Paint {
             }
             let id = row.id;
             shown.push(Shown { id, y, h, level });
+            indices.push(index);
         }
 
         let mut damage = Vec::new();
@@ -475,13 +513,13 @@ impl Paint {
         }
         let changed = damage.first().copied().unwrap_or(Area::new(0, 0, 0, 0));
 
-        for line in &shown {
+        for (line, &index) in shown.iter().zip(&indices) {
             let place = Area::new(0, line.y, area.w, line.h);
             let drawn = !place.meet(changed).is_empty();
             let row = if sample {
-                self.samples.iter_mut().find(|row| row.id == line.id)
+                self.samples.get_mut(index)
             } else {
-                self.rows.iter_mut().find(|row| row.id == line.id)
+                self.rows.get_mut(index)
             };
             let Some(row) = row else { continue };
             let Some(art) = &mut row.art else { continue };

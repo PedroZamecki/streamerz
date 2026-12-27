@@ -144,21 +144,27 @@ impl Text {
                 let (left, top) = (spot.x + place.left, spot.y - place.top);
                 let color = matches!(image.content, SwashContent::Color);
                 let step = if color { 4 } else { 1 };
-                for (at, dot) in image.data.chunks_exact(step).enumerate() {
-                    let alpha = u32::from(dot[step - 1]);
-                    if alpha == 0 {
-                        continue;
-                    }
-                    let (dx, dy) = ((at as u32 % place.width) as i32, (at as u32 / place.width) as i32);
-                    let (px, py) = (left + dx, top + dy);
-                    if let Some((edge, much)) = back {
-                        for (ox, oy) in [(0, 1), (1, 0), (-1, 0), (0, -1)] {
-                            canvas.dot(px + ox, py + oy, edge, alpha * much / 255);
+                let row_bytes = place.width as usize * step;
+                if row_bytes == 0 {
+                    continue;
+                }
+                for (dy, row) in image.data.chunks_exact(row_bytes).enumerate() {
+                    let py = top + dy as i32;
+                    for (dx, dot) in row.chunks_exact(step).enumerate() {
+                        let alpha = u32::from(dot[step - 1]);
+                        if alpha == 0 {
+                            continue;
                         }
-                    } else if color {
-                        canvas.dot(px, py, [dot[2], dot[1], dot[0]], alpha);
-                    } else {
-                        canvas.dot(px, py, ink, alpha);
+                        let px = left + dx as i32;
+                        if let Some((edge, much)) = back {
+                            for (ox, oy) in [(0, 1), (1, 0), (-1, 0), (0, -1)] {
+                                canvas.dot(px + ox, py + oy, edge, alpha * much / 255);
+                            }
+                        } else if color {
+                            canvas.dot(px, py, [dot[2], dot[1], dot[0]], alpha);
+                        } else {
+                            canvas.dot(px, py, ink, alpha);
+                        }
                     }
                 }
             }

@@ -26,7 +26,7 @@ pub enum Look {
     Bubble,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Style {
     pub look: Look,
     pub tones: Tones,
@@ -67,8 +67,13 @@ impl Style {
     /// A colour someone picked, moved just enough to read on the lines' background.
     fn readable(&self, hex: &Value) -> Option<Ink> {
         let ratio = if self.tones.look.contrast { 7. } else { 4.5 };
-        let hex = format!("#{}", hex.as_str()?.trim_start_matches('#'));
-        parse_hex(&hex).map(|c| ink(fix_contrast(c, self.tones.row_hover, ratio)))
+        let text = hex.as_str()?;
+        let parsed = if text.starts_with('#') {
+            parse_hex(text)
+        } else {
+            parse_hex(&format!("#{text}"))
+        };
+        parsed.map(|c| ink(fix_contrast(c, self.tones.row_hover, ratio)))
     }
     pub fn panel(&self) -> Rgb {
         self.tones.table
@@ -188,6 +193,7 @@ impl Line<'_> {
     /// Where each piece goes, and how tall they are together.
     fn places(&self, gap: f32) -> (Vec<(f32, f32)>, f32) {
         let mut places = vec![(0., 0.); self.pieces.len()];
+        let mut ways = Vec::new();
         let (mut top, mut first) = (0., 0);
         while first < self.pieces.len() {
             let (mut wide, mut tall, mut end) = (0., 0f32, first);
@@ -200,7 +206,8 @@ impl Line<'_> {
                 tall = tall.max(piece.h);
                 end += 1;
             }
-            let ways: Vec<Option<bool>> = self.pieces[first..end].iter().map(|p| p.way).collect();
+            ways.clear();
+            ways.extend(self.pieces[first..end].iter().map(|p| p.way));
             let (mut x, mut before) = (0., None);
             for at in visual_order(&ways) {
                 // Between two neighbours the later one says whether they touch, whichever way they are read.
@@ -253,7 +260,7 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
     };
     let edge = if accent.is_some() { s.u(2.).max(1.) } else { 0. };
     let room = (width as f32 - pad * 2. - edge).max(1.);
-    let file = |url: &Value| line["files"].get(url.as_str()?)?.as_str().map(str::to_owned);
+    let file = |url: &Value| line["files"].get(url.as_str()?)?.as_str();
     let fit = |h: f32| Fit {
         h: h as i32,
         still: s.still,
@@ -302,7 +309,7 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
                 round: true,
                 ..fit(tall)
             };
-            let avatar = flow.pictures.file(&path, fit);
+            let avatar = flow.pictures.file(path, fit);
             flow.picture(avatar, tall, 0.);
         }
     }
@@ -314,7 +321,7 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
                     square: true,
                     ..fit(small)
                 };
-                flow.pictures.file(&path, square)
+                flow.pictures.file(path, square)
             } else if badge["url"].as_str().is_some_and(|url| !url.is_empty()) && line["files"].is_object() {
                 None
             } else if let Some(art) = art {
@@ -348,7 +355,7 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
         match line["costIcon"].as_str().filter(|icon| !icon.is_empty()) {
             Some(url) if url.starts_with("http") => {
                 if let Some(path) = file(&line["costIcon"]) {
-                    let picture = flow.pictures.file(&path, fit(small));
+                    let picture = flow.pictures.file(path, fit(small));
                     flow.picture(picture, tall, 0.);
                 }
             }
@@ -365,7 +372,7 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
     if let Some(path) = file(&line["picture"]) {
         let picture = flow
             .pictures
-            .file(&path, fit(size(if line["huge"] == true { 72. } else { 28. })));
+            .file(path, fit(size(if line["huge"] == true { 72. } else { 28. })));
         flow.picture(picture, tall, 0.);
     }
     let action = line["action"] == true;
@@ -378,8 +385,14 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
         if let Some(said) = part["t"].as_str() {
             for word in said.split(' ').filter(|word| !word.is_empty()) {
                 let name = word.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
-                let ours =
-                    name.len() > 1 && name.starts_with('@') && s.me.iter().any(|me| *me == name[1..].to_lowercase());
+                let ours = name.len() > 1
+                    && name.starts_with('@')
+                    && !s.me.is_empty()
+                    && if name[1..].is_ascii() {
+                        s.me.iter().any(|me| me.eq_ignore_ascii_case(&name[1..]))
+                    } else {
+                        s.me.contains(&name[1..].to_lowercase())
+                    };
                 if !ours {
                     flow.words(word, words, words_ink, false);
                     continue;
@@ -391,7 +404,7 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
         } else if let Some(emote) = part["e"].as_str() {
             let mods = Mods::from_json(&part["mods"]);
             let tall_as = fit(size(if part["big"] == true { 72. } else { 24. }));
-            let picture = file(&part["u"]).and_then(|path| flow.pictures.file(&path, Fit { mods, ..tall_as }));
+            let picture = file(&part["u"]).and_then(|path| flow.pictures.file(path, Fit { mods, ..tall_as }));
             let bits = part["bits"].as_u64();
             let cheer = s.readable(&part["color"]).unwrap_or(tint);
             match picture {
@@ -399,7 +412,7 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
                     let mut stack = vec![picture];
                     let mods = mods.without_wide();
                     for over in part["over"].as_array().into_iter().flatten() {
-                        let over = file(&over["u"]).and_then(|path| flow.pictures.file(&path, Fit { mods, ..tall_as }));
+                        let over = file(&over["u"]).and_then(|path| flow.pictures.file(path, Fit { mods, ..tall_as }));
                         stack.extend(over);
                     }
                     let (w, h) = (stack[0].w as f32, tall.max(stack[0].h as f32));
@@ -414,7 +427,7 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
         }
     }
     if let Some(path) = file(&line["gif"]) {
-        let picture = flow.pictures.file(&path, fit(size(96.)));
+        let picture = flow.pictures.file(path, fit(size(96.)));
         flow.picture(picture, tall, 0.);
     }
 
