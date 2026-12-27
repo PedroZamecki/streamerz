@@ -344,10 +344,10 @@ They never send input to the current desktop. Build with `cargo build --profile 
 
 ### Windows check
 
-`dev/windows-floating-bundle.sh` builds both programs here and makes `target/windows-floating`, a folder with everything the
+`dev/windows-floating-bundle.sh` builds the test program here and makes `target/windows-floating`, a folder with everything the
 check needs. Take it to Windows 10 version 2004 or later with Python 3 and, on a clear main screen, run in it:
 
-    python -X utf8 windows-floating.py floating.exe --app Streamerz.exe --out pictures
+    python -X utf8 windows-floating.py floating.exe --out pictures
 
 Leave the mouse and keyboard alone until it says Done, in about three minutes. It opens a white window, clicks only on that and
 on the window under test, and says each step that passed: see-through, focus, clicks, fades, floods, a moving emote,
