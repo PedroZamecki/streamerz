@@ -23,6 +23,18 @@ HEADLESS = (
 )
 
 
+# A desktop's bus of its own, with no service to start: nothing of the real desktop answers there.
+BUS = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>unix:path={path}</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
+</busconfig>"""
+BARE_BUS = (
+    r"\[WARN\] no tray icon .*",
+    r"\[WARN\] Toast \(Streamerz: stream setup incomplete\): .*",
+)
+
+
 # Each wtype plugs in a keyboard, and the window has to learn of it first: the time doesn't count as an answer's.
 PLUGGED = ("-s", "120")
 
@@ -45,6 +57,16 @@ class Walk:
         self.obs_port = harness.free_port()
         self.app = self.fake = None
         self.step = None
+
+    def bus(self):
+        """What a person's desktop has and web pages use. Call it before start()."""
+        path, config = self.home / "bus", self.home / "bus.conf"
+        config.write_text(BUS.format(path=path))
+        daemon = sp.Popen(["dbus-daemon", f"--config-file={config}", "--nofork"], env=self.env)
+        self.stack.callback(stop, daemon)
+        wait(path.exists)
+        self.env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={path}"
+        self.expected += BARE_BUS
 
     def fail(self, reason):
         self.result["errors"].append(f"{len(self.result['steps'])}. {reason}")

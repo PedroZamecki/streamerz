@@ -16,8 +16,8 @@ main{position:fixed;inset:0;background:white}aside{background:#6d28d9;color:whit
 if(window.AudioContext)new AudioContext()</script></body>"""
 
 
-# The private desktop has no session bus, and this computer may lack the sound of WebKit. Told once, not per window.
-NOBODY_THERE = [r"\[WARN\] \w+: .*(?:a11y bus|connect to bus): Could not connect: No such file or directory"]
+# The private desktop has a bus and no screen reader, and this computer may lack the sound of WebKit. Told once, not per window.
+NOBODY_THERE = [r"\[WARN\] \w+: .*Can't connect to a11y bus: Could not connect: No such file or directory"]
 NO_SOUND = r"\[WARN\] Web pages have no sound or video\. Install [\w.-]+\."
 
 
@@ -45,6 +45,7 @@ def windows(w):
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Quiet, directory=site))
     Thread(target=server.serve_forever, daemon=True).start()
     w.stack.callback(server.shutdown)
+    w.bus()
     w.start()
     w.observe("Start Streamerz", "Floating is in the sidebar.", "Floating")
     w.click("Floating", "An empty page says what these are and offers a new one.", "New window")
@@ -104,6 +105,7 @@ def recovery(w):
             pass
     server = Server(("127.0.0.1", 0), partial(Quiet, directory=site))
     w.stack.callback(server.server_close)
+    w.bus()
     w.start()
     w.click("Floating", "The list offers a window.", "New window")
     w.expected += [*NOBODY_THERE, r"\[WARN\] Floating chat stopped and is opened again: .*",
@@ -161,6 +163,7 @@ def clock(w):
 
 
 def kinds(w):
+    w.bus()
     w.start()
     clock(w)
     w.observe("Start Streamerz", "Floating is in the sidebar.", "Floating")
