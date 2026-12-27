@@ -725,7 +725,8 @@ fn show(
     (shm, compositor, q, ids): (&WlShm, &WlCompositor, &QueueHandle<State>, &mut u32),
 ) -> Result {
     let area = pixels(chat.place, chat.scale);
-    let mut damage = frame.damage.clone();
+    let full = [Area::new(0, 0, area.w, area.h)];
+    let mut damage: &[Area] = &frame.damage;
     if frame.empty {
         // A locked page is by itself on the screen.
         if buffers.take().is_some() {
@@ -734,7 +735,7 @@ fn show(
         }
     } else if buffers.as_ref().is_none_or(|all| all.size != (area.w, area.h)) {
         *buffers = Some(Buffers::new(shm, q, (area.w, area.h), ids)?);
-        damage = vec![Area::new(0, 0, area.w, area.h)];
+        damage = &full;
     }
     let place = chat.place;
     let moved = surface.placed != Some(place);
@@ -777,9 +778,9 @@ fn show(
         }
     }
     if !damage.is_empty() {
-        if let Some(buffer) = buffers.as_mut().and_then(|all| all.next(&chat.paint.canvas, &damage)) {
+        if let Some(buffer) = buffers.as_mut().and_then(|all| all.next(&chat.paint.canvas, damage)) {
             surface.surface.attach(Some(buffer), 0, 0);
-            for part in &damage {
+            for part in damage {
                 surface.surface.damage_buffer(part.x, part.y, part.w, part.h);
             }
         }

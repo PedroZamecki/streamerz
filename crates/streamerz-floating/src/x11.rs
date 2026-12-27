@@ -104,6 +104,7 @@ impl Window<'_> {
         if std::mem::take(&mut self.mapped) {
             self.c.unmap_window(self.id)?;
         }
+        self.outline = None;
         Ok(())
     }
     /// WebKit paints into a child. Cut its parent around both the page and the
@@ -159,7 +160,8 @@ impl Window<'_> {
     fn show(&mut self, chat: &mut Chat, origin: (i32, i32), damage: &[Area]) -> Result {
         let (c, id) = (self.c, self.id);
         let area = pixels(chat.place, chat.scale);
-        let mut damage = damage.to_vec();
+        let full = [chat.paint.canvas.area()];
+        let mut damage = damage;
         let now = Some((
             area,
             chat.locked,
@@ -231,12 +233,12 @@ impl Window<'_> {
             self.raise()?;
             c.map_window(id)?;
             self.mapped = true;
-            damage = vec![chat.paint.canvas.area()];
+            damage = &full;
         }
         if self.page.is_some() && chat.locked {
-            damage.clear();
+            damage = &[];
         }
-        for part in damage {
+        for &part in damage {
             // A request holds 256 KB.
             let rows = (240_000 / (part.w * 4)).max(1);
             let mut top = part.y;
@@ -342,6 +344,7 @@ pub(crate) fn run(chat: &mut Chat) -> Result {
     // As the app's own window does.
     chat.scale = (dpi / 96.).clamp(0.5, 8.);
     let cursors = Cursors::new(c, index, &database)?.reply()?;
+    let mut cursor_ids: std::collections::HashMap<&'static str, u32> = std::collections::HashMap::new();
     let mut pointer = "";
 
     let page = chat.web.as_ref().map(Web::xid);
@@ -390,7 +393,15 @@ pub(crate) fn run(chat: &mut Chat) -> Result {
                     let at = press(e.event_x, e.event_y, e.root_x, e.root_y, None);
                     let now = cursor(chat, at);
                     if now != std::mem::replace(&mut pointer, now) {
-                        let shape = ChangeWindowAttributesAux::new().cursor(cursors.load_cursor(c, now)?);
+                        let cid = match cursor_ids.get(now) {
+                            Some(&cid) => cid,
+                            None => {
+                                let cid = cursors.load_cursor(c, now)?;
+                                cursor_ids.insert(now, cid);
+                                cid
+                            }
+                        };
+                        let shape = ChangeWindowAttributesAux::new().cursor(cid);
                         c.change_window_attributes(id, &shape)?;
                     }
                 }
