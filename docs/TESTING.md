@@ -551,7 +551,7 @@ Not run on Windows yet: the floating windows of this code. They need the real mo
 ### The voice with the lips (1.17.0), on Linux with an i7-1355U and Iris Xe
 
 A whole OBS of its own recorded a drawn head that opens its mouth at each second, with a beep in the microphone, while
-Streamerz put a look on and off. The recording says when each is seen and heard. The add-on at `cb2bfbc`:
+Streamerz put a look on and off. The recording says when each is seen and heard. The add-on at `e8c6108`:
 
 | `dev/face-sync.py` | Camera held back | The voice waited | The voice from the lips |
 |---|---|---|---|
@@ -561,6 +561,8 @@ Streamerz put a look on and off. The recording says when each is seen and heard.
 
 It also found a crash: OBS fell over when a look was taken off while its camera was being drawn. Before the fix two of four
 `--shake` runs and one recording met it. Since then none of 1,105 changes in four runs did. `face-test sync` tries it too.
+A look taken off and at once on again could leave the microphone without its delay: fixed too, with a test in
+`face-test life`. `ctest`: 18 of 18.
 
 ## Desktop journeys, 2026-12-26
 

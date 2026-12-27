@@ -75,6 +75,7 @@ happens twice?
 | | the tracker or the graphics card fails, or the card is reset | the camera shows as it is, and it is tried again after 1 second, then 2, up to a minute. The page says so |
 | | a look or a picture is wrong or gone | a wrong one is refused with the reason and what was on stays. A picture source that goes away takes only itself off |
 | | the times of the camera's pictures jump or go back | what was known is dropped and it starts anew at the next picture |
+| face filters: taken off | OBS is drawing that very camera, or the look comes back at once | the filter is taken off between two pictures, and lets go of the microphone right away, so the next one can hold it. `dev/face-sync.py --shake` does it hundreds of times in a whole OBS |
 | face filters: the sound that waits | the microphone is taken out of OBS | the look goes on. Streamerz picks the next microphone and tells the add-on |
 | | OBS crashes while the sound waits | OBS loads the filter of the add-on from the scene collection. It lets the sound through as it is, and takes itself off |
 | | the look goes, or the camera is hidden | the sound stays held back for a minute, so that it doesn't jump at each look, and goes back in 20 ms with no click |
