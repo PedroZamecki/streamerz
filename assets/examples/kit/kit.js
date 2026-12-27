@@ -327,3 +327,32 @@ async function set(theme) {
   try { await streamerz.waitFor(run[page](theme)); }
   catch (e) { streamerz.log(page + ": " + e.message); throw e; }
 }
+
+// Optional building blocks for the kit's standard camera and the space beside it.
+function byline(parent) {
+  const line = add(parent, "div", "byline");
+  return { who: add(line, "strong", "one"), social: add(line, "address") };
+}
+function creditsRow(items) {
+  const strip = add(stage, "div", "credits"), names = {};
+  for (const { kind, title } of items) {
+    const label = add(strip, "div");
+    add(label, "small", "one", title);
+    names[kind] = add(label, "b", "one");
+  }
+  return names;
+}
+function messages() {
+  const sheet = add(stage, "article", "messages");
+  add(sheet, "h2", "display", say("chat"));
+  return add(sheet, "div", "lines");
+}
+function announcement({ title, user, message, platform }) {
+  const card = add(stage, "aside", "arrival"), heading = add(card, "header");
+  if (platform) add(heading, "img", "sz-platform").src = streamerz.logo(platform);
+  add(heading, "span", "one", title);
+  const person = add(card, "b", "display one", user);
+  if (message) add(card, "p", "few", message);
+  fit(person, 84, 32);
+  return ended(card, "leave");
+}

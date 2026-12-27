@@ -1,0 +1,61 @@
+/* A two-ink jazz sleeve on a turntable desk. */
+main {
+  --main:#df442a; --second:#157575; --paper:#f9e9be; --ink:#211e19;
+  --display:"Fraunces"; --text:"Courier Prime"; --hand:"Yellowtail";
+  --author:#98321f; --mark:linear-gradient(45deg,var(--ink) 51%,var(--second) 51%);
+  --shadow:0 3px #b59c75, 4px 15px 18px #1c0a0470;
+  --grain:repeating-linear-gradient(8deg,#85330009 0 1px,transparent 1px 4px);
+}
+.desk {
+  background:radial-gradient(ellipse at 30% 36%,transparent 40%,#310e0c66),
+    repeating-linear-gradient(104deg,transparent 0 103px,#1a070633 104px 106px,#ffe5b433 107px 108px),
+    repeating-radial-gradient(ellipse 80px 1140px at 56% 15%,#46170e12 0 2px,transparent 3px 5px,#ffcf7a1c 6px 7px,transparent 8px 13px),
+    #ae6141;
+}
+.jacket { position:absolute; width:1030px; height:1030px; left:-280px; top:16%; transform:rotate(13deg); box-shadow:var(--shadow);
+  background:repeating-radial-gradient(circle at 60% 60%,var(--second) 0 44px,#093a37 44px 86px) }
+.cable { position:absolute; top:-480px; right:-90px; width:520px; height:800px; border-radius:50%; transform:rotate(30deg); border:18px solid #231f1c; box-shadow:0 12px 14px #30110980,inset 0 9px 10px #30110980 }
+.album { position:absolute; width:1620px; height:884px; left:50%; top:50%; translate:-50% -50%; transform:rotate(-4deg) }
+.vinyl { position:absolute; right:0; top:10px; width:864px; aspect-ratio:1; border-radius:50%; border:6px solid #101011; box-shadow:4px 24px 26px #16080088;
+  background:repeating-radial-gradient(#fff1 0 1px,transparent 2px 4px),repeating-radial-gradient(#0000 0 64px,#0006 65px 70px),repeating-conic-gradient(from 16deg,#121114 0deg,#29252c 28deg,#6b6963 48deg,#2d2d31 54deg,#151419 73deg,#111013 110deg,#494842 128deg,#121114 154deg 180deg) }
+.vinyl i { position:absolute; inset:31%; border-radius:50%; box-shadow:0 0 0 14px #18171a; animation:spin 6s linear infinite;
+  background:radial-gradient(circle,#141316 0 3%,transparent 3.5% 60%,#20141870 61%,transparent 62%),linear-gradient(transparent 41%,var(--paper) 41% 58%,transparent 58%),conic-gradient(var(--main) 25%,var(--second) 25% 75%,var(--main) 75%) }
+@keyframes spin { to { transform:rotate(1turn) } }
+.sleeve { position:absolute; width:884px; height:884px; top:0; left:0; background:var(--grain),var(--paper); box-shadow:var(--shadow); padding:40px 52px; overflow:hidden }
+.sleeve header { display:flex; align-items:center; gap:22px; font-size:29px }
+.sleeve header i { flex:1; border-block:4px solid; height:13px }
+.sleeve h1 { margin-top:14px; height:300px; display:flex; align-items:center; line-height:.94; letter-spacing:-.045em; word-spacing:.08em; font-weight:900; overflow-wrap:anywhere }
+.sleeve p { font-size:34px; line-height:1.08; height:76px }
+.swing { position:absolute; inset:488px 0 0; overflow:hidden; background:radial-gradient(circle at 72% 51%,var(--ink) 0 7%,var(--main) 7.2% 25%,transparent 25.2%),var(--second) }
+.swing::before { content:""; position:absolute; inset:0; background:repeating-radial-gradient(circle at 27% 100%,transparent 0 16px,var(--paper) 17px 28px,transparent 29px 36px); clip-path:circle(410px at 27% 100%) }
+.swing::after { content:""; position:absolute; width:38px; height:320px; bottom:180px; right:172px; transform:rotate(23deg); background:var(--ink); box-shadow:52px 0 var(--ink) }
+.byline { background:var(--paper); box-shadow:var(--shadow); font-weight:bold; transform:rotate(-1deg) }
+.sleeve .byline { position:absolute; bottom:38px; right:38px; max-width:92%; padding:0 32px; font-size:37px; transform:rotate(3deg) }
+.tape { position:absolute; width:454px; height:282px; right:56px; bottom:-82px; transform:rotate(12deg); border-radius:18px; box-shadow:0 6px #0b0a09,0 20px 28px #10070399,inset 0 0 0 4px #37332f;
+  background:linear-gradient(#171617 0 8%,var(--paper) 8% 40%,var(--main) 40% 48%,#eca03b 48% 56%,var(--second) 56% 68%,#181718 68%) }
+.tape::after { content:""; position:absolute; bottom:0; left:14%; width:72%; height:22%; background:radial-gradient(circle at 18% 66%,#0d0c0b 12px,transparent 13px),radial-gradient(circle at 82% 66%,#0d0c0b 12px,transparent 13px),#302e29; clip-path:polygon(6% 0,94% 0,100% 100%,0 100%) }
+.tape time { display:block; margin:24px; text-align:center; font:bold 72px/1.2 var(--text); letter-spacing:-.05em }
+.tape > div { position:absolute; left:18%; top:40%; width:64%; padding:7px; display:flex; justify-content:space-between; border-radius:50px; background:linear-gradient(90deg,#131211 42%,#635547 42% 60%,#131211 60%) }
+.tape i { width:58px; height:58px; border-radius:50%; background:radial-gradient(#111 33%,transparent 35% 55%,#eee1c7 56%),repeating-conic-gradient(#eee1c7 0 30deg,#111 30deg 60deg); animation:spin 2s linear infinite }
+section { outline:18px solid var(--paper); box-shadow:0 0 0 24px var(--ink),var(--shadow) }
+section .vinyl { top:-64px; right:-56px; width:126px }
+section.corner .vinyl { width:86px; top:-47px; right:-42px }
+section .byline { top:calc(100% + 8px); font-size:31px }
+.messages, .arrival, .credits > div { background:var(--grain),var(--paper); box-shadow:var(--shadow) }
+.messages { transform:rotate(1deg); padding:28px 28px 36px; border-left:14px solid var(--second) }
+.messages h2 { font-style:italic; border-block:4px solid; margin-bottom:12px }
+.messages::before,section::before { content:""; position:absolute; width:178px; height:54px; left:32%; top:-32px; transform:rotate(-7deg); background:repeating-linear-gradient(90deg,#f5cc76ac 0 2px,#ffdb99bc 2px 4px) }
+.messages .sz-line { border-bottom:2px dashed #543b2660 }
+.credits > div { border-left:20px solid var(--main); transform:rotate(-1deg) }
+.credits > div:nth-child(even) { border-color:var(--second); transform:rotate(1deg) }
+.credits small { font-weight:bold }
+.arrival { border-left:28px solid var(--main) }
+body[data-page="alerts"] .vinyl { width:232px; right:656px; top:48px; animation:leave 5s both }
+@keyframes leave { 0%,100% { transform:translateY(-180%) rotate(6deg) } 13%,89% { transform:rotate(-2deg) } }
+.vertical .album { width:884px; height:1610px }
+.vertical .album .vinyl { top:auto; bottom:0; right:10px }
+.vertical .tape { right:-20px; bottom:-18px }
+.vertical .messages { transform:none }
+.vertical .arrival { right:46px; width:818px }
+.vertical body[data-page="alerts"] .vinyl { right:806px; top:80px }
+.vertical section .vinyl { right:-32px }

@@ -129,11 +129,14 @@ page. Each one is short and commented, made to be read:
 | Departures | A station hall: a split-flap board announces each alert, chat is printed on tickets, a train goes through while they wait | the same |
 | Porthole | Inside a submarine: a round camera, chat outside a second window, and whoever arrives is a contact on the sonar | the same |
 | Curtain Call | A theatre: the camera is the whole stage, chat is the front rows, and the curtain closes in for a sign with bulbs | the same |
+| Liner Notes | A listening session on vinyl. A record slips out of its printed sleeve, chat fills the liner notes and alerts arrive on tape. | the same |
+| Mission Control | A flight desk with a paper flight plan, a tracking screen, toggle switches and radio calls from chat. | the same |
+| Night Market | A ramen counter at dusk. Lanterns sway over the shop curtain, steam curls up from the soup and chat fills the order slips. | the same |
 | Matrix | Green code rain, a terminal countdown and a camera with rotating socials | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 | Afterglow | Shooting stars over a neon sunset, a striped sun and electric blue frames | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 | Meadow | A hillside cottage, drifting petals and cream paper name plates | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 
-Doodles, Naturalist, Arcana, Tiny Town, Front Page, Departures, Porthole and Curtain Call are **sets**: they share
+Doodles, Naturalist, Arcana, Tiny Town, Front Page, Departures, Porthole, Liner Notes, Mission Control, Night Market and Curtain Call are **sets**: they share
 `assets/examples/kit` (the countdown, names, alert queue, chat and scenes) and each brings only its drawing in
 `theme.js` and `theme.css`. A set may bring its own `scenes.json` too, to put the camera somewhere else, and a
 `sound(alert, {tone, noise})` that plays its alerts with a few notes in place of the kit's bell; the volume is the same

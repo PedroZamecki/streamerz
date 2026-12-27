@@ -678,7 +678,7 @@ try {
   // A dev instance starts with the HTTP server off: the pages are served by it.
   await ask({ request: "StreamerzSave", what: "server_http", item: { autoStart: true, address: "127.0.0.1", port: HTTP_PORT } });
   const examples = (await ask({ request: "StreamerzCoreView", domain: "overlay_examples" })).tables[0].rows;
-  const sets = ["Doodles", "Naturalist", "Arcana", "Tiny Town", "Front Page", "Departures", "Porthole", "Curtain Call"], themes = [...sets, "Matrix", "Afterglow", "Meadow"];
+  const sets = ["Doodles", "Naturalist", "Arcana", "Tiny Town", "Front Page", "Departures", "Porthole", "Liner Notes", "Mission Control", "Night Market", "Curtain Call"], themes = [...sets, "Matrix", "Afterglow", "Meadow"];
   check(examples.length === 25 + themes.length, "examples listed: " + examples.map(r => r.id).join(", "));
   for (const e of examples) check((await act("add_example", e.id, "overlay_examples")).status === "ok", `example ${e.id} added`);
   const again = (await ask({ request: "StreamerzCoreView", domain: "overlay_examples" })).tables[0].rows;

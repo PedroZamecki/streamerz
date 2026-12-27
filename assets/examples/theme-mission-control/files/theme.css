@@ -1,0 +1,56 @@
+main {
+  --main:#6d908d; --second:#dc4a28; --display:"Barlow Condensed"; --text:"Gabarito"; --hand:"Courier Prime";
+  --ink:#1a3033; --author:#963413; --paper:#f1ecda; --mark:linear-gradient(90deg,#234b50 66%,#a63f25 66%);
+  --panel:linear-gradient(120deg,#ffffff40,transparent 40%,#0003),var(--main);
+  --bevel:inset 3px 4px 2px #fff6,inset -4px -6px 2px #10212388,0 8px 15px #0d181887;
+  --grid:linear-gradient(#51727338 1px,transparent 1px) 0 0/26px 26px,linear-gradient(90deg,#51727338 1px,transparent 1px) 0 0/26px 26px;
+}
+.metal { background:repeating-linear-gradient(94deg,#00000006 0 1px,transparent 2px 4px),repeating-linear-gradient(#153638 0 3px,#d6e1d455 4px 6px,transparent 7px 526px),var(--panel) }
+.edge { position:absolute; top:0; height:100%; width:64px; display:flex; flex-direction:column; justify-content:space-between; padding:32px 18px; background:var(--panel); box-shadow:var(--bevel) }
+.right { right:0 }
+.edge i { height:28px; border-radius:50%; transform:rotate(36deg); background:linear-gradient(#b5c1b9 41%,#172927 42% 56%,#809591 57%); box-shadow:0 0 0 4px #34413f,0 5px 3px #0008 }
+.vents { position:absolute; left:14%; bottom:26px; width:72%; height:48px; background:repeating-linear-gradient(90deg,#132b2a 0 12px,#ffffff59 13px 14px,transparent 15px 24px) }
+.machine { position:absolute; left:120px; top:88px; width:890px; height:886px; padding:48px; background:var(--panel); box-shadow:var(--bevel); border-radius:20px }
+.glass { position:relative; height:634px; border-radius:11% / 14%; background:repeating-linear-gradient(transparent 0 3px,#0d1e2244 3px 5px),radial-gradient(ellipse,#205c50,#0c3533 61%,#061716);
+  color:#a2f2bd; box-shadow:inset 0 0 42px 12px #030e0b,0 0 0 18px #203232,0 0 0 22px #92a6a1; overflow:hidden }
+.glass::after { content:""; position:absolute; inset:0; background:linear-gradient(143deg,#fff2,transparent 42%); box-shadow:inset 0 14px 0 #ffffff10; border-radius:inherit }
+.map,.map i,.route { position:absolute; border:2px solid; border-radius:50%; top:40%; left:50%; translate:-50% -50% }
+.map { width:362px; height:362px; transform:rotate(19deg); background:radial-gradient(circle at 20% 25%,#99f5bd3b,transparent 66%) }
+.map i { inset:50% auto auto 50%; width:100%; height:100%; border-width:1.5px; opacity:.72 }
+.route { width:660px; height:228px; transform:rotate(-24deg); color:#ffd886; border-style:dashed }
+.route i { position:absolute; width:20px; height:20px; background:#ffe9a5; border-radius:50%; box-shadow:0 0 18px 6px #ffbd3b;
+  offset-path:ellipse(50% 50% at 50% 50%); animation:track 12s linear infinite }
+@keyframes track { to { offset-distance:100% } }
+.scale { position:absolute; bottom:46px; right:54px; width:40%; display:flex; justify-content:space-between; border-top:3px solid; padding-top:12px; font:24px var(--hand) }
+time { position:absolute; left:50px; bottom:30px; font:88px/1 "VT323"; color:#ffda95; text-shadow:0 0 14px #ff9c4e99 }
+.bank { position:absolute; display:flex; gap:24px; bottom:36px; left:50%; translate:-50% 0 }
+.bank i { width:90px; height:92px; position:relative; border-radius:10px; background:radial-gradient(circle at 50% 60%,#152123 0 26%,#e7e1c7 27% 31%,#314448 33% 38%,transparent 40%),linear-gradient(#b5c3b5,#798d8b); box-shadow:var(--bevel) }
+.bank i::before { content:""; position:absolute; top:12%; left:38%; height:52%; width:24%; background:linear-gradient(90deg,#394844,#f8fbec 45%,#b6c6be 72%,#455951); border-radius:20px; box-shadow:2px 6px 6px #0008 }
+.bank i:nth-child(3n)::before { top:54%; background:var(--second) }
+.bank i:last-child { background:radial-gradient(#fff5ad 0 12%,#fc9c43 34%,#8a3822 38%,#223834 40%); animation:ping 3s steps(1) infinite }
+@keyframes ping { 68% { filter:brightness(.6) } }
+.pad,.messages,.arrival { background:var(--grid),var(--paper); box-shadow:0 5px #b5b09e,0 8px #dad6c8,4px 24px 28px #15212478 }
+.pad { position:absolute; right:132px; top:100px; width:756px; height:844px; transform:rotate(4deg); padding:70px 52px 32px }
+.pad::before,.messages::before { content:""; position:absolute; height:64px; width:42%; top:-28px; left:29%; border-radius:11px; background:linear-gradient(#c9cdc8,#4c6263 48%,#142c2e 51%,#8da5a6 68%,#dee5d9); box-shadow:var(--bevel) }
+.pad header { display:flex; justify-content:space-between; border-block:4px solid; padding:8px 0; font:34px var(--hand) }
+.pad header b { color:#a53c25 }
+.pad h1 { height:330px; display:flex; align-items:center; line-height:.88; text-transform:uppercase; font-weight:800; overflow-wrap:anywhere }
+.pad p { font:32px/1.1 var(--hand); height:74px }
+.chart { position:relative; height:166px; overflow:hidden; border:2px solid; margin:18px 0 30px }
+.chart i { position:absolute; width:92%; left:4%; top:20%; height:170%; border-radius:50%; border:6px solid var(--second); transform:rotate(-6deg) }
+.chart i + i { left:38%; top:31%; transform:rotate(8deg); border:4px dashed var(--ink) }
+.byline,.credits > div { background:var(--paper); box-shadow:0 0 0 6px var(--ink),0 8px 8px #0007 }
+.byline strong { font-weight:bold }
+section { box-shadow:0 0 0 10px var(--ink),0 0 0 28px var(--main),0 0 0 32px #273e3e,0 20px 30px #0009 }
+section .bank { top:-85px; bottom:auto; scale:.68; transform-origin:top; background:var(--main); padding:8px 24px; box-shadow:var(--bevel) }
+section.corner .bank { scale:.5; top:-66px }
+.messages h2,.credits b,.arrival header { text-transform:uppercase; font-weight:800 }
+.messages { padding-top:44px }
+.messages h2 { border-bottom:4px solid }
+.messages .sz-line { border-bottom:2px solid #3156514d }
+.credits > div { border-left:24px solid var(--second) }
+.arrival { border-top:20px solid var(--second) }
+@keyframes leave { 0%,100% { transform:translateX(130%) } 10%,90% { transform:translateX(0) } }
+.vertical .machine { top:68px; left:92px }
+.vertical .pad { right:164px; top:964px; transform:rotate(2deg) }
+.vertical .messages { padding-top:44px }
