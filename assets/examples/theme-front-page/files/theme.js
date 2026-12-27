@@ -68,30 +68,37 @@ function belt() {
   for (let i = 0; i < 10; i++) add(el, "u").style.left = i * 11 + "%";
 }
 
+// Old paper: threads, and a fold across the middle. The chat and the names draw their own piece of the same sheet, which
+// can't be told from the background and still leaves them readable over a game.
+function paper(under) {
+  const canvas = document.createElement("canvas"), ctx = canvas.getContext("2d");
+  const [x, y, w, h] = under ? [under.offsetLeft - 20, under.offsetTop - 20, under.offsetWidth + 40, under.offsetHeight + 40] : [0, 0, width, height];
+  canvas.width = w;
+  canvas.height = h;
+  canvas.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:${w}px;height:${h}px`;
+  stage.prepend(canvas);
+  streamerz.onSettings(() => {
+    ctx.setTransform(1, 0, 0, 1, -x, -y);
+    ctx.fillStyle = streamerz.settings.main || "#ebe4d3";
+    ctx.fillRect(0, 0, width, height);
+    for (let i = 0; i < 5200; i++) {
+      ctx.fillStyle = i % 3 ? "#5a43200d" : "#ffffff1f";
+      ctx.fillRect(i * 7919 % width, i * 104729 % height, 2 + i % 9, 1);
+    }
+    const fold = ctx.createLinearGradient(0, height * .5 - 60, 0, height * .5 + 60);
+    [[0, "#0000"], [.49, "#3b2a1016"], [.51, "#ffffff40"], [1, "#0000"]].forEach(([at, color]) => fold.addColorStop(at, color));
+    ctx.fillStyle = fold;
+    ctx.fillRect(0, 0, width, height);
+    const edge = ctx.createRadialGradient(width / 2, height / 2, height * .45, width / 2, height / 2, Math.hypot(width, height) * .56);
+    edge.addColorStop(0, "#0000");
+    edge.addColorStop(1, "#6b4a1a3d");
+    ctx.fillStyle = edge;
+    ctx.fillRect(0, 0, width, height);
+  });
+}
+
 set({
-  background() {
-    const canvas = add(stage, "canvas"), ctx = canvas.getContext("2d");
-    canvas.width = width;
-    canvas.height = height;
-    // Drawn once: old paper has threads, and a fold across the middle.
-    streamerz.onSettings(() => {
-      ctx.fillStyle = streamerz.settings.main || "#ebe4d3";
-      ctx.fillRect(0, 0, width, height);
-      for (let i = 0; i < 5200; i++) {
-        ctx.fillStyle = i % 3 ? "#5a43200d" : "#ffffff1f";
-        ctx.fillRect(i * 7919 % width, i * 104729 % height, 2 + i % 9, 1);
-      }
-      const fold = ctx.createLinearGradient(0, height * .5 - 60, 0, height * .5 + 60);
-      [[0, "#0000"], [.49, "#3b2a1016"], [.51, "#ffffff40"], [1, "#0000"]].forEach(([at, color]) => fold.addColorStop(at, color));
-      ctx.fillStyle = fold;
-      ctx.fillRect(0, 0, width, height);
-      const edge = ctx.createRadialGradient(width / 2, height / 2, height * .45, width / 2, height / 2, Math.hypot(width, height) * .56);
-      edge.addColorStop(0, "#0000");
-      edge.addColorStop(1, "#6b4a1a3d");
-      ctx.fillStyle = edge;
-      ctx.fillRect(0, 0, width, height);
-    });
-  },
+  background: () => paper(),
   hero(page) {
     const { who, social } = masthead();
     const front = add(stage, "div", "front"), title = add(front, "h1"), line = add(front, "p", "deck");
@@ -116,6 +123,7 @@ set({
   },
   labels(items) {
     const row = add(stage, "div", "row"), names = {};
+    paper(row);
     for (const { kind, title } of items) {
       const cell = add(row, "div");
       add(cell, "small", "one", title);
@@ -146,6 +154,7 @@ set({
   },
   chat() {
     const page = add(stage, "div", "letters"), head = add(page, "h2");
+    paper(page);
     streamerz.onSettings(() => { head.textContent = word("letters"); });
     return add(page, "div", "lines");
   },
