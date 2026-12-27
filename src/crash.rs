@@ -155,7 +155,8 @@ pub fn start() {
     let running = dir.join("running");
     // The trail was once taken for a report (an old bug): it isn't one.
     let _ = std::fs::remove_file(dir.join("context.reported"));
-    if running.exists() && !still_running(&running) {
+    // One that this run was started for may still be ending: it crashed all the same.
+    if running.exists() && (crate::comeback::after_crash() || !still_running(&running)) {
         let tail = |name: &str, n: usize| {
             let t = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
             let lines: Vec<&str> = t.lines().collect();
