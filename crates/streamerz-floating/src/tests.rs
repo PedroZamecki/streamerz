@@ -280,3 +280,42 @@ fn dragging_moves_it_to_the_edges_and_pulling_keeps_the_other_side() {
     );
     assert_eq!(after(Hold::Pull(1, 0), (9000, 0)), (100, 100, 1600, 300));
 }
+
+#[test]
+fn a_preview_leaves_the_form_alone_and_dodges_the_mouse() {
+    let mut chat = Chat::new(assets).unwrap();
+    chat.bounds = (1536, 864);
+    let mut ask = json!({"editing": true, "title": "Chat", "lockLabel": "Lock", "page": {"url": "about:blank"},
+        "settings": {"content": "web", "locked": false, "x": 500, "y": 200, "width": 700, "height": 300}});
+    chat.command(ask.clone());
+    assert!(!chat.through() && chat.page["locked"] == true);
+    let frame = chat.frame();
+    assert!(!frame.empty && chat.paint.canvas.px.iter().skip(3).step_by(4).all(|alpha| *alpha == 1));
+    // Clear of a form in the middle, on either side.
+    assert_eq!((chat.place.x, chat.place.w), (0, 478));
+    let touch = |chat: &mut Chat| chat.pointer((10, 10), (10., 10.), None);
+    touch(&mut chat);
+    touch(&mut chat);
+    chat.frame();
+    assert_eq!(chat.place.x, 1536 - 478, "it stays, or came back at once");
+    // The form is closed: where it was, and how.
+    ask["editing"] = false.into();
+    chat.command(ask);
+    chat.frame();
+    assert_eq!((chat.place.x, chat.place.y, chat.place.w), (500, 200, 700));
+    assert!(!chat.locked && chat.page.is_null() || chat.page["locked"] == false);
+}
+
+#[test]
+fn a_page_is_told_the_look_once_and_an_overlay_keeps_its_own() {
+    let page = json!({"transparent": true, "onlyMessages": true, "locked": true, "chat": "twitch", "css": "a{}", "opacity": 50});
+    let script = backdrop::script(&page);
+    assert!(script.contains(r#""clear":true"#) && script.contains(r#""opacity":0.5"#) && script.contains("a{}"));
+    let mut other = page.clone();
+    other["css"] = "b{}".into();
+    assert!(!backdrop::changed(&page, &other), "a new look loads the page again");
+    other["locked"] = false.into();
+    assert!(backdrop::changed(&page, &other));
+    other["overlay"] = true.into();
+    assert!(backdrop::script(&other).contains(r#""clear":false"#));
+}

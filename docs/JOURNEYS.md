@@ -13,6 +13,8 @@ Each run prints the path to its own `target/journeys/<run>/index.html`. Open tha
 compare every picture with the sentence beside it and click through to full size for
 text. Each walk also has a `sheet.png`. Read `runtime.log` when a check fails.
 Use `--jobs 1` before `run` to investigate a slow response without competing windows.
+Use `--desktop hyprland`, `sway`, `scaled` (Sway at 150%) or `composite` (X11 with see-through windows) for the desktops
+besides plain X11, for example `--desktop hyprland run windows`.
 Use the same `--out DIR` before each command to keep the reports somewhere else.
 
 **Judge the latest pictures** even when the automatic checks pass. Record what you saw.

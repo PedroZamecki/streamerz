@@ -90,7 +90,7 @@ struct Window<'a> {
     gc: u32,
     blends: bool,
     mapped: bool,
-    placed: Option<(Area, bool)>,
+    placed: Option<(Area, bool, bool)>,
     page: Option<u32>,
 }
 impl Window<'_> {
@@ -109,8 +109,9 @@ impl Window<'_> {
         let (c, id) = (self.c, self.id);
         let area = pixels(chat.place, chat.scale);
         let mut damage = damage.to_vec();
-        if self.placed != Some((area, chat.locked)) {
-            self.placed = Some((area, chat.locked));
+        let now = Some((area, chat.locked, chat.editing));
+        if self.placed != now {
+            self.placed = now;
             let place = ConfigureWindowAux::new()
                 .x(area.x + origin.0)
                 .y(area.y + origin.1)
@@ -118,7 +119,7 @@ impl Window<'_> {
                 .height(area.h as u32);
             c.configure_window(id, &place)?;
             let whole = all(area.w, area.h);
-            let clicks: &[Rectangle] = if chat.locked { &[] } else { &whole };
+            let clicks: &[Rectangle] = if chat.through() { &[] } else { &whole };
             c.shape_rectangles(
                 shape::SO::SET,
                 shape::SK::INPUT,
@@ -144,8 +145,10 @@ impl Window<'_> {
                     height: (h - edge).max(1) as u16,
                 };
                 let inner = if chat.locked { all(w, h)[0] } else { inner };
-                for kind in [shape::SK::INPUT, shape::SK::BOUNDING] {
-                    c.shape_rectangles(shape::SO::SET, kind, ClipOrdering::UNSORTED, page, 0, 0, &[inner])?;
+                // The mouse goes to the page only where a hand may use it.
+                let clicks: &[Rectangle] = if chat.editing { &[] } else { &[inner] };
+                for (kind, part) in [(shape::SK::INPUT, clicks), (shape::SK::BOUNDING, &[inner][..])] {
+                    c.shape_rectangles(shape::SO::SET, kind, ClipOrdering::UNSORTED, page, 0, 0, part)?;
                 }
                 // Locked, the place of the bar is empty: what it showed goes with its part of the window.
                 let gone = if chat.locked { at(top) } else { 0 };

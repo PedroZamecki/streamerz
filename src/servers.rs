@@ -634,7 +634,16 @@ fn ok(id: &Value, fields: Value) -> Value {
 }
 
 fn error(id: &Value, msg: &str) -> Value {
-    crate::error::StreamerzError::from_message(msg).to_json_response(id)
+    crate::error::StreamerzError::refused(msg).to_json_response(id)
+}
+
+/// A rejected draft or save is an answer to the form. Its language is not an error code.
+fn refused(id: &Value, message: &str) -> Value {
+    let err = crate::error::StreamerzError::refused(message);
+    if err.action.is_some() || !err.recommendations.is_empty() || err.detail.is_some() {
+        return err.to_json_response(id);
+    }
+    crate::error::StreamerzError::validation(message).to_json_response(id)
 }
 
 /// The catalog lists StreamerzCatalog gives out.
@@ -713,7 +722,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
         {
             match crate::core::floating::page::entity(e, req) {
                 Ok(v) => ok(&id, v),
-                Err(err) => error(&id, &err),
+                Err(err) => refused(&id, &err),
             }
         }
         "StreamerzEntityForm" if crate::core::overlays::handles(get("kind")) => {
@@ -725,7 +734,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
         "StreamerzEditEntity" | "StreamerzEntityDraft" if crate::core::overlays::handles(get("kind")) => {
             match crate::core::overlays::edit_form(e, req, get("request") == "StreamerzEntityDraft") {
                 Ok(value) => ok(&id, value),
-                Err(message) => error(&id, &message),
+                Err(message) => refused(&id, &message),
             }
         }
         "StreamerzEntityForm" if crate::core::templates::handles(get("kind")) => {
@@ -737,7 +746,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
         "StreamerzEditEntity" | "StreamerzEntityDraft" if crate::core::templates::handles(get("kind")) => {
             match crate::core::templates::edit_form(e, req, get("request") == "StreamerzEntityDraft") {
                 Ok(value) => ok(&id, value),
-                Err(message) => error(&id, &message),
+                Err(message) => refused(&id, &message),
             }
         }
         "StreamerzToggleEntity" if get("kind") == "template_installed" => {
@@ -755,7 +764,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
         "StreamerzEditEntity" | "StreamerzEntityDraft" if crate::core::actions::handles(get("kind")) => {
             match crate::core::actions::edit_form(e, req, get("request") == "StreamerzEntityDraft") {
                 Ok(value) => ok(&id, value),
-                Err(message) => error(&id, &message),
+                Err(message) => refused(&id, &message),
             }
         }
         "StreamerzEntityForm" => {
@@ -835,7 +844,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             };
             match apply() {
                 Ok(value) => ok(&id, value),
-                Err(message) => error(&id, &message),
+                Err(message) => refused(&id, &message),
             }
         }
         "StreamerzCoreStatus" => ok(&id, unless_held(crate::core::status::summary(e), req)),
@@ -2016,7 +2025,10 @@ fn authoring_for(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Valu
             }
             let new_id = item["id"].as_str().unwrap().to_owned();
             if what == "action" {
-                let a = crate::automation::action_from_item(item)?;
+                let mut a = crate::automation::action_from_item(item)?;
+                for step in a.triggers.iter_mut().chain(&mut a.sub_actions) {
+                    crate::core::floating::bind(e, step);
+                }
                 e.change(|c| match c.actions.actions.iter_mut().find(|x| x.id == a.id) {
                     Some(x) => *x = a,
                     None => c.actions.actions.push(a),
@@ -3942,6 +3954,20 @@ mod tests {
             }
             assert!(!e.config().plugins.contains_key("mistyped-plugin"));
         });
+    }
+
+    #[test]
+    fn form_refusals_do_not_depend_on_words_in_english() {
+        for msg in [
+            "That name is already taken.",
+            "Escolha outro nome.",
+            "No connection name.",
+        ] {
+            let response = refused(&json!("form"), msg);
+            assert_eq!(response["errorInfo"]["code"], "validation");
+            assert_eq!(response["error"], msg);
+            assert_ne!(response["errorInfo"]["unexpected"], true);
+        }
     }
 
     #[test]

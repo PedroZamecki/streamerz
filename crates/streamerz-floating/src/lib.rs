@@ -1,6 +1,7 @@
 //! The floating chat: a see-through window over a game or any other program. The core starts it as a program of its
 //! own, resolves every line (names, badges, emotes) and writes it here as JSON, one object a line. This side connects
 //! to nothing. It says back only where the user put it and what they pressed, and ends with the pipe.
+mod backdrop;
 mod paint;
 mod pictures;
 mod pixels;
@@ -33,6 +34,9 @@ const MOST: i32 = 1600;
 const CENTER: i32 = 65535;
 /// How near an edge of the screen the window goes to it by itself.
 const NEAR: i32 = 10;
+/// How wide the app's form is, which a preview stays clear of, and how long one that dodged the mouse stays put.
+const FORM: i32 = 560;
+const SETTLE: Duration = Duration::from_millis(300);
 /// Around a web page, this much is ours while it is unlocked: the edges that resize it.
 const EDGE: i32 = 5;
 
@@ -82,6 +86,10 @@ struct Chat {
     bounds: (i32, i32),
     scale: f32,
     locked: bool,
+    /// Its form is open: a preview that stays out of the form's way.
+    editing: bool,
+    /// The side of the screen it went to, and when.
+    side: (bool, Option<Instant>),
     screen: String,
     capture: bool,
     /// What the web page of this window is, when it shows one.
@@ -121,6 +129,8 @@ impl Chat {
             bounds: (1920, 1080),
             scale: 1.,
             locked: true,
+            editing: false,
+            side: (false, None),
             screen: String::new(),
             capture: false,
             page: Value::Null,
@@ -156,6 +166,7 @@ impl Chat {
         if v["clear"] == true {
             self.paint.clear();
         }
+        let editing = v["editing"] == true;
         if let Some(o) = v.get("settings") {
             let number = |key: &str, unset: i32| o[key].as_i64().map_or(unset, |n| n.clamp(0, 65535) as i32);
             let had = self.place;
@@ -166,11 +177,22 @@ impl Chat {
                 h: number("height", had.h),
             };
             self.drag = None;
-            self.locked = o["locked"] != false;
+            if self.editing != editing {
+                (self.editing, self.side) = (editing, (false, None));
+                self.paint.redraw();
+            }
+            self.locked = editing || o["locked"] != false;
             self.capture = o["excludeCapture"] == true;
             self.screen = o["screen"].as_str().unwrap_or_default().into();
+            if editing {
+                // Lines of a preview show without anyone writing.
+                v["settings"]["locked"] = false.into();
+            }
             self.paint.configure(&v);
             self.page = v["page"].take();
+            if self.page.is_object() {
+                self.page["locked"] = self.locked.into();
+            }
             self.urgent = true;
         }
         if v["line"].is_object() {
@@ -178,6 +200,11 @@ impl Chat {
             self.paint.add(v["line"].take(), age);
         }
         self.dirty = true;
+    }
+
+    /// Whether the mouse goes to what is behind it.
+    fn through(&self) -> bool {
+        self.locked && !self.editing
     }
 
     /// Gives the engine what the page should be.
@@ -211,11 +238,24 @@ impl Chat {
     fn frame(&mut self) -> Frame {
         (self.dirty, self.urgent) = (false, false);
         self.place.fit(self.bounds);
+        if self.editing {
+            // Beside a form in the middle of the screen. Where the form really is no system tells every program, so
+            // it also goes to the other side when the mouse comes to it.
+            let room = (self.bounds.0 - FORM) / 2 - NEAR;
+            self.place.w = self.place.w.min(room.max(LEAST.0));
+            self.place.x = if self.side.0 { self.bounds.0 - self.place.w } else { 0 };
+            self.place.y = 0;
+        }
         let area = paint::pixels(self.place, self.scale);
         if self.locked && self.paint.web {
+            self.until = None;
+            if self.editing {
+                // As good as nothing, over the page: it feels the mouse.
+                self.paint.resize(area.w, area.h, self.scale);
+                return self.paint.veil();
+            }
             // The page is all there is.
             self.paint.resize(1, 1, self.scale);
-            self.until = None;
             return Frame {
                 empty: true,
                 ..Default::default()
@@ -273,6 +313,14 @@ impl Chat {
     /// The pointer at `at` in the window, and at `on` anywhere that doesn't move with it. `press`: the button went
     /// down or up.
     fn pointer(&mut self, at: (i32, i32), on: (f32, f32), press: Option<bool>) {
+        if self.editing {
+            // What was on its way already is of the place it left.
+            if self.side.1.is_none_or(|at| at.elapsed() > SETTLE) {
+                self.side = (!self.side.0, Some(Instant::now()));
+                (self.dirty, self.urgent) = (true, true);
+            }
+            return;
+        }
         if self.locked {
             self.drag = None;
             return;

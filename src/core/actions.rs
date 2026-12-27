@@ -1432,6 +1432,12 @@ fn automation_form(
     {
         out["okLabel"] = tr("btn.add").into();
     }
+    if edit::kind(&item) == 99886 {
+        let field = &mut out["fields"][0];
+        field["choices"] = super::floating::choices(engine).into();
+        field["other"] = true.into();
+        field["label"] = tr("windows.one").into();
+    }
     if !trigger {
         // A field that only counts for one pick shows with it.
         for (index, (key, _, _)) in fields.unwrap_or(&[]).iter().enumerate() {
@@ -1887,9 +1893,10 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
     }
     let form = form_for(engine, request)?;
     let fields = fields_of(engine, &parts, &form)?;
-    let item = entities::draft_with(form.clone(), fields, request)?;
+    let mut item = entities::draft_with(form.clone(), fields, request)?;
     let part = |at: usize| parts.get(at).map(String::as_str).unwrap_or_default();
     if matches!(part(1), "trigger_add" | "trigger_edit" | "sub_add" | "sub_edit") {
+        super::floating::bind(engine, &mut item);
         let original = form["item"].as_object().cloned().unwrap_or_default();
         if edit::kind(&item) != edit::kind(&original) {
             return Err(trf(

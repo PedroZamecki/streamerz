@@ -192,6 +192,25 @@ impl Paint {
         self.whole = true;
     }
 
+    /// All of the window as good as clear. Not quite: Windows gives the mouse to what is behind a clear pixel.
+    pub fn veil(&mut self) -> Frame {
+        let mut damage = Vec::new();
+        if std::mem::take(&mut self.whole) {
+            self.canvas.px.fill(0);
+            self.canvas
+                .px
+                .iter_mut()
+                .skip(3)
+                .step_by(4)
+                .for_each(|alpha| *alpha = 1);
+            damage.push(self.canvas.area());
+        }
+        Frame {
+            damage,
+            ..Default::default()
+        }
+    }
+
     /// The window's size in its own pixels, and how many of them a point is.
     pub fn resize(&mut self, w: i32, h: i32, scale: f32) {
         let (wide, scaled) = (self.canvas.w != w, self.scale != scale);

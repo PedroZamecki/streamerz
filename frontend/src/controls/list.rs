@@ -865,7 +865,13 @@ impl List {
                     None => send(request),
                     Some((question, label)) => {
                         let danger = spec["danger"] == true;
+                        // What the question is about doesn't cover it.
+                        let aside = record
+                            .as_ref()
+                            .and_then(|row| row["previewWindow"].as_str())
+                            .map(super::form::Preview::open);
                         crate::controls::dialog::confirm(window, cx, label, question, danger, move |_, _| {
+                            let _ = &aside;
                             send(request.clone())
                         });
                     }

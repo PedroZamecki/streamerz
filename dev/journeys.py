@@ -15,19 +15,19 @@ from journeys import chat, face, make, report, studio, windows
 from journeys.walk import Walk
 
 JOURNEYS = {"first": studio.first, "overlay": studio.overlay, "command": chat.command, "windows": windows.windows,
-            "windows-kinds": windows.kinds}
+            "windows-kinds": windows.kinds, "windows-recovery": windows.recovery}
 JOURNEYS.update(dict.fromkeys(("face", "face-absent", "face-open", "face-failure", "face-cancel"), face.face))
 JOURNEYS["camera-timing"] = face.timing
 JOURNEYS.update(dict.fromkeys(("make", "make-picture", "make-failure", "make-share"), make.make))
 
 
-def run(name, binary, out):
+def run(name, binary, out, desktop):
     folder = out / name
     folder.mkdir(parents=True)
     result = dict(name=name, steps=[], errors=[])
     try:
         with ExitStack() as stack:
-            w = Walk(stack, binary, folder, result)
+            w = Walk(stack, binary, folder, result, desktop)
             try:
                 JOURNEYS[name](w)
                 w.quit()
@@ -50,6 +50,7 @@ def main():
     parser.add_argument("--out", type=Path, default=ROOT / "target/journeys")
     parser.add_argument("--bin", type=Path, default=ROOT / "target/fast/Streamerz")
     parser.add_argument("--jobs", type=int, default=3)
+    parser.add_argument("--desktop", choices=["x11", "composite", "sway", "scaled", "hyprland"], default="x11")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status")
     judge = commands.add_parser("judge")
@@ -70,7 +71,7 @@ def main():
         out = args.out.resolve() / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         print(out, flush=True)
         with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-            tasks = [pool.submit(run, name, args.bin.resolve(), out) for name in names]
+            tasks = [pool.submit(run, name, args.bin.resolve(), out, args.desktop) for name in names]
             results = [task.result() for task in tasks]
         report.html(out)
         print(out / "index.html")

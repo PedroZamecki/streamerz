@@ -9,7 +9,7 @@ use crate::{
         events::{self, EventQueue},
         Engine,
     },
-    i18n::tr,
+    i18n::{tr, trf},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,12 +20,14 @@ use tokio::{
     time::timeout,
 };
 use windows::{apply, entries, selected, CHAT};
-pub use windows::{control, request, windows};
+pub use windows::{bind, choices, control, request, windows};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     pub id: String,
+    #[serde(skip)]
+    editing: bool,
     name: String,
     content: String,
     url: String,
@@ -35,6 +37,8 @@ pub struct Settings {
     zoom: u32,
     muted: bool,
     transparent: bool,
+    only_messages: bool,
+    channel_chat: bool,
     reload_seconds: u32,
     kinds: String,
     words: String,
@@ -92,8 +96,11 @@ impl Default for Settings {
             zoom: 100,
             muted: true,
             transparent: true,
+            only_messages: true,
+            channel_chat: false,
             reload_seconds: 0,
             id: CHAT.into(),
+            editing: false,
             name: String::new(),
             content: "chat".into(),
             kinds: String::new(),
@@ -137,37 +144,33 @@ impl Default for Settings {
         }
     }
 }
+fn problem(key: &str, message: &str) -> String {
+    let label = page::called(key);
+    format!("{}: {message}", if label.is_empty() { key } else { label })
+}
+fn range(min: u32, max: u32) -> String {
+    trf("windows.range", &[("min", &min.to_string()), ("max", &max.to_string())])
+}
+
 impl Settings {
     fn patch(&self, patch: &Value) -> Result<Self, String> {
         let mut merged = json!(self);
-        for (k, v) in patch.as_object().ok_or("settings: object")? {
+        for (k, v) in patch.as_object().ok_or(tr("windows.object"))? {
             if merged.get(k).is_none() {
-                return Err(format!("Unknown floating chat setting: {k}"));
+                return Err(trf("windows.unknown", &[("key", k)]));
             }
             merged[k] = v.clone();
         }
-        let next: Self = serde_json::from_value(merged).map_err(|e| e.to_string())?;
-        for (key, value, min, max) in [
-            ("width", next.width, 160, 1600),
-            ("height", next.height, 80, 1600),
-            ("x", next.x, 0, 65535),
-            ("y", next.y, 0, 65535),
-            ("seconds", next.seconds, 1, 300),
-            ("textSize", next.text_size, 10, 40),
-            ("opacity", next.opacity, 0, 100),
-        ] {
-            if !(min..=max).contains(&value) {
-                return Err(format!("{key}: {min}..{max}"));
+        let mut next: Self = serde_json::from_value(merged).map_err(|err| {
+            // Deserialize individual changes only on failure to identify the bad field.
+            for (key, v) in patch.as_object().unwrap() {
+                if let Err(reason) = serde_json::from_value::<Self>(json!({(key):v})) {
+                    return problem(key, &trf("windows.format", &[("reason", &reason.to_string())]));
+                }
             }
-        }
-        if !matches!(next.look.as_str(), "default" | "compact" | "bubble")
-            || next.screen.len() > 256
-            || next.hidden.len() > 4096
-            || (next.key_code != 0 && crate::hotkeys::by_code(next.key_code).is_none())
-            || !(0..=15).contains(&next.modifier_mask)
-        {
-            return Err(tr("floating.invalid").into());
-        }
+            trf("windows.format", &[("reason", &err.to_string())])
+        })?;
+        next.name = next.name.trim().to_owned();
         if !cfg!(windows) && next.exclude_capture && patch.get("excludeCapture").is_some() {
             return Err(tr("floating.linux").into());
         }
@@ -232,6 +235,8 @@ pub struct Live {
     settings: watch::Sender<Settings>,
     shot: mpsc::Sender<oneshot::Sender<Value>>,
     info: Value,
+    /// What to install for sound and video in pages, where they have none.
+    no_media: Option<&'static str>,
 }
 pub fn settings(e: &Engine) -> Settings {
     e.config()
@@ -249,10 +254,10 @@ pub fn action(e: &Rc<Engine>, code: u64, value: &str) -> Result<(), String> {
     let patch = match code {
         99882 | 99883 => json!({"enabled":code==99882}),
         99884 => json!({"locked":match value{
-            "lock"|""=>true,"unlock"=>false,"toggle"=>!settings(e).locked,_=>return Err(tr("floating.invalid").into())
+            "lock"|""=>true,"unlock"=>false,"toggle"=>!settings(e).locked,_=>return Err(tr("windows.lock_choice").into())
         }}),
         99885 => json!({"look":value}),
-        _ => return Err(tr("floating.invalid").into()),
+        _ => return Err(tr("windows.operation").into()),
     };
     // A change made by an action must never run that action again.
     apply(e, &settings(e), &patch, false).map(|_| ())
@@ -322,6 +327,9 @@ pub fn sync(e: &Rc<Engine>) {
     for s in windows.iter().filter(|s| s.enabled) {
         if let Some(running) = live.get(&s.id) {
             running.settings.send_if_modified(|had| {
+                if had.editing {
+                    return false;
+                }
                 if had == s {
                     return false;
                 }
@@ -335,6 +343,61 @@ pub fn sync(e: &Rc<Engine>) {
     drop(live);
     drop(config);
     e.hotkeys_sync();
+}
+
+/// The private renderer owns the preview. Never write a temporary position, URL,
+/// script, sound change or an incomplete form to the saved window.
+pub fn preview(e: &Engine, req: &Value) {
+    let Some(id) = req["window"].as_str() else { return };
+    let live = e.floating.borrow();
+    let Some(w) = live.get(id) else { return };
+    let Ok(saved) = selected(e, id) else { return };
+    let mut next = saved.clone();
+    if let Some(patch) = req["appearance"].as_object() {
+        let mut values = json!({});
+        for key in [
+            "zoom",
+            "opacity",
+            "transparent",
+            "onlyMessages",
+            "textSize",
+            "spacing",
+            "foreground",
+            "background",
+            "template",
+            "font",
+            "look",
+            "width",
+            "height",
+            "timestamps",
+            "avatars",
+            "badges",
+            "newestFirst",
+        ] {
+            if let Some(v) = patch.get(key) {
+                values[key] = v.clone();
+            }
+        }
+        next = saved.patch(&values).unwrap_or(saved);
+        next.editing = true;
+    }
+    w.settings.send_if_modified(|had| {
+        if *had == next {
+            return false;
+        }
+        *had = next;
+        true
+    });
+}
+
+pub fn end_previews(e: &Engine) {
+    for (id, w) in e.floating.borrow().iter() {
+        if w.settings.borrow().editing {
+            if let Ok(s) = selected(e, id) {
+                w.settings.send_replace(s);
+            }
+        }
+    }
 }
 
 fn error_key(id: &str) -> String {
@@ -410,6 +473,19 @@ fn start(e: &Rc<Engine>, options: Settings) -> Live {
         settings,
         shot,
         info: Value::Null,
+        no_media: None,
+    }
+}
+
+impl Live {
+    /// It is this computer that has no sound, whichever window and however often it opens: the log has it once, and
+    /// the row of each such window.
+    #[cfg(target_os = "linux")]
+    fn tell_media(&self, s: &Settings) {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        if let Some(package) = self.no_media.filter(|_| web::plays(s)) {
+            TOLD.call_once(|| crate::warn(trf("windows.no_media", &[("package", package)])));
+        }
     }
 }
 
@@ -568,6 +644,9 @@ fn style(e: &Engine) -> Value {
 fn config(s: &Settings, style: &Value, page: &Value) -> Value {
     let mut all = style.clone();
     all["settings"] = json!(s);
+    if s.editing {
+        all["editing"] = true.into();
+    }
     if let Some(settings) = all["settings"].as_object_mut() {
         for key in ["css", "script", "url", "overlay"] {
             settings.remove(key);
@@ -666,6 +745,15 @@ async fn session(
             line=output.next_line()=>{
                 let line=line?.ok_or("Floating chat closed")?;
                 let v:Value=serde_json::from_str(&line)?;
+                #[cfg(target_os="linux")]
+                if v["media"]==false{
+                    if let Some(w)=e.floating.borrow_mut().get_mut(&opts.id){
+                        w.no_media=Some(web::player());
+                        w.tell_media(&opts);
+                    }
+                    crate::host::changed();
+                    continue
+                }
                 if let Some(why) = v["unavailable"].as_str() {
                     return Ok(match why {"capture"=>Trouble::Denied,"engine"=>Trouble::Engine,_=>Trouble::Display});
                 }
@@ -701,6 +789,8 @@ async fn session(
             change=changes.changed()=>{
                 change?;
                 let next=changes.borrow_and_update().clone();
+                #[cfg(target_os="linux")]
+                if let Some(w)=e.floating.borrow().get(&next.id){w.tell_media(&next);}
                 again=next.feed()!=opts.feed();
                 page=match web::page(e,&next){Ok(page)=>page,Err(why)=>return Ok(why)};
                 opts=next;

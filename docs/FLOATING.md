@@ -36,7 +36,8 @@ See [Core / Overlays](reference/subactions/core-overlays.md) for the other actio
 ## Windows of your own
 
 **Floating**, under Automation, has a window for anything else you want over the game. Press **New window**, name it and
-pick what it shows:
+pick what it shows. Any name will do; a second "Chat" becomes "Chat 2". Actions remember the window itself, so you can
+rename it later.
 
 - **Chat** or **Alerts**, with their own platforms, people, words and look. Tick only gifts for a gift window.
 - **Text** of yours. `~goal~` shows a saved global and follows it.
@@ -48,6 +49,22 @@ Unlocked, a page works as in a browser: click, scroll and type in it. Its bar mo
 **Lock** and the clicks and keys go to the game. The page stays where it was, without the bar above it; at the top of
 the screen it goes up to the edge. Unlock it on the Floating page, or with a shortcut of its own.
 
+While you change a window, it stays beside the form and shows each change at once. It leaves the question alone too when
+you delete it. It goes to the other side when the
+mouse comes near. Cancel puts everything back.
+
+### A see-through chat of Twitch, YouTube or Kick
+
+Paste the address of the pop-out chat. The address of a Twitch or Kick channel, or of a YouTube video, works too: **Open
+channel chat** takes you to its chat.
+
+- **Transparent background** takes away what the page paints behind its text, also what it adds later, and asks for its
+  dark look. Dark words on nothing become light, with a shadow. Cards, badges and pictures keep their colors.
+- **Only the messages** hides the header, the leaderboards, the banners and the box to write in while the window is
+  locked. Unlock it and they are back.
+- **CSS** of yours wins over all of this, and over the page.
+
 Web pages and overlays use the web engine of the system: WebKitGTK 4.1 on Linux, WebView2 on Windows. Streamerz says
-so when it is missing. Its processes exist only while such a window is open. Actions can control any window by name with
+so when it is missing. Its processes exist only while such a window is open. On Linux, sound and video in a page also need
+GStreamer's good plugins. Without them the page runs with neither, and the window's row says which package to install. Actions can control any window by name with
 [Control Floating Window](reference/subactions/core-overlays.md).

@@ -36,7 +36,9 @@ pub fn model(e: &Engine) -> Value {
             } else {
                 "starting"
             };
-            json!({"id":s.id,"name":s.title(),"enabled":true,"cells":[s.title(),label(&s.content),label(state),
+            let silent=live.get(&s.id).filter(|_|web::plays(s)).and_then(|w|w.no_media);
+            let state=silent.map_or(label(state).to_owned(),|package|trf("windows.no_sound",&[("state",label(state)),("package",package)]));
+            json!({"id":s.id,"name":s.title(),"enabled":true,"previewWindow":s.enabled.then_some(&s.id),"cells":[s.title(),label(&s.content),state,
             format!("{} x {}",s.width,s.height),if s.screen.is_empty(){tr("floating.auto")}else{&s.screen}],"can":{"reload":s.enabled && s.web()}})
         })
         .collect();
@@ -92,7 +94,7 @@ pub fn act(e: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String> {
     let op = match action {
         "remove" => "delete",
         "toggle" | "toggleLock" | "reload" | "center" | "lockAll" | "hideAll" | "centerAll" => action,
-        _ => return Err(tr("floating.invalid").into()),
+        _ => return Err(tr("windows.operation").into()),
     };
     request(e, &json!({"op":op,"window":id}))?;
     Ok(json!({"accepted":true}))
@@ -122,8 +124,9 @@ const ALERTS: &[&str] = &[
 const ROLES: &[&str] = &["moderator", "subscriber", "vip"];
 
 /// A setting's name. Some words also say what a window is doing in the list, and mean something else here.
-fn called(key: &str) -> &'static str {
+pub(super) fn called(key: &str) -> &'static str {
     match key {
+        "name" => tr("dialogs.name"),
         "locked" => tr("floating.locked"),
         "hidden" => tr("floating.hidden"),
         "events" => tr("floating.events"),
@@ -234,7 +237,9 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
         &[2],
     );
     f.checks("kinds", item, ALERTS, &[1]);
+    f.toggle("channelChat", item, &[3])["tip"] = tr("windows.channels").into();
     f.toggle("transparent", item, PAGES);
+    f.toggle("onlyMessages", item, &[3])["tip"] = tr("windows.locked_chat").into();
     f.toggle("muted", item, PAGES);
     f.slider("zoom", item, (25, 400, 5), "%", PAGES);
     // A page is shown as it is, and only a panel starts see-through.
@@ -382,18 +387,17 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     if req["request"] == "StreamerzEntityForm" {
         return Ok(
             json!({"kind":kind,"title":tr(if op=="new"{"windows.new"}else{"windows.one"}),"focusField":0,
-            "fields":fields,"new":item,"item":item,"json":!short}),
+            "previewWindow":(op=="configure" && s.enabled).then_some(id),"fields":fields,"new":item,"item":item,"json":!short}),
         );
     }
-    let bad = || tr("floating.invalid").to_owned();
+    let bad = || tr("forms.invalid_field").to_owned();
     let mut patch = json!({});
     if let Some(raw) = req["json"].as_str() {
-        patch = serde_json::from_str(raw).map_err(|err| err.to_string())?;
-        if !patch
-            .as_object()
-            .is_some_and(|m| m.keys().all(|key| item.get(key).is_some()))
-        {
-            return Err(bad());
+        patch =
+            serde_json::from_str(raw).map_err(|err| trf("dialogs.not_valid_json", &[("error", &err.to_string())]))?;
+        let object = patch.as_object().ok_or(tr("windows.object"))?;
+        if let Some(key) = object.keys().find(|key| item.get(*key).is_none()) {
+            return Err(trf("windows.unknown", &[("key", key)]));
         }
     } else {
         for change in req["changes"].as_array().into_iter().flatten() {
@@ -421,7 +425,7 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             } else if let Some(number) = v.as_f64() {
                 (number.round() as u64).into()
             } else if key == "rules" {
-                serde_json::from_str(v.as_str().ok_or_else(bad)?).map_err(|err| err.to_string())?
+                serde_json::from_str(v.as_str().ok_or_else(bad)?).map_err(|err| problem("rules", &err.to_string()))?
             } else {
                 v.clone()
             };
@@ -442,7 +446,7 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     }
     let name = patch["name"].as_str().unwrap_or(&s.name);
     if name.trim().is_empty() {
-        return Err(tr("lists.name_required").into());
+        return Err(problem("name", tr("lists.name_required")));
     }
     let saved = request(
         e,

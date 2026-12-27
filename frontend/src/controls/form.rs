@@ -306,7 +306,27 @@ fn sub_route(route: &str, suffix: &str) -> String {
     format!("{}:{suffix}", route.strip_suffix(":save").unwrap_or(route))
 }
 
+/// A floating window beside the form or question that is about it, for as long as this is kept.
+pub struct Preview(String);
+impl Preview {
+    pub fn open(id: &str) -> Self {
+        let preview = Self(id.to_owned());
+        preview.show(json!({}));
+        preview
+    }
+    /// How it would look. Nothing is saved.
+    fn show(&self, appearance: Value) {
+        send(json!({"request": "FrontendFloatingPreview", "window": self.0, "appearance": appearance}));
+    }
+}
+impl Drop for Preview {
+    fn drop(&mut self) {
+        send(json!({"request": "FrontendFloatingPreview", "window": self.0}));
+    }
+}
+
 pub struct Form {
+    preview: Option<Preview>,
     pub model: Value,
     fields: Vec<Field>,
     route: String,
@@ -771,6 +791,33 @@ impl Form {
                 | Field::Button(_) => {}
             }
         }
+        // Closing with Escape, the title bar, Cancel or a successful save all put the window back.
+        let preview = model["previewWindow"].as_str().map(Preview::open);
+        if preview.is_some() {
+            subscriptions.push(cx.subscribe(&cx.entity(), |form, _, _: &Edited, cx| {
+                let mut values = json!({});
+                for change in form.changes(cx) {
+                    let index = change["field"].as_u64().unwrap_or_default() as usize;
+                    if !form.shown(index, cx) {
+                        continue;
+                    }
+                    let field = &form.model["fields"][index];
+                    let Some(key) = field["key"].as_str() else { continue };
+                    let v = &change["value"];
+                    values[key] = if let Some(options) = field["values"].as_array() {
+                        let at = v.as_u64().unwrap_or_default() as usize;
+                        options.get(at).cloned().unwrap_or_default()
+                    } else if let Some(n) = v.as_f64() {
+                        (n.round() as u64).into()
+                    } else {
+                        v.clone()
+                    };
+                }
+                if let Some(preview) = &form.preview {
+                    preview.show(values);
+                }
+            }));
+        }
         // A type that has no form opens as JSON.
         let json_editor = (model["jsonOnly"] == true).then(|| {
             cx.new(|cx| {
@@ -783,6 +830,7 @@ impl Form {
             fields,
             route,
             json_editor,
+            preview,
             error: None,
             pending: false,
             busy_button: None,
@@ -1214,7 +1262,25 @@ impl Render for Form {
             );
             wanted += wrapped(hint, LINE_CAPTION, note_width) + SPACE_SM;
         }
-        if let Some(err) = &self.error {
+        // Field errors start with the same localized label as the editor. If the
+        // field is hidden or folded the message belongs above the form instead.
+        let near = self
+            .error
+            .as_ref()
+            .filter(|err| err.refusal() && self.json_editor.is_none())
+            .and_then(|err| {
+                let (label, _) = err.description.split_once(':')?;
+                (0..self.fields.len()).find(|&i| {
+                    self.model["fields"][i]["label"] == label
+                        && self.shown(i, cx)
+                        && !matches!(self.fields[i], Field::Bool(_))
+                        && !(0..=i)
+                            .rev()
+                            .find(|&at| self.model["fields"][at]["section"].is_string())
+                            .is_some_and(|at| self.section_collapsed(at))
+                })
+            });
+        if let Some(err) = self.error.as_ref().filter(|_| near.is_none()) {
             body = body.child(super::notice::error(err, cx));
             wanted += super::notice::estimated_error_height(err, note_width) + 8.;
         }
@@ -1484,6 +1550,10 @@ impl Render for Form {
                         .child(div().flex_1().min_w_0().child(editor)),
                 );
                 wanted += height + SPACE_SM;
+                if let Some(err) = self.error.as_ref().filter(|_| near == Some(index)) {
+                    body = body.child(super::notice::error(err, cx));
+                    wanted += super::notice::estimated_error_height(err, note_width) + SPACE_SM;
+                }
                 index += 1;
             }
         }
