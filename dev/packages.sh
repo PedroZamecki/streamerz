@@ -62,7 +62,8 @@ install -Dm644 assets/brand/streamerz.png "$build/files/share/icons/hicolor/256x
 install -Dm644 assets/brand/streamerz.svg "$build/files/share/icons/hicolor/scalable/apps/$id.svg"
 metainfo "$id.desktop" > target/packaging/flatpak.metainfo.xml
 install -Dm644 target/packaging/flatpak.metainfo.xml "$build/files/share/metainfo/$id.metainfo.xml"
-printf '[Application]\nname=%s\nruntime=org.freedesktop.Platform/x86_64/26.08\nsdk=org.freedesktop.Sdk/x86_64/26.08\n' "$id" \
+# GNOME 50 includes WebKitGTK 4.1, GStreamer autoaudiosink and the PulseAudio sink.
+printf '[Application]\nname=%s\nruntime=org.gnome.Platform/x86_64/50\nsdk=org.gnome.Sdk/x86_64/50\n' "$id" \
     > "$build/metadata"
 # What software centers show of the remote (name, summary, version, icon): AppStream data, when
 # appstreamcli's compose is here (CI installs it); without it the Flatpak installs and updates the same.
