@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Use a web page in a floating window by hand on Hyprland, Sway and X11: clicks, wheel, typing, lock, and what it costs.
 
-    cargo build -p streamerz-floating --example floating --features test-support && python3 -P dev/floating-web.py
+    cargo build --profile fast -p streamerz-floating --example floating --features streamerz-floating/test-support &&
+        python3 -P dev/floating-web.py
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor
@@ -273,7 +274,7 @@ def chats(args, kind):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--bin", type=Path, default=Path("target/debug/examples/floating"))
+    parser.add_argument("--bin", type=Path, default=Path("target/fast/examples/floating"))
     parser.add_argument("--out", type=Path, default=Path("target/floating-web"))
     parser.add_argument("--seconds", type=int, default=5)
     parser.add_argument("--costs", action="store_true", help="only measure a still and a moving page, one after the other")

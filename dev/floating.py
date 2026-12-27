@@ -28,7 +28,7 @@ def wait(check, timeout=8):
         if result:
             return result
         time.sleep(.02)
-    raise TimeoutError(check)
+    raise TimeoutError(f"{timeout} s over, line {check.__code__.co_firstlineno}")
 
 
 def stop(p):
