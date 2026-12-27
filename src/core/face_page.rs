@@ -66,7 +66,7 @@ fn speed(cost: &Value) -> (String, Vec<Value>) {
     };
     let number = |key: &str| cost[key].as_u64().unwrap_or(0);
     let (obs, behind) = (number("obsFps").max(1), number("ageMs"));
-    let seconds = |ms: u64| format!("{:.1}", ms as f64 / 1000.);
+    let seconds = |ms: u64| crate::fmt::shown_decimal(ms as f64 / 1000., 1);
     let rate = |key: &'static str| trf(key, &[("rate", &fps.to_string())]);
     let mut buttons = vec![check];
     // A camera of 30 on an OBS of 60 is as it should be.
@@ -450,8 +450,11 @@ fn cost_text(cost: &Value, on: &face::On) -> String {
         &[
             ("faces", &cost["faces"].as_u64().unwrap_or(0).to_string()),
             ("rate", &rate.to_string()),
-            ("ms", &format!("{:.1}", cost["workerUs"].as_f64().unwrap_or(0.) / 1000.)),
-            ("percent", &format!("{percent:.1}")),
+            (
+                "ms",
+                &crate::fmt::shown_decimal(cost["workerUs"].as_f64().unwrap_or(0.) / 1000., 1),
+            ),
+            ("percent", &crate::fmt::shown_decimal(percent, 1)),
         ],
     )
 }

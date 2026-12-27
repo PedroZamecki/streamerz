@@ -429,7 +429,7 @@ pub(crate) fn size(bytes: u64) -> String {
         b if b < 1_000 => format!("{b} B"),
         b if b < 1_000_000 => format!("{:.0} KB", b as f64 / 1_000.0),
         b if b.is_multiple_of(1_000_000) => format!("{} MB", b / 1_000_000),
-        b => format!("{:.1} MB", b as f64 / 1_000_000.0),
+        b => format!("{} MB", crate::fmt::shown_decimal(b as f64 / 1_000_000.0, 1)),
     }
 }
 

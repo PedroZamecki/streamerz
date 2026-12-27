@@ -2021,7 +2021,10 @@ impl Sections {
                                 .flex_shrink_0()
                                 .text_size(px(FONT_CAPTION))
                                 .text_color(theme::quiet(cx))
-                                .child(trf("studio.db", &[("value", &format!("{db:.1}"))])),
+                                .child(trf(
+                                    "studio.db",
+                                    &[("value", &streamerz_common::fmt::shown_decimal(f64::from(db), 1))],
+                                )),
                         ),
                 )
                 .child(

@@ -897,7 +897,10 @@ fn holds(path: &Path) -> Result<String, String> {
     let look = unpack(path)?;
     let mut holds = vec![tr("face.make.shared.look").to_owned()];
     if let Some((file, data)) = &look.file {
-        let size = format!("{:.1} MB", (data.len() as f64 / 1048576.).max(0.1));
+        let size = format!(
+            "{} MB",
+            crate::fmt::shown_decimal((data.len() as f64 / 1048576.).max(0.1), 1)
+        );
         holds.push(format!("{file} ({size})"));
     }
     Ok(trf(
