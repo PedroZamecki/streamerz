@@ -23,7 +23,28 @@
     // What is important in a layer wins over a page's own importants, and an earlier layer over a later one: the
     // user's come first.
     const yours = new CSSStyleSheet(), ours = new CSSStyleSheet();
-    yours.replaceSync(`@layer streamerz-yours,streamerz;@layer streamerz-yours{${css}}`);
+    const sheets = [yours, ours];
+    yours.replaceSync(`@layer streamerz-yours,streamerz-custom,streamerz;@layer streamerz-yours{${css}}`);
+    // Match the priority of our rules even when the person's CSS is ordinary. Keep their explicit
+    // importants in the earlier layer. Do this once, not by matching every element against every rule.
+    if (css) {
+        const custom = new CSSStyleSheet();
+        custom.replaceSync(`@layer streamerz-custom{${css}}`);
+        const overrides = ["background-color", "color", "text-shadow", "display", "opacity",
+            "scrollbar-width", "scrollbar-color", "border-color", "transition"];
+        const promote = rules => {
+            for (const rule of rules) {
+                if (rule.cssRules) promote(rule.cssRules);
+                if (!rule.selectorText || !rule.style) continue;
+                for (const name of overrides) {
+                    const value = rule.style.getPropertyValue(name);
+                    if (value) rule.style.setProperty(name, value, "important");
+                }
+            }
+        };
+        promote(custom.cssRules);
+        sheets.push(custom);
+    }
     ours.replaceSync(`@layer streamerz{${opacity < 1 ? `html{opacity:${opacity}!important}` : ""}${!clear ? "" : `
         html,body,[${mark}~=clear]${panels ? "," + panels : ""}{background-color:transparent!important}
         [${mark}~=over]{text-shadow:0 1px 2px #000,0 0 4px #000,0 0 1px #000!important}
@@ -35,7 +56,6 @@
         ${locked ? `*{scrollbar-color:transparent transparent!important${over}}
             ::-webkit-scrollbar-thumb,::-webkit-scrollbar-track{background:transparent!important;border-color:transparent!important}` : ""}
         ${locked && messages && extras ? `:is(${extras}){display:none!important}` : ""}`}}`);
-    const sheets = [yours, ours];
     const dress = () => {
         if (!document.adoptedStyleSheets.includes(ours)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, ...sheets];
     };
@@ -48,17 +68,6 @@
         return;
     }
 
-    const plain = new CSSStyleSheet();
-    plain.replaceSync(css);
-    // What the user's look says about an element is left to it, important or not.
-    function styled(el, name, rules = plain.cssRules) {
-        for (const rule of rules) {
-            if (rule.media && !matchMedia(rule.media.mediaText).matches) continue;
-            if (rule.cssRules?.length && styled(el, name, rule.cssRules)) return true;
-            if (rule.selectorText && rule.style?.getPropertyValue(name) && el.matches(rule.selectorText)) return true;
-        }
-        return false;
-    }
     // How light a colour is, from 0 to 1, how much of it there is, and whether it is more than a grey.
     function tone(color) {
         const kind = color.slice(0, color.indexOf("("));
@@ -83,7 +92,7 @@
             const most = el === document.documentElement || el === document.body
                 || (wide > 0 && high > 0 && wide * high >= innerWidth * innerHeight * .6);
             const picture = style.backgroundImage !== "none";
-            const clears = most && !picture && !styled(el, "background-color");
+            const clears = most && !picture;
             const own = picture || (!clears && tone(style.backgroundColor).alpha >= .4);
             const up = el.parentElement && read(el.parentElement);
             // A card starts here. What only came down to it is as it was before the text around it changed.
@@ -104,8 +113,8 @@
             // Text with something of the page behind it is as readable as the page made it.
             if (!on && (clears || Array.from(el.childNodes).some(n => n.nodeType === 3 && n.data.trim()))) {
                 const {light, alpha, hue} = tone(style.color);
-                if (!styled(el, "text-shadow")) found.push("over");
-                if ((light < .55 || alpha < .7) && !styled(el, "color")) {
+                found.push("over");
+                if (light < .55 || alpha < .7) {
                     const keep = hue && alpha >= .7;
                     found.push(keep ? "tint" : "light");
                     color = style.color;

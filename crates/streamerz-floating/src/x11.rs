@@ -90,8 +90,9 @@ struct Window<'a> {
     gc: u32,
     blends: bool,
     mapped: bool,
-    placed: Option<(Area, bool, bool)>,
+    placed: Option<(Area, bool, bool, bool)>,
     page: Option<u32>,
+    outline: Option<Vec<Rectangle>>,
 }
 impl Window<'_> {
     fn raise(&self) -> Result {
@@ -105,11 +106,66 @@ impl Window<'_> {
         }
         Ok(())
     }
+    /// WebKit paints into a child. Cut its parent around both the page and the
+    /// controls. Reapplying the same shape would make X expose it again.
+    fn page_shape(&mut self, chat: &Chat, web: &Web) -> Result {
+        let Some(page) = web.shape() else { return Ok(()) };
+        let area = pixels(chat.place, chat.scale);
+        let top = (chat.top() as f32 * chat.scale).round() as i32;
+        if page.w != area.w || page.h != area.h - top {
+            return Ok(());
+        }
+        let mut spans = cut(&page);
+        for r in &mut spans {
+            r.y += top as i16;
+        }
+        if !chat.locked {
+            spans.extend(cut(&chat.paint.canvas));
+        }
+        let bounds = |r: &Rectangle| (r.x, r.y, r.width, r.height);
+        if self
+            .outline
+            .as_ref()
+            .is_none_or(|was| was.iter().map(bounds).ne(spans.iter().map(bounds)))
+        {
+            let c = self.c;
+            // Only the first request replaces the previous shape. A detailed picture can be larger than 256 KB.
+            let (first, rest) = spans.split_at(spans.len().min(28_000));
+            c.shape_rectangles(
+                shape::SO::SET,
+                shape::SK::BOUNDING,
+                ClipOrdering::UNSORTED,
+                self.id,
+                0,
+                0,
+                first,
+            )?;
+            for part in rest.chunks(28_000) {
+                c.shape_rectangles(
+                    shape::SO::UNION,
+                    shape::SK::BOUNDING,
+                    ClipOrdering::UNSORTED,
+                    self.id,
+                    0,
+                    0,
+                    part,
+                )?;
+            }
+            self.outline = Some(spans);
+        }
+        Ok(())
+    }
+
     fn show(&mut self, chat: &mut Chat, origin: (i32, i32), damage: &[Area]) -> Result {
         let (c, id) = (self.c, self.id);
         let area = pixels(chat.place, chat.scale);
         let mut damage = damage.to_vec();
-        let now = Some((area, chat.locked, chat.editing));
+        let now = Some((
+            area,
+            chat.locked,
+            chat.editing,
+            chat.web.as_ref().is_some_and(Web::transparent),
+        ));
         if self.placed != now {
             self.placed = now;
             let place = ConfigureWindowAux::new()
@@ -135,6 +191,7 @@ impl Window<'_> {
                 let at = |n: i32| (n as f32 * chat.scale).round() as i32;
                 // GTK counts in whole scales, which X11 has none of here.
                 let (w, h, edge) = (at(size.0), at(size.1), at(EDGE));
+                self.outline = None;
                 web.place((w, h), Some(at(top)), chat.scale);
                 web.keys(!chat.locked);
                 // The edges stay with the window under it, which is what they resize.
@@ -304,6 +361,7 @@ pub(crate) fn run(chat: &mut Chat) -> Result {
         mapped: false,
         placed: None,
         page,
+        outline: None,
     };
     let mut origin = (0, 0);
     let mut screen = None;
@@ -391,6 +449,9 @@ pub(crate) fn run(chat: &mut Chat) -> Result {
             }
         }
         if let (Some(page), Some(web)) = (page, &chat.web) {
+            if !window.blends && web.transparent() {
+                window.page_shape(chat, web)?;
+            }
             // The window manager doesn't know this window, so it never gives it the keyboard.
             if web.pressed() && !chat.locked {
                 let had = c.get_input_focus()?.reply()?.focus;

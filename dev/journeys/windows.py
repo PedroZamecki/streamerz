@@ -60,6 +60,20 @@ def windows(w):
             lambda: bool(w.entries("Enter the address")))
     assert not w.entries("Unexpected error") and not w.entries("Restart the application")
     w.type("Address", f"http://127.0.0.1:{server.server_port}/")
+    # Use the app's own selection and the private desktop's clipboard. A failed paste leaves an invalid empty field.
+    if w.desk.wayland:
+        w.desk.run("wtype", "-s", "120", "-M", "ctrl", "-k", "a", "-k", "x", "-m", "ctrl")
+    else:
+        w.keys("ctrl+a", "ctrl+x")
+    time.sleep(.2)
+    w.observe("Cut the address", "The field is empty.")
+    if w.desk.wayland:
+        w.desk.run("wtype", "-s", "120", "-M", "ctrl", "-k", "v", "-m", "ctrl")
+    else:
+        w.keys("ctrl+v")
+    time.sleep(.2)
+    w.observe("Paste the address", "The address of the local page is back and the old error is gone.",
+              lambda: not w.entries("Enter the address"))
     w.click("OK", "Chat is saved and its page opens.", lambda: not w.has("Cancel"), seconds=10)
     w.expected += NOBODY_THERE
     def settings():

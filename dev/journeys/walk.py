@@ -12,23 +12,17 @@ import uuid
 from PIL import ImageChops
 
 import harness
-from floating import private_desktop, Pointer, stop, wait
+from floating import private_bus, private_desktop, Pointer, stop, wait
 
 SIZE = (1280, 900)
 # No tray, notification service or accelerated graphics on our isolated desktop.
 HEADLESS = (
     r"\[WARN\] no tray icon \(D-Bus connection error: Failed to connect to address .*?/none.*",
     r"\[WARN\] Toast \(Streamerz: stream setup incomplete\): Failed to connect to address .*?/none.*",
-    r"\[WARN\] stderr: MESA-EGL: warning: (DRI3 error: Could not get DRI3 device|Ensure your X server supports DRI3 to get accelerated rendering)",
+    r"\[WARN\] MESA-EGL: warning: (DRI3 error: Could not get DRI3 device|Ensure your X server supports DRI3 to get accelerated rendering)",
 )
 
 
-# A desktop's bus of its own, with no service to start: nothing of the real desktop answers there.
-BUS = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
- "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-<busconfig><type>session</type><listen>unix:path={path}</listen><auth>EXTERNAL</auth>
-<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
-</busconfig>"""
 BARE_BUS = (
     r"\[WARN\] no tray icon .*",
     r"\[WARN\] Toast \(Streamerz: stream setup incomplete\): .*",
@@ -60,12 +54,7 @@ class Walk:
 
     def bus(self):
         """What a person's desktop has and web pages use. Call it before start()."""
-        path, config = self.home / "bus", self.home / "bus.conf"
-        config.write_text(BUS.format(path=path))
-        daemon = sp.Popen(["dbus-daemon", f"--config-file={config}", "--nofork"], env=self.env)
-        self.stack.callback(stop, daemon)
-        wait(path.exists)
-        self.env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={path}"
+        private_bus(self.stack, self.env)
         self.expected += BARE_BUS
 
     def fail(self, reason):

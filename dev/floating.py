@@ -86,6 +86,24 @@ def display(kind, renderer="pixman", size="960x640"):
             stop(compositor)
 
 
+# A desktop's bus of its own, with no service to start: nothing of the real desktop answers there.
+BUS = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>unix:path={path}</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
+</busconfig>"""
+
+
+def private_bus(stack, env):
+    home = Path(env["HOME"])
+    path, config = home / "bus", home / "bus.conf"
+    config.write_text(BUS.format(path=path))
+    daemon = sp.Popen(["dbus-daemon", f"--config-file={config}", "--nofork"], env=env)
+    stack.callback(stop, daemon)
+    wait(path.exists)
+    env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={path}"
+
+
 def private_desktop(stack, kind, size):
     if kind == "hyprland":
         import importlib.util

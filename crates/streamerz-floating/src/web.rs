@@ -150,6 +150,9 @@ struct Page {
     waits: Cell<u32>,
     retry: Cell<u32>,
     pressed: Cell<bool>,
+    painted: Cell<bool>,
+    pending_shape: Cell<bool>,
+    shape: Cell<Option<Canvas>>,
 }
 impl Page {
     fn load(&self) {
@@ -251,7 +254,20 @@ unsafe extern "C" fn press(_: Any, _: Any, page: Any) -> c_int {
     (*(page as *const Page)).pressed.set(true);
     0
 }
+unsafe extern "C" fn painted(_: Any, _: Any, page: Any) -> c_int {
+    (*(page as *const Page)).painted.set(true);
+    0
+}
+unsafe extern "C" fn shaped(view: Any, result: Any, page: Any) {
+    let state = &*(page as *const Page);
+    state.pending_shape.set(false);
+    state.shape.set(snapshot(view, result, page));
+}
 unsafe extern "C" fn pictured(view: Any, result: Any, page: Any) {
+    let shot = snapshot(view, result, page).as_ref().and_then(crate::paint::encoded);
+    say(json!({"shot": shot}));
+}
+unsafe fn snapshot(view: Any, result: Any, page: Any) -> Option<Canvas> {
     let l = &(*(page as *const Page)).library;
     let surface = (l.webkit_web_view_get_snapshot_finish)(view, result, null_mut());
     let mut shot = None;
@@ -269,11 +285,11 @@ unsafe extern "C" fn pictured(view: Any, result: Any, page: Any) {
             for (y, row) in canvas.px.chunks_exact_mut(w as usize * 4).enumerate() {
                 row.copy_from_slice(std::slice::from_raw_parts(data.add(y * stride), row.len()));
             }
-            shot = crate::paint::encoded(&canvas);
+            shot = Some(canvas);
         }
         (l.cairo_surface_destroy)(surface);
     }
-    say(json!({"shot": shot}));
+    shot
 }
 
 pub struct Web {
@@ -376,6 +392,9 @@ impl Web {
                 waits: Cell::new(0),
                 retry: Cell::new(0),
                 pressed: Cell::new(false),
+                painted: Cell::new(true),
+                pending_shape: Cell::new(false),
+                shape: Cell::new(None),
             }));
             let l = &page.library;
             for (signal, call) in [
@@ -390,6 +409,16 @@ impl Web {
             ] {
                 let data = std::ptr::from_ref(page) as Any;
                 (l.g_signal_connect_data)(view, signal.as_ptr(), call, data, null_mut(), 0);
+            }
+            if backend == c"x11" {
+                (l.g_signal_connect_data)(
+                    view,
+                    c"draw".as_ptr(),
+                    painted as *const c_void,
+                    std::ptr::from_ref(page) as Any,
+                    null_mut(),
+                    0,
+                );
             }
             let context = (l.g_main_context_default)();
             (l.g_main_context_acquire)(context);
@@ -474,6 +503,7 @@ impl Web {
                 (l.gtk_window_resize)(self.window, size.0.max(1), size.1.max(1));
             }
             if let Some(top) = top {
+                self.page.painted.set(true);
                 (l.gtk_window_move)(self.window, 0, top);
             }
             if !std::mem::replace(&mut self.shown, true) {
@@ -562,6 +592,25 @@ impl Web {
             page.load();
         }
         Ok(())
+    }
+
+    pub fn transparent(&self) -> bool {
+        self.had["transparent"] == true
+    }
+
+    /// Only on X11 without a compositor. Ask once per paint, coalescing any
+    /// changes while the engine is answering. No snapshots while the page is still.
+    pub fn shape(&self) -> Option<Canvas> {
+        let page = self.page;
+        if !page.pending_shape.get() && page.painted.take() {
+            page.pending_shape.set(true);
+            // SAFETY: like shot, but only the local X11 window receives this answer.
+            unsafe {
+                let data = std::ptr::from_ref(page) as Any;
+                (page.library.webkit_web_view_get_snapshot)(page.view, 0, 2, null_mut(), shaped, data);
+            }
+        }
+        page.shape.take()
     }
 
     /// Answers with the page as it is now, once WebKit has it.

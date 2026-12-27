@@ -15,7 +15,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.append(str(HERE))
-from floating import Pointer, Surface, private_desktop, wait
+from floating import Pointer, Surface, private_bus, private_desktop, wait
 from floating_pages import CHATS, HIGH, MEDIA, WIDE, judge
 
 SIZE = (960, 640)
@@ -27,7 +27,7 @@ width:80px;height:60px;background:#00f}
 #theme{position:fixed;top:15px;left:300px;width:40px;height:24px;background:red}
 @media(prefers-color-scheme:dark){#theme{background:lime}}
 #custom{position:fixed;top:95px;left:300px;width:40px;height:24px;background:red}
-</style><div class="chat-input"></div><div id=theme></div><div id=custom></div><div id=a></div><input id=b><div id=c></div><script>
+</style><div class="chat-input"></div><div id=theme></div><div id=custom class="chat-line__message"></div><div id=a></div><input id=b><div id=c></div><script>
 setTimeout(()=>{const late=document.createElement("div");late.style="position:fixed;inset:0;background:white;z-index:-1";
 document.body.appendChild(late)},80);
 if(window.AudioContext)new AudioContext();
@@ -73,7 +73,9 @@ STILL = MOVING.replace("animation", "no")
 
 
 def desktop(stack, kind):
-    return private_desktop(stack, kind, SIZE)[:3]
+    env, size, scale, _ = private_desktop(stack, kind, SIZE)
+    private_bus(stack, env)
+    return env, size, scale
 
 
 def costs(args, kind, state, body):
@@ -95,6 +97,8 @@ def run(args, kind):
     with ExitStack() as stack:
         env, size, scale = desktop(stack, kind)
         desk = Pointer(kind, env, stack, size, scale)
+        if kind == "x11":
+            desk.run("xsetroot", "-solid", "#29465b")  # Transparent black is black on an uncomposited desktop.
         if kind == "composite":
             desk.composite()
         page = Path(env["HOME"]) / "page.html"
@@ -106,7 +110,7 @@ def run(args, kind):
         stack.callback(app.close)
         settings = dict(content="web", locked=False, x=100, y=80, width=400, height=300)
         web = dict(url=page.as_uri(), zoom=100, transparent=True, muted=True,
-                   onlyMessages=True, chat="twitch", css="#custom{background:lime!important}")
+                   onlyMessages=True, chat="twitch", css="#custom{background:lime}")
 
         def send(**changes):
             settings.update(changes)
@@ -167,7 +171,7 @@ def run(args, kind):
         send(y=80)
         time.sleep(6)  # The scroll bar fades away first.
         log = (out / "app.log").read_text(errors="replace")
-        assert "CRITICAL" not in log and "autoaudiosink not found" not in log, log
+        assert not any(word in log for word in ("CRITICAL", "autoaudiosink not found", "session D-Bus", "dbus-launch")), log
         assert measure(args, kind, app, "still") < .5, "a still page costs something"
 
 
@@ -176,7 +180,10 @@ def chats(args, kind):
     size = (960, 640)
     with ExitStack() as stack:
         env, size, scale, _ = private_desktop(stack, kind, size)
+        private_bus(stack, env)
         desk = Pointer(kind, env, stack, size, scale)
+        if kind == "x11":
+            desk.run("xsetroot", "-solid", "#29465b")  # Transparent black is black on an uncomposited desktop.
         if kind == "composite":
             desk.composite()
         out = args.out / kind
@@ -247,15 +254,17 @@ def chats(args, kind):
         time.sleep(1.2)
         before = desk.look()
         before.save(out / "preview.png")
-        desk.hand("to", 100, 300)
+        card = CHATS["kick"][1]
+        # Go to the visible card. On X11 without a compositor a clear pixel is a hole through the window.
+        near = lambda c: all(abs(a - b) <= 2 for a, b in zip(c, card))
+        card_y = lambda image, x: next((y for y in range(0, 220) if near(image.getpixel((x, y)))), None)
+        y = card_y(before, 40)
+        assert y is not None, "the preview is missing"
+        desk.hand("to", 40, y + 4)
         time.sleep(1)
         after = desk.look()
         after.save(out / "preview-dodged.png")
-        card = CHATS["kick"][1]
-        # The preview has a veil that feels the mouse: too thin to see, and still a step darker.
-        near = lambda c: all(abs(a - b) <= 2 for a, b in zip(c, card))
-        shown = lambda image, x: any(near(image.getpixel((x, y))) for y in range(0, 220))
-        if not shown(before, 40) or shown(after, 40) or not shown(after, size[0] - 40):
+        if card_y(after, 40) is not None or card_y(after, size[0] - 40) is None:
             bad.append("the preview does not dodge the mouse")
         said = (out / "chats.log").read_text(errors="replace")
         bad += [line for line in said.splitlines() if "CRITICAL" in line or "GStreamer" in line]

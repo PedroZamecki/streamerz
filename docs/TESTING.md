@@ -344,10 +344,10 @@ They never send input to the current desktop. Build with `cargo build --profile 
 
 ### Windows check
 
-`dev/windows-floating-bundle.sh` builds the test program here and makes `target/windows-floating`, a folder with everything the
-check needs. Take it to Windows 10 version 2004 or later with Python 3 and, on a clear main screen, run in it:
+`dev/windows-floating-bundle.sh` builds both test programs here and makes `target/windows-floating`, a folder with everything the
+check needs. Take it to Windows 10 version 2004 or later with Python 3.10 or newer and WebView2. On a clear main screen, run in it:
 
-    python -X utf8 windows-floating.py floating.exe --out pictures
+    python -X utf8 windows-floating.py floating.exe --app Streamerz.exe --out pictures
 
 Leave the mouse and keyboard alone until it says Done, in about three minutes. It opens a white window, clicks only on that and
 on the window under test, and says each step that passed: see-through, focus, clicks, fades, floods, a moving emote,
@@ -356,7 +356,8 @@ page: see-through, dark, a click, typing, the wheel, locked, and its processes e
 of Twitch, YouTube and Kick are, one with sound, and the preview that keeps clear of the form. It says how many points each
 window trails the mouse, next to the best any window can do, and what each costs. At last Streamerz itself, with settings in
 a temporary folder and without the mouse: a window called Chat, a second one, a wrong address and every other mistake, the
-form with its preview, and Quit. `--only chat`, `web`, `chats` or `app` does one part. `pictures/result.txt` has all it said.
+form with its preview, and recovery after an offline start. PowerShell stops the test page's renderer and browser
+in turn and checks that the app reloads the page each time. Finally, Quit with that page still open. `--only chat`, `web`, `chats` or `app` does one part. `pictures/result.txt` has all it said.
 
 For the hardware check use a disposable profile. Set the two displays to different scales
 (for example 100% and 150%), with one attached to each GPU if available. Choose each display
