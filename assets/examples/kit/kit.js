@@ -150,6 +150,7 @@ function hero(theme) {
     const left = Math.max(0, start + (streamerz.settings.minutes ?? 5) * 60000 - Date.now());
     const sec = Math.ceil(left / 1000);
     at.left?.(left / ((streamerz.settings.minutes ?? 5) * 60000 || 1));
+    at.clock.classList.toggle("done", !sec);
     at.clock.textContent = sec ? two(Math.floor(sec / 60)) + ":" + two(sec % 60) : say("now");
     if (sec) timer = setTimeout(tick, left % 1000 || 1000);
   }

@@ -18,7 +18,7 @@ main {
 .album { position:absolute; width:1620px; height:884px; left:50%; top:50%; translate:-50% -50%; transform:rotate(-4deg) }
 .vinyl { position:absolute; right:0; top:10px; width:864px; aspect-ratio:1; border-radius:50%; border:6px solid #101011; box-shadow:4px 24px 26px #16080088;
   background:repeating-radial-gradient(#fff1 0 1px,transparent 2px 4px),repeating-radial-gradient(#0000 0 64px,#0006 65px 70px),repeating-conic-gradient(from 16deg,#121114 0deg,#29252c 28deg,#6b6963 48deg,#2d2d31 54deg,#151419 73deg,#111013 110deg,#494842 128deg,#121114 154deg 180deg) }
-.vinyl i { position:absolute; inset:31%; border-radius:50%; box-shadow:0 0 0 14px #18171a; animation:spin 6s linear infinite;
+.vinyl i { position:absolute; inset:31%; border-radius:50%; box-shadow:0 0 0 14px #18171a; animation:spin 6s steps(120) infinite;
   background:radial-gradient(circle,#141316 0 3%,transparent 3.5% 60%,#20141870 61%,transparent 62%),linear-gradient(transparent 41%,var(--paper) 41% 58%,transparent 58%),conic-gradient(var(--main) 25%,var(--second) 25% 75%,var(--main) 75%) }
 @keyframes spin { to { transform:rotate(1turn) } }
 .sleeve { position:absolute; width:884px; height:884px; top:0; left:0; background:var(--grain),var(--paper); box-shadow:var(--shadow); padding:40px 52px; overflow:hidden }
@@ -36,7 +36,7 @@ main {
 .tape::after { content:""; position:absolute; bottom:0; left:14%; width:72%; height:22%; background:radial-gradient(circle at 18% 66%,#0d0c0b 12px,transparent 13px),radial-gradient(circle at 82% 66%,#0d0c0b 12px,transparent 13px),#302e29; clip-path:polygon(6% 0,94% 0,100% 100%,0 100%) }
 .tape time { display:block; margin:24px; text-align:center; font:bold 72px/1.2 var(--text); letter-spacing:-.05em }
 .tape > div { position:absolute; left:18%; top:40%; width:64%; padding:7px; display:flex; justify-content:space-between; border-radius:50px; background:linear-gradient(90deg,#131211 42%,#635547 42% 60%,#131211 60%) }
-.tape i { width:58px; height:58px; border-radius:50%; background:radial-gradient(#111 33%,transparent 35% 55%,#eee1c7 56%),repeating-conic-gradient(#eee1c7 0 30deg,#111 30deg 60deg); animation:spin 2s linear infinite }
+.tape i { width:58px; height:58px; border-radius:50%; background:radial-gradient(#111 33%,transparent 35% 55%,#eee1c7 56%),repeating-conic-gradient(#eee1c7 0 30deg,#111 30deg 60deg); animation:spin 2s steps(40) infinite }
 section { outline:18px solid var(--paper); box-shadow:0 0 0 24px var(--ink),var(--shadow) }
 section .vinyl { top:-64px; right:-56px; width:126px }
 section.corner .vinyl { width:86px; top:-47px; right:-42px }
@@ -59,3 +59,4 @@ body[data-page="alerts"] .vinyl { width:232px; right:656px; top:48px; animation:
 .vertical .arrival { right:46px; width:818px }
 .vertical body[data-page="alerts"] .vinyl { right:806px; top:80px }
 .vertical section .vinyl { right:-32px }
+.tape time.done { font:54px/1.55 var(--hand) }
