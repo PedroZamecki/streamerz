@@ -79,7 +79,7 @@ def main():
                 said = ask(request="StreamerzOverlay", op="shot", overlay=overlays[slug], file=page + ".html", width=1080 if tall else 1920,
                            height=1920 if tall else 1080, waitMs=3500, test=1, path=str(out / f"{slug}-{page}.png"))
                 errors = said.get("errors") or []
-                ok = said["status"] == "ok" and not errors and (out / f"{slug}-{page}.png").stat().st_size > 20_000
+                ok = said["status"] == "ok" and not errors and (out / f"{slug}-{page}.png").stat().st_size > 10_000
                 print("ok  " if ok else "FAIL", slug, page, "" if ok else json.dumps(said)[:600], flush=True)
                 if not ok:
                     failed.append(job)

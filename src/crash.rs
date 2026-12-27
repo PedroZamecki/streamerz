@@ -167,8 +167,7 @@ pub fn start() {
             &tail("stderr.log", 20),
             &context,
         ));
-        let stamp = crate::fmt::date(&crate::fmt::now(), "yyyyMMdd-HHmmss");
-        let _ = std::fs::write(dir.join(format!("crash-{stamp}.txt")), body);
+        let _ = std::fs::write(unique_crash_path(&dir, "crash-"), body);
         keep(&dir, "crash-", ".txt", KEEP_CRASHES);
     }
     // A fault writes its last words there (`comeback.rs`): they are of the last run only.
@@ -496,8 +495,7 @@ fn report(info: &std::panic::PanicHookInfo<'_>) {
     let body = text(info, &log);
     let dir = dir();
     let _ = std::fs::create_dir_all(&dir);
-    let stamp = crate::fmt::date(&crate::fmt::now(), "yyyyMMdd-HHmmss");
-    let _ = std::fs::write(dir.join(format!("crash-{stamp}.txt")), body);
+    let _ = std::fs::write(unique_crash_path(&dir, "crash-"), body);
     // This report says it; the next start needn't make another from the marker.
     let _ = std::fs::remove_file(dir.join("running"));
     keep(&dir, "crash-", ".txt", KEEP_CRASHES);

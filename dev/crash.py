@@ -93,6 +93,8 @@ def work():
                 print(f"{name}: back and connected to OBS after {time.monotonic() - began:.1f} s", flush=True)
             reports = list(Path(folder).glob("**/logs/crash-*.txt"))
             print(f"{len(reports)} crash reports", flush=True)
+            if len(reports) != 3:
+                raise RuntimeError(f"FAILED: 3 crashes, {len(reports)} reports")
             # Not a fault: one that is only sent, and nobody watches for, doesn't end the program.
             os.kill(pid, signal.SIGABRT)
             until("the last one ends", lambda: running(binary)[0] is None)
