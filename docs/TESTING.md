@@ -289,7 +289,6 @@ request, and the next version starts this section again.
 | `dev/crash.py` on the release build | Back with OBS within 0.4 s after each crash, stays closed after the fourth |
 | Windows 11 laptop: unit tests, scenarios, `dev/ui-smoke.py` in both languages | Passed, 194 of 194 scenarios |
 | Windows 11 laptop: `dev/windows-crash.py`, `dev/windows-stream.py`, `dev/windows-cost.py` | Back in 0.4 s; the Stream page costs the same |
-| Not run yet | `--release` packaging, live accounts, signing, GitHub-only checks |
 
 ### 1.17.0, the floating chat
 
@@ -587,7 +586,6 @@ The same on Windows 11 with a Ryzen 5 5500U, Radeon graphics and a private OBS 3
 | `hidden.py`, before and after in turns | The same: 6.6 MB alone, 13.5 to 16 MB with OBS (the swap was full), 6.6 MB with Kick alone, 0.00% idle |
 | `busy.py`, before and after | The same: a start in 14 ms, 22 us a message |
 | At `6e8ceb08`: `check.py --fast --windows`, `ui-smoke.py` | 16 steps, 2,401 tests; passed |
-| Not run yet | `--release` packaging, live accounts, signing, GitHub-only checks |
 
 The same code on Windows 11 with a Ryzen 5 5500U, at `97d44b9a`:
 
@@ -597,7 +595,23 @@ The same code on Windows 11 with a Ryzen 5 5500U, at `97d44b9a`:
 | `face-page.py` and `ui-smoke.py`, each in both languages | Passed, looked at. Found a setup step of TikTok that named a button that isn't there, and decimals with a point in Portuguese: both fixed after it |
 | `windows-floating.py --only app` | All ten passed |
 | Both again at `6e8ceb08`: unit tests, `face-page.py` in Portuguese, `ui-smoke.py` | 2,056 and 303 passed; passed, and both fixes seen |
-| Not run | The rest of `windows-floating.py`, which needs the mouse: a prompt of the Windows firewall covers the screen |
+| The whole `windows-floating.py`, once the firewall's prompt was closed | All passed but "a page with sound", twice: Chromium never answers `play()` for a sound with no source, so the test page could not turn green. The page is fixed |
+
+### The mannequin in the previews (1.17.0, 744d45f2)
+
+| Command | Result |
+|---|---|
+| streamerz-obs: `ctest`, the Python tests | 19 of 19, 10 of 10 |
+| All 43 previews, and heads turned, tilted and with each expression | Looked at. The rooms, the paint and the hats sit on the mannequin |
+| `check.py --fast --windows` | 16 steps passed |
+| `face-page.py`, `test-face-module.py --try-on`, the journey `make`, `ui-smoke.py` | Passed, looked at |
+| `floating-web.py --only chats` on Hyprland, Sway, Sway at 150%, X11 with and without a compositor | Passed with the new test page |
+| Windows 11 with a Ryzen 5 5500U: the add-on's tests, the 43 previews, `face-page.py` | All passed, looked at: the same pictures as on Linux |
+| Windows: `windows-floating.py` | Found the preview of a page opening on the wrong side: 3 of 3 failed. With `60c4ba12`: 3 of 3 passed, then the whole script |
+| At `60c4ba12`: `check.py --fast --windows`, the floating window's tests, `floating-web.py --only chats` on the five desktops above, `ui-smoke.py --locale pt_BR` | 16 steps, 22 tests, all passed |
+| The published OBS add-ons 1.2.0, from the release build in an empty home folder | Found, asked for in the window, downloaded and installed, both the module and the face filters. The files match the published checksums |
+| Release packaging at `6e8ceb08`: 196 scenarios, `crash.py`, the .deb, .rpm, Arch package, Flatpak and plain program | Passed, opened and looked at |
+| Not run | The AppImage (its tool wants a third download), signing, live accounts, GitHub-only checks |
 
 ## Desktop journeys, 2026-12-26
 
