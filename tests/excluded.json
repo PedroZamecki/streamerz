@@ -31,7 +31,7 @@
     {"codes": "17004", "why": "Stream Deck Info: Streamer.bot 1.0.7 never fired it with its current plugin (bot.streamer.streamdeck), which sends no device information (checked)"}
   ],
   "subActions": [
-    {"codes": "99770-99773", "test": "core::face_tests::tests::the_steps_of_an_action_put_looks_on_and_off", "why": "They ask the add-on, whose answers change with what is on: a stand-in that keeps it is in the unit test"},
+    {"codes": "99770-99773, 99794, 99795", "test": "core::face_tests::tests::the_steps_of_an_action_put_looks_on_and_off", "why": "They ask the add-on, whose answers change with what is on: a stand-in that keeps it is in the unit test"},
     {"codes": "99910-99932", "test": "pear::mock::tests::every_step_reaches_pear_desktop_and_every_trigger_fires", "why": "Pear Desktop needs its API Server: every step runs against a fake one (HTTP and WebSocket)"}
   ],
   "todo": {

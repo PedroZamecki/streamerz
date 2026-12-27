@@ -274,6 +274,13 @@ async fn settle(engine: Rc<Engine>, key: Camera) {
         if on.events != events {
             return;
         }
+        if !on.told {
+            match ask(&engine, &*port, &key, json!({"op": "status"})).await {
+                Ok(_) => {}
+                Err(Refused::Missing) => return,
+                Err(_) => continue,
+            }
+        }
         // Never remove a filter here. OBS or another client may have added layers.
         let request = json!({"op": "add", "layers": [], "events": events});
         match ask(&engine, &*port, &key, request).await {
@@ -1076,24 +1083,10 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
         }
         _ => {}
     }
-    let (port, key) = camera(engine, req).await?;
-    if matches!(op, "next" | "add" | "set") && state(|s| s.connection != key.0) {
-        look_around(engine, &key.0).await?;
-    }
-    let action = matches!(op, "measure" | "keep_rate" | "catch_up");
-    let chosen = ["microphone", "smoothing", "sway", "maxDelayMs", "fixCamera"];
-    if action || chosen.iter().any(|field| !req[*field].is_null()) {
-        if state(|s| s.connection != key.0) {
-            look_around(engine, &key.0).await?;
-        }
-        if !state(|s| s.supports_timing) {
-            return Err(tr("face.timing.update").into());
-        }
-    }
-    if action {
-        return timing::action(engine, &*port, &key, op).await;
-    }
-    let now = |on: &Value| -> Vec<Value> { on["layers"].as_array().cloned().unwrap_or_default() };
+    let asked = match op {
+        "set" | "add" => layers(req)?,
+        _ => Vec::new(),
+    };
     let faces = match &req["faces"] {
         Value::Null => None,
         faces => Some(
@@ -1112,6 +1105,24 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
                 .ok_or(tr("face.quality.which"))?,
         ),
     };
+    let (port, key) = camera(engine, req).await?;
+    if matches!(op, "next" | "add" | "set") && state(|s| s.connection != key.0) {
+        look_around(engine, &key.0).await?;
+    }
+    let action = matches!(op, "measure" | "keep_rate" | "catch_up");
+    let chosen = ["microphone", "smoothing", "sway", "maxDelayMs", "fixCamera"];
+    if action || chosen.iter().any(|field| !req[*field].is_null()) {
+        if state(|s| s.connection != key.0) {
+            look_around(engine, &key.0).await?;
+        }
+        if !state(|s| s.supports_timing) {
+            return Err(tr("face.timing.update").into());
+        }
+    }
+    if action {
+        return timing::action(engine, &*port, &key, op).await;
+    }
+    let now = |on: &Value| -> Vec<Value> { on["layers"].as_array().cloned().unwrap_or_default() };
     let timed = matches!(op, "status" | "set" | "add") && timing::update(engine, &*port, &key, req).await?;
     if let Some(on) = req["fixCamera"].as_bool() {
         if !timing::fix(engine, &*port, &key, on).await? {
@@ -1132,14 +1143,14 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
         // Told at once to a camera that has something on. Another hears it with its next look.
         "status" if timed && state(|state| state.on.contains_key(&key)) => json!({"op": "add", "layers": []}),
         "status" => json!({"op": "status"}),
-        "set" => json!({"op": "set", "layers": layers(req)?}),
-        "add" if state(|s| s.standalone) => json!({"op":"add","layers":layers(req)?,"replaceGroup":true}),
+        "set" => json!({"op": "set", "layers": asked}),
+        "add" if state(|s| s.standalone) => json!({"op":"add","layers":asked,"replaceGroup":true}),
         "next" if state(|s| s.standalone) => json!({"op":"next","group":req["group"].as_str().unwrap_or_default()}),
         // Compatibility with an older module still loaded until OBS restarts.
         "add" | "next" => {
             let on = now(&ask(engine, &*port, &key, json!({"op": "status"})).await?);
             let new = if op == "add" {
-                layers(req)?
+                asked
             } else {
                 vec![layer(&json!({"look": following(&on, req)?}))?]
             };
