@@ -588,6 +588,15 @@ The same on Windows 11 with a Ryzen 5 5500U, Radeon graphics and a private OBS 3
 | `busy.py`, before and after | The same: a start in 14 ms, 22 us a message |
 | Not run yet | `--release` packaging, live accounts, signing, GitHub-only checks |
 
+The same code on Windows 11 with a Ryzen 5 5500U, at `97d44b9a`:
+
+| Command | Result |
+|---|---|
+| Unit tests, workspace and window | 2,055 and 303 passed, 19 ignored |
+| `face-page.py` and `ui-smoke.py`, each in both languages | Passed, looked at. Found a setup step of TikTok that named a button that isn't there, and decimals with a point in Portuguese: both fixed after it |
+| `windows-floating.py --only app` | All ten passed |
+| Not run | The rest of `windows-floating.py`, which needs the mouse: a prompt of the Windows firewall covers the screen |
+
 ## Desktop journeys, 2026-12-26
 
 Run `cargo build --profile fast --features dev-ui` and
