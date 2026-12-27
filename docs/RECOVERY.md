@@ -126,6 +126,7 @@ happens twice?
 | Streamerz | it crashes, or a driver or library faults inside it | starts itself again at once and says so, hidden if its window was; after 3 crashes in 10 minutes it stays closed |
 | Updates | a download fails, a new version doesn't start | the old version stays and it is tried later |
 | Relay (`streamerz-relay`) | it crashes, or one request does | started again by the system without a limit; events are on disk and one bad request doesn't stop the rest |
+| D-Bus (tray, shortcuts, notifications, keyring) | a message with a header field or a flag newer than Streamerz | what isn't known is ignored and the connection goes on (`patches/zbus`) |
 
 ### Ask AI
 

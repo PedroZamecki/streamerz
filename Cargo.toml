@@ -189,6 +189,10 @@ gpui-pre-wgpu = { path = "patches/gpui-pre-wgpu" }
 # A JSON object hashes its keys with foldhash (random per process), as the crate itself does without std:
 # SipHash was a fifth of a busy chat's CPU.
 serde_json = { path = "patches/serde_json" }
+# One message with a header field or a flag newer than the crate cut the program off from D-Bus: the tray icon, the
+# shortcuts and the keyring (RUSTSEC-2026-0724). The fix is only in zbus 6, and what draws the window and the tray still
+# needs 5: here it is in 5.19. Drop it once they move to 6.9 or newer.
+zbus = { path = "patches/zbus" }
 
 
 [workspace]

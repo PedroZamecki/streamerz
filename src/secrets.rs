@@ -693,4 +693,45 @@ mod tests {
         ));
         assert!(!is_transient("keyring unlock dismissed"));
     }
+
+    /// A header field or a flag that `zbus` doesn't know is ignored: an error would end the connection to the
+    /// bus, and with it the keyring, the tray icon and the shortcuts (RUSTSEC-2026-0724, patches/zbus).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_newer_message_does_not_cut_the_bus_off() {
+        use zbus::zvariant::{serialized, Endian};
+        let received = |flags: u8, extra: &[u8]| {
+            let mut fields = vec![1, 1, b'o', 0, 1, 0, 0, 0, b'/', 0, 0, 0, 0, 0, 0, 0];
+            fields.extend(extra);
+            fields.resize(fields.len().next_multiple_of(8), 0);
+            fields.extend([3, 1, b's', 0, 4, 0, 0, 0, b'P', b'i', b'n', b'g', 0]);
+            let mut bytes = vec![b'l', 1, flags, 1, 0, 0, 0, 0, 7, 0, 0, 0];
+            bytes.extend(u32::try_from(fields.len()).unwrap().to_le_bytes());
+            bytes.extend(fields);
+            bytes.resize(bytes.len().next_multiple_of(8), 0);
+            let context = serialized::Context::new_dbus(Endian::Little, 0);
+            // SAFETY: every byte is written above; an invalid one is an error, which is what is tested.
+            unsafe { zbus::Message::from_bytes(serialized::Data::new(bytes, context)) }
+        };
+        let unknown: [&[u8]; 4] = [
+            &[10, 1, b'u', 0, 5, 0, 0, 0],
+            &[200, 1, b's', 0, 1, 0, 0, 0, b'x', 0],
+            &[255, 2, b'a', b's', 0, 0, 0, 0, 0, 0, 0, 0],
+            &[],
+        ];
+        for extra in unknown {
+            for flags in [0, 1, 0x80, 0xff] {
+                let message = received(flags, extra).unwrap_or_else(|why| panic!("{extra:?}, {flags}: {why}"));
+                let header = message.header();
+                assert_eq!(header.member().unwrap().as_str(), "Ping");
+                assert_eq!(header.path().unwrap().as_str(), "/");
+                let quiet = header.primary().flags().contains(zbus::message::Flags::NoReplyExpected);
+                assert_eq!(quiet, flags & 1 == 1);
+            }
+        }
+        assert!(
+            received(0, &[0, 1, b'u', 0, 5, 0, 0, 0]).is_err(),
+            "0 is never the code of a field"
+        );
+    }
 }
