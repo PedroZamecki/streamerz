@@ -210,7 +210,32 @@ fn command(name: &str, alias: &str, response: &str, cooldown: u64) -> Made {
     }
 }
 
+fn effect_command(title: &'static str, alias: &str, effect: &str) -> Made {
+    let mut made = command(crate::i18n::tr(title), alias, "", 15);
+    let mut play = action(
+        crate::i18n::tr(title),
+        &[401],
+        vec![with(
+            new_sub(99794),
+            json!({"effect":effect,"size":"100","speed":"100"}),
+        )],
+    );
+    play.triggers[0].insert("commandId".into(), made.commands[0]["id"].clone());
+    made.actions.push(play);
+    made
+}
+
 pub const TEMPLATES: &[Template] = &[
+    Template {
+        name: "automation.template_bonk",
+        about: "automation.template_bonk_about",
+        make: || effect_command("automation.template_bonk", "!bonk", "bonk"),
+    },
+    Template {
+        name: "automation.template_duck",
+        about: "automation.template_duck_about",
+        make: || effect_command("automation.template_duck", "!duck", "duck"),
+    },
     Template {
         name: "automation.template_gifts",
         about: "automation.template_gifts_about",

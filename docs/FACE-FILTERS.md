@@ -112,3 +112,10 @@ No picture came late. **Measure** on the page shows what it takes on your comput
 | A look slips when you move fast | Choose **Automatic** or **Always exact**, and leave the longest delay in **Advanced** at 50 ms or more. |
 | Your lips and your voice don't match | **Advanced** says which microphone waits with the camera. |
 | The camera is slow or late | **Camera speed**, Check. See above. |
+
+## One-shot effects
+
+Choose BONK, Duck, Pie, Abduct or Tomato in the OBS filter, or bind their hotkeys in OBS.
+Play Face Effect (99794) picks a camera and effect. Size is 10 to 300 percent and speed is 25 to 400 percent.
+Stop Face Effect (99795) ends the effect on that camera. Use the BONK or duck chat template to get started.
+To make your own effect, see [Make a one-shot effect](FACE-LOOKS.md#make-a-one-shot-effect).

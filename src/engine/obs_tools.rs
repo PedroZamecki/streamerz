@@ -94,6 +94,12 @@ impl Engine {
     pub(super) async fn obs_tool(self: &Rc<Self>, ctx: &mut Ctx, o: &Obj, kind: u64) -> Result<(), String> {
         let text = |ctx: &Ctx, key: &str| self.expand(ctx, s(o, key)).trim().to_string();
         match kind {
+            99794 | 99795 => {
+                let op = if kind == 99794 { "play" } else { "stop" };
+                let req = json!({"op":op,"connectionId":s(o,"connectionId"),"camera":text(ctx,"sourceName"),
+                    "effect":text(ctx,"effect"),"size":text(ctx,"size"),"speed":text(ctx,"speed")});
+                crate::core::face::request(self, &req).await?;
+            }
             99770..=99773 => {
                 let op = match kind {
                     99770 if o.get("alone") == Some(&json!(true)) => "set",

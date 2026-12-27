@@ -545,6 +545,8 @@ pub const SUB_ACTIONS: &[(u32, &str)] = &[
     (99771, "ObsRemoveFaceFilter"),
     (99772, "ObsNextFaceFilter"),
     (99773, "ObsShowFaceFilterFor"),
+    (99794, "ObsPlayFaceEffect"),
+    (99795, "ObsStopFaceEffect"),
     (99780, "TextRegexMatch"),
     (99781, "TextRegexReplace"),
     (99782, "TextTransform"),
@@ -3176,6 +3178,18 @@ pub const SUB_ACTION_INFO: &[(u32, &str, &str, &[&str])] = &[
             "opacity",
             "color",
         ],
+    ),
+    (
+        99794,
+        "Play Face Effect",
+        "OBS Studio/Face Filters",
+        &["connectionId", "sourceName", "effect", "size", "speed"],
+    ),
+    (
+        99795,
+        "Stop Face Effect",
+        "OBS Studio/Face Filters",
+        &["connectionId", "sourceName"],
     ),
     (
         99780,
