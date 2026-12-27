@@ -230,7 +230,7 @@ static STDERR_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32:
 /// protocol error) still leaves its last words for the next start's report.
 #[cfg(unix)]
 fn capture_stderr(dir: &Path) {
-    use std::io::{BufRead, BufReader};
+    use std::io::BufReader;
     use std::os::fd::FromRawFd;
     extern "C" {
         fn pipe(fds: *mut i32) -> i32;
@@ -262,21 +262,46 @@ fn capture_stderr(dir: &Path) {
         .name("stderr".into())
         .stack_size(64 * 1024)
         .spawn(move || {
-            for line in BufReader::new(read).lines().map_while(Result::ok) {
+            for line in stderr_lines(BufReader::new(read)) {
                 let _ = writeln!(file, "{}", crate::error::redact(&line));
                 if !line.trim().is_empty() {
-                    crate::log(
-                        stderr_level(&line),
-                        format!("{}: {}", stderr_source(&line), line.trim_end()),
-                    );
+                    crate::log(stderr_level(&line), stderr_message(line.trim_end()));
                 }
             }
         });
 }
 
+/// A tool can write in the system encoding. One bad byte must not close the pipe for everyone.
+#[cfg(any(unix, test))]
+fn stderr_lines(input: impl std::io::BufRead) -> impl Iterator<Item = String> {
+    input
+        .split(b'\n')
+        .map_while(Result::ok)
+        .map(|line| String::from_utf8(line).unwrap_or_else(|bad| String::from_utf8_lossy(bad.as_bytes()).into_owned()))
+}
+
 /// The inherited descriptor mixes native libraries and programs opened from the
 /// desktop. GLib puts the process name before the PID. Keep unidentified output
 /// verbatim too. Streamerz failures have their own log, panic and exit paths.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn stderr_message(line: &str) -> String {
+    // Mesa and similar libraries already identify themselves before the severity.
+    if let Some((name, message)) = line.split_once(": ") {
+        if !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && message
+                .split_once(':')
+                .is_some_and(|(level, _)| matches!(level, "info" | "warning" | "error" | "fatal" | "debug"))
+        {
+            return line.to_owned();
+        }
+    }
+    let source = stderr_source(line);
+    format!("{source}: {line}")
+}
+
 #[cfg_attr(not(unix), allow(dead_code))]
 fn stderr_source(line: &str) -> &str {
     let prefix = line.trim_start_matches(['*', ' ']);
@@ -291,9 +316,8 @@ fn stderr_source(line: &str) -> &str {
 #[cfg_attr(not(unix), allow(dead_code))]
 fn stderr_level(line: &str) -> crate::Level {
     let lower = line.to_ascii_lowercase();
-    if lower.starts_with("thread '") && lower.contains(" panicked at ") {
-        crate::Level::Error
-    } else if lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+    // A Rust child can panic too. Our own panic hook records the fatal error separately.
+    if lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
         matches!(
             word,
             "error" | "fatal" | "critical" | "warning" | "warn" | "failed" | "panic" | "panicked"
@@ -900,6 +924,12 @@ mod tests {
     }
 
     #[test]
+    fn malformed_stderr_does_not_lose_the_next_line() {
+        let lines: Vec<_> = stderr_lines(&b"one\xff\ntwo\n"[..]).collect();
+        assert_eq!(lines, ["one\u{fffd}", "two"]);
+    }
+
+    #[test]
     fn stderr_lines_get_a_level() {
         use crate::Level;
         assert_eq!(
@@ -911,7 +941,10 @@ mod tests {
             stderr_source("** (WebKitWebProcess:2): WARNING **: stopped"),
             "WebKitWebProcess"
         );
-        assert_eq!(stderr_level("thread 'worker' panicked at src/main.rs:42"), Level::Error);
+        assert_eq!(stderr_level("thread 'worker' panicked at src/main.rs:42"), Level::Warn);
+        let mesa = "MESA-EGL: warning: DRI3 error";
+        assert_eq!(stderr_message(mesa), mesa);
+        assert_eq!(stderr_message("a diagnostic"), "stderr: a diagnostic");
         assert_eq!(stderr_level("tool: fatal error"), Level::Warn);
         assert_eq!(stderr_level("an errorless run"), Level::Info);
         assert_eq!(
