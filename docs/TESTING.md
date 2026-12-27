@@ -239,6 +239,7 @@ module otherwise. "Display" needs a hidden X display.
 | `face-page.py` | The Face filters page beside a stand-in OBS: looks on and off, their options, OBS closing and coming back | Display, `dev-ui` build; or Windows |
 | `looks.py` | Pictures of the full-canvas looks as this computer's own browser draws them | A browser; Linux or Windows |
 | `test-face-module.py` | The face filters end to end: Streamerz, a private OBS and the real add-on on a camera with a drawn head, and OBS crashing in the middle | OBS, a streamerz-obs test build |
+| `face-sync.py` | Whether the voice stays with the lips under a face filter: a private OBS records a head that speaks, and the recording is measured. `--shake` changes the filter hundreds of times | OBS, ffmpeg, PipeWire, sway or Xvfb, a streamerz-obs test build; or Windows with a copy of OBS |
 | `stream-cost.py` | What the Stream page costs beside a live OBS | Real graphics card, OBS |
 | `test-lighter.py` | Overlay pages made into films and put back, and what OBS saves | OBS |
 | `test-obs-module.py` | The OBS module inside a private OBS | Display, OBS |
@@ -546,6 +547,20 @@ Again on that computer at `dfc3a325`: `cargo build --release --locked` with `STR
 OBS, 0.00%); `looks.py` 28 of 28, looked at. On Linux at the same commit, `check.py --fast --windows`: 16 steps passed.
 
 Not run on Windows yet: the floating windows of this code. They need the real mouse on a clear screen.
+
+### The voice with the lips (1.17.0), on Linux with an i7-1355U and Iris Xe
+
+A whole OBS of its own recorded a drawn head that opens its mouth at each second, with a beep in the microphone, while
+Streamerz put a look on and off. The recording says when each is seen and heard. The add-on at `cb2bfbc`:
+
+| `dev/face-sync.py` | Camera held back | The voice waited | The voice from the lips |
+|---|---|---|---|
+| Tracking on the graphics card: OBS 30 and 60, camera 30 and 24 | 0 | 0.00 ms | 0.00 ms, every beep |
+| On the processor, OBS 30 | 0 | 0.00 ms | 0.00 ms, every beep |
+| On the processor, which draws OBS too, OBS 60 | 50 ms | 50.00 ms | 0.00 ms; single pictures 17 ms late while a delay begins or ends |
+
+It also found a crash: OBS fell over when a look was taken off while its camera was being drawn. Before the fix two of four
+`--shake` runs and one recording met it. Since then none of 1,105 changes in four runs did. `face-test sync` tries it too.
 
 ## Desktop journeys, 2026-12-26
 
