@@ -522,6 +522,27 @@ had predicted where the head would be in the window's preview, instead of waitin
 | `journeys.py run`, all 16, the ones over 200 ms again alone | Passed, looked at. OBS was open here, so they ran in a process space of their own |
 | `floating-web.py` on Hyprland, Sway, Sway at 150%, X11 with and without a compositor | Passed |
 
+The release build, hidden, by `dev/hidden.py` on Linux: 6.4 MB alone, 13.2 MB with OBS, 6.4 MB with Kick alone, 0.00% idle.
+`dev/crash.py`, twice: back in 0.3 s, three reports, closed after the fourth crash and after a quit. It had found two flaws,
+now fixed: crashes within one second shared one report, and a program still ending was taken for one still running.
+
+On Windows 11 with a Ryzen 5 5500U, Radeon graphics and the files of OBS 32.1.2, at `e940c073`:
+
+| Check | Result |
+|---|---|
+| Every picture its own tracking, on stream: Automatic, Always exact, Never delay | 184 pictures each, all with their own; 0.2 ms, 2.8 px at worst, nothing held back |
+| The same in the window's preview | 182, all with their own; 0.1 ms, 30.3 a second, 7 ms after OBS |
+| A camera at 30, 24, 20 and 15 pictures a second | On the face within 0.8 to 1.6 ms, none late. Lightest, which looks less often: 31 to 48 ms |
+| Sound with the picture, late cameras, catch up, on and off, memory, 43 looks | Passed. A look costs 0.9 to 1.1% of the processor, 0.5% with none |
+| `face-page.py` in English and in Portuguese and light | Passed, looked at |
+| `ui-smoke.py` in both languages | Passed: 7 MB hidden, 0.00% idle |
+| Unit tests of the workspace | 2205 passed, 19 ignored |
+| `looks.py` | 27 of 28: a nearly empty chat was under the size it asks for, since lowered. It showed the alert of Porthole cut off at the right, now fixed and with a test |
+
+`looks.py` had judged pages without the background they have in OBS. It now draws them over it.
+
+Not run on Windows yet: the floating windows of this code. They need the real mouse on a clear screen.
+
 ## Desktop journeys, 2026-12-26
 
 Run `cargo build --profile fast --features dev-ui` and
