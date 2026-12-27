@@ -274,6 +274,12 @@ fn read_examples(engine: &Rc<Engine>) -> Result<Value, String> {
         let changed = ["kept", "filesKept"]
             .iter()
             .any(|k| about["plan"][k].as_array().is_some_and(|l| !l.is_empty()));
+        let description = match example.slug {
+            "theme-liner-notes" => tr("overlays.examples.liner_notes"),
+            "theme-mission-control" => tr("overlays.examples.mission_control"),
+            "theme-night-market" => tr("overlays.examples.night_market"),
+            _ => about["about"].as_str().unwrap_or_default(),
+        };
         let mut row = json!({
             "id": example.slug,
             "name": about["name"],
@@ -283,11 +289,14 @@ fn read_examples(engine: &Rc<Engine>) -> Result<Value, String> {
                 "replace_example": changed && about["installed"]["state"] != "downgrade",
                 "example_obs": about["pages"].as_array().is_some_and(|pages| pages.iter().any(|page| page["dock"] != true))
             },
-            "detail": about["about"],
+            "detail": description,
             "detailTitle": about["name"],
             "detailOk": true,
-            "cells": [about["name"], about["about"], state]
+            "cells": [about["name"], description, state]
         });
+        if let Some(name) = example.slug.strip_prefix("theme-") {
+            row["detailPicture"] = format!("previews/{name}.webp").into();
+        }
         if !state.is_empty() {
             row["detailBadge"] = state.into();
         }
