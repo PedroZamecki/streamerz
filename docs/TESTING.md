@@ -573,6 +573,21 @@ The same on Windows 11 with a Ryzen 5 5500U, Radeon graphics and a private OBS 3
 | `--shake` twice, 306 changes | Each answered within 98 ms, OBS survived |
 | The add-on's own tests | Passed: 184 of 184 pictures with their own tracking in each mode |
 
+### The face and floating code cleaned (1.17.0, 222162a6), on Linux with an i7-1355U and Iris Xe
+
+| Command | Result |
+|---|---|
+| `python3 -P dev/check.py --fast --windows` | 16 steps passed: 2,400 tests, 21 ignored (they need a real service), Windows type check |
+| `floating-test.py` on X11 with and without a compositor, Wayland, Wayland at 150% | Passed. The 72 pictures of the looks are the same to the pixel as before, but for the emote that moves |
+| `floating-app.py`, `floating-web.py` on Hyprland, Sway, Sway at 150%, X11 with and without a compositor | Passed. `floating-web.py` took a program built the day before when nobody rebuilt it: it uses the fast build now |
+| `face-page.py` in English and dark, Portuguese and light | Passed, looked at |
+| `test-face-module.py`, and with `--try-on`, which now looks at the editor's drawn head too | Passed, looked at |
+| `ui-smoke.py`, and with `--locale pt_BR` | Passed. The Portuguese one missed a tab beside a release build, and passed alone |
+| 196 scenarios on the release build, `crash.py` | Passed, back in 0.3 s |
+| `hidden.py`, before and after in turns | The same: 6.6 MB alone, 13.5 to 16 MB with OBS (the swap was full), 6.6 MB with Kick alone, 0.00% idle |
+| `busy.py`, before and after | The same: a start in 14 ms, 22 us a message |
+| Not run yet | `--release` packaging, live accounts, signing, GitHub-only checks |
+
 ## Desktop journeys, 2026-12-26
 
 Run `cargo build --profile fast --features dev-ui` and

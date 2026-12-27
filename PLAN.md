@@ -400,7 +400,9 @@ For every item:
 - [x] Drawn, failing, recovering and measured with Direct3D 11 on the Windows laptop.
 - [x] Every camera picture is shown only with the face found in it, on stream and in the preview, checked with a person's film
   played as a webcam.
-- [ ] By hand on Windows: in a whole OBS, with the real compiler's build (docs/TESTING.md).
+- [x] The voice stays with the lips: recorded with a whole OBS on Linux and Windows and taken apart, 0.00 ms apart.
+- [x] On Windows in a whole OBS (docs/TESTING.md).
+- [ ] The same with the add-on that GitHub builds.
 - [ ] With a real camera and real people: glasses, beards, darker rooms, moving fast.
 - [x] As quick as the computer allows, with the choice left to the user: Automatic, Never delay, Lightest or Always exact.
 - [x] A look sits on the picture that is shown: the head is moved on to the camera's own time, not the clock's. The
