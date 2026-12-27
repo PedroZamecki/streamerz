@@ -1507,7 +1507,7 @@ class FakeObsState:
         sample = {**self.face_camera, "ageKnown": True, "obsFps": 30, "late": 0} if self.face_camera else {}
         return {"state": "ready", "layers": copy.deepcopy(on), "rate": 20 if on else 0, "workerUs": 6000 if on else 0,
                 "faces": len(on[:1]), "quality": self.face_quality, "mic": "on",
-                "delayMs": 33 if on and self.face_quality == "glued" else 0, **sample}
+                "delayMs": 33 if on and self.face_quality == "glued" else 0, "pictures": 300, "exact": 300, **sample}
 
     def _vendor_aitum_vertical(self, req: str, data: dict[str, Any]) -> dict[str, Any]:
         if req == "status":

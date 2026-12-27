@@ -11,12 +11,13 @@ It needs a hidden display and a build with `cargo build --profile fast --feature
 (`python -X utf8 dev/face-page.py Streamerz.exe`), through the window's own input, and leaves the installation out: the
 add-on would go in the folder all of the computer's OBS share.
 """
+import sys
+sys.path.append(sys.path.pop(0))  # dev/locale.py would hide the standard module
 import argparse
 import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import uuid

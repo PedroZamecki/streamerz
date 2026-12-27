@@ -6,6 +6,8 @@
 It adds the looks to a Streamerz of its own, asks it for pictures (`overlay_shot`: a browser with no window) and fails on
 a page that is empty or complains. Look at the pictures: only a person can say that they are right.
 """
+import sys
+sys.path.append(sys.path.pop(0))  # dev/locale.py would hide the standard module
 import argparse
 import json
 import os
@@ -14,7 +16,6 @@ import subprocess
 import tempfile
 import time
 import uuid
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
