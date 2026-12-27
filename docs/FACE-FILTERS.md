@@ -21,7 +21,7 @@ delete that file from OBS's plugin folder.
 - Press a look to put it on, and again to take it off. A hat takes the place of a hat, and all else stays, so a crown,
   sunglasses and make-up go together.
 - **Adjust** (also in the right-click menu) has the size, the place, the turn, the opacity and, for many looks, the colour.
-- **Make your own** opens a 3D model (`.glb`) or a picture (`.png`, `.jpg`) and puts it on a drawn head at a size that
+- **Make your own** opens a 3D model (`.glb`) or a picture (`.png`, `.jpg`) and puts it on a mannequin at a size that
   fits. Drag it, change its settings, and press Save: it is then in the gallery, under **Your own**. You can also drop
   the file on the page, or start from any look (right-click it, **Make my own from it**).
 - **Ask an assistant**, in there too, opens the chat with the task ready. You see what it makes in the gallery.

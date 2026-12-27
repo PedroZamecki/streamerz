@@ -9,7 +9,7 @@ There are three ways to make one:
 - **On the page.** Open **Face filters** and press **Make your own**. Open a 3D model or a picture, start with a shape, or
   start from any look. Everything below has a control there, and **Edit JSON** shows the text itself.
 - **With an assistant.** **Ask an assistant**, in the same place, opens the chat with the task ready. It writes the look,
-  looks at it on a drawn head, and it shows up in the gallery.
+  looks at it on a mannequin, and it shows up in the gallery.
 - **By hand or with any MCP client.** `obs_face` has it all: `guide` (this page and the schema), `read`, `write`, `check`,
   `render` and `use`. See [MCP](MCP.md).
 
@@ -33,7 +33,7 @@ are changed on the page.
 
 **Share as a file** writes one `.streamerz` file: a zip with `about.json` (`{"format": 1, "kind": "look", "name": ...}`),
 `look.json` and the model or picture. Whoever gets it opens it with **Make your own**, or drops it on the page. It says
-what it holds, shows the look on a drawn head, and keeps it only when they press Save.
+what it holds, shows the look on a mannequin, and keeps it only when they press Save.
 
 ## The format
 

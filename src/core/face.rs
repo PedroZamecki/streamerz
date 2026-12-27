@@ -853,7 +853,7 @@ fn picture_of(id: &str) -> Result<Value, String> {
         "inlineImage": {"mimeType": mime, "width": side, "height": side, "data": data}}))
 }
 
-/// The looks on a drawn head, made by the module: never a picture of the camera. The bytes of a PNG and its side.
+/// The looks on a mannequin, made by the module: never a picture of the camera. The bytes of a PNG and its side.
 async fn drawn(port: &dyn ObsPort, id: &str, req: &Value, layers: Vec<Value>) -> Result<(Vec<u8>, u64), String> {
     use base64::Engine as _;
     let mut data = json!({"op": "preview", "layers": layers});

@@ -1,11 +1,11 @@
-//! Making a look of one's own, in place of the gallery: the look on a drawn head or on the person's own camera at the
+//! Making a look of one's own, in place of the gallery: the look on a mannequin or on the person's own camera at the
 //! left, its settings at the right. The core keeps the draft. One request is on its way at a time, and only the
 //! newest change waits behind it.
 use super::*;
 use crate::controls::{form::Edited, form::Pressed, moving, notice, page};
 use crate::error::StreamerzError;
 
-/// The width of the drawn head's picture, in centimetres on that head.
+/// The width of the mannequin's picture, in centimetres on it.
 const HEAD: f32 = 42.35;
 
 #[derive(Default)]

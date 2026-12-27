@@ -1,4 +1,4 @@
-//! The looks of the face filters: their ids, their groups and a small picture of each on a drawn head (no real
+//! The looks of the face filters: their ids, their groups and a small picture of each on a mannequin (no real
 //! person). What they are made of is in the OBS module's own repository.
 
 pub struct Look {

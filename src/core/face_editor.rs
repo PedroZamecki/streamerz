@@ -935,7 +935,7 @@ fn shared(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The draft on the drawn head, with every expression it waits for.
+/// The draft on the mannequin, with every expression it waits for.
 async fn picture(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let (layer, doing) = with(|session| {
         let mut doing = BTreeSet::new();

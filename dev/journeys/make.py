@@ -76,7 +76,7 @@ def share(w, pick, mine, on):
     pick(file)
     w.click("Make your own", "The same page a friend would open it from.", "Open a 3D model or a picture")
     w.click("Open a 3D model or a picture", "It says what the file holds, and that nothing is kept before Save.", "Open", seconds=8)
-    w.click("Open", "The look is on the drawn head, with a name of its own.", "Another file", role="Button", index=-1, seconds=8)
+    w.click("Open", "The look is on the mannequin, with a name of its own.", "Another file", role="Button", index=-1, seconds=8)
     time.sleep(1)
     w.picture()
     w.click("Save", "Both are in the gallery.", f"{mine} 2", role="Button", seconds=10)
@@ -151,7 +151,7 @@ def make(w):
         rested += time.monotonic() - start  # Waiting for the drawn person is not part of the walk.
 
     def head():
-        return next(e for e in w.entries("Drawn head") if "Image" in e["role"])
+        return next(e for e in w.entries("Mannequin") if "Image" in e["role"])
 
     w.click("Face filters", "The gallery, with Make your own beside the title.", "Make your own", seconds=10)
     began = time.monotonic()
@@ -164,7 +164,7 @@ def make(w):
         w.click("Open a 3D model or a picture", "It says that the model can't be read and how to export it. The choice is still there.",
                 "This 3D model can't be read. Export it again as a single .glb file.")
         pick(glb)
-    w.click("Open a 3D model or a picture", f"The {mine} sits on the drawn head at a size that fits. Its settings are at the right.",
+    w.click("Open a 3D model or a picture", f"The {mine} sits on the mannequin at a size that fits. Its settings are at the right.",
             "Save", seconds=8)
     time.sleep(1)
     w.picture()
@@ -175,7 +175,7 @@ def make(w):
     time.sleep(1)
     w.picture()
     if case == "make-picture":
-        w.click("My camera", "The person's own camera wears it while it is being made. Viewers see nothing.", "Drawn head", role="Button")
+        w.click("My camera", "The person's own camera wears it while it is being made. Viewers see nothing.", "Mannequin", role="Button")
         wearing()
         if on():
             w.fail("Trying it on put it on stream")
