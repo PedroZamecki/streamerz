@@ -388,6 +388,20 @@ For every item:
 - Hidden RSS and idle CPU are measured, written in the PR description, and within budget.
 - README (user-facing) and DEVELOPING.md (dev notes) are updated, and the item is ticked here.
 
+## 1.18.0
+
+- [ ] Face filters work without Streamerz: looks, layers and timed effects are picked and played in OBS (filter
+  properties, hotkeys, obs-websocket requests any program can send) and kept in the scene collection. Streamerz is
+  a remote: its sub-actions send the requests and keep no rules of their own.
+- [ ] Timed face effects (a hammer that goes BONK, and more): played once, data made of JSON and 3D shapes or GLB
+  models, played and created from scratch by sub-actions and MCP.
+- [ ] Add-ons install and update with OBS open, then say to restart OBS.
+- [ ] More overlay sets (Liner Notes, Mission Control, Night Market).
+- [ ] Every set draws the platform icons in its own style.
+- [ ] Overlays show only once everything in them is loaded.
+- [ ] Website: new sample streamers (none reused from Departures), widgets that really work (music, camera, hype
+  train), the sound button on the overlay preview, previews shown when loaded, smooth on phones.
+
 ## Open items
 
 ### Face filters (1.17.0)
