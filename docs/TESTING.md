@@ -541,6 +541,10 @@ On Windows 11 with a Ryzen 5 5500U, Radeon graphics and the files of OBS 32.1.2,
 
 `looks.py` had judged pages without the background they have in OBS. It now draws them over it.
 
+Again on that computer at `dfc3a325`: `cargo build --release --locked` with `STREAMERZ_VERSION=1.17.0` built in 16 minutes
+(35.4 MB); `windows-crash.py` passed (back in 0.5 s, three reports, closed after the fourth, 4.3 MB of its own hidden with
+OBS, 0.00%); `looks.py` 28 of 28, looked at. On Linux at the same commit, `check.py --fast --windows`: 16 steps passed.
+
 Not run on Windows yet: the floating windows of this code. They need the real mouse on a clear screen.
 
 ## Desktop journeys, 2026-12-26
