@@ -586,6 +586,7 @@ The same on Windows 11 with a Ryzen 5 5500U, Radeon graphics and a private OBS 3
 | 196 scenarios on the release build, `crash.py` | Passed, back in 0.3 s |
 | `hidden.py`, before and after in turns | The same: 6.6 MB alone, 13.5 to 16 MB with OBS (the swap was full), 6.6 MB with Kick alone, 0.00% idle |
 | `busy.py`, before and after | The same: a start in 14 ms, 22 us a message |
+| At `6e8ceb08`: `check.py --fast --windows`, `ui-smoke.py` | 16 steps, 2,401 tests; passed |
 | Not run yet | `--release` packaging, live accounts, signing, GitHub-only checks |
 
 The same code on Windows 11 with a Ryzen 5 5500U, at `97d44b9a`:
@@ -595,6 +596,7 @@ The same code on Windows 11 with a Ryzen 5 5500U, at `97d44b9a`:
 | Unit tests, workspace and window | 2,055 and 303 passed, 19 ignored |
 | `face-page.py` and `ui-smoke.py`, each in both languages | Passed, looked at. Found a setup step of TikTok that named a button that isn't there, and decimals with a point in Portuguese: both fixed after it |
 | `windows-floating.py --only app` | All ten passed |
+| Both again at `6e8ceb08`: unit tests, `face-page.py` in Portuguese, `ui-smoke.py` | 2,056 and 303 passed; passed, and both fixes seen |
 | Not run | The rest of `windows-floating.py`, which needs the mouse: a prompt of the Windows firewall covers the screen |
 
 ## Desktop journeys, 2026-12-26
