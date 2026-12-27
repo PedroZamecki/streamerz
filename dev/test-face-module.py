@@ -356,13 +356,19 @@ def main():
                     print("ok   this card can't, and says so")
             face("remove", look="no_room")
 
-            # OBS crashes with looks on, and comes back without them.
+            # OBS keeps the looks in its scene collection, at once: a crash right after a change loses nothing.
+            def saved():
+                return (folder / "obs-studio/basic/scenes/Untitled.json").read_text()
+
+            until("the looks are on disk while OBS runs", lambda: '"crown"' in saved().replace("\\", "") and "streamerz_face" in saved())
+            before = runs("a2")
             obs.process.send_signal(signal.SIGKILL)
             obs.process.wait()
             until("Streamerz notices", lambda: face("status")["status"] == "error")
             obs = Obs(folder, obs_port)
             until("the looks are on again after OBS crashed", lambda: keys() == ["crown", "shades"], 60)
             until("and the face is found", lambda: face("status").get("facesSeen") == 1)
+            until("and its actions run again", lambda: runs("a2") > before, 20)
 
             assert face("off")["status"] == "ok"
             time.sleep(1.5)
@@ -375,8 +381,7 @@ def main():
             print("ok   off: no thread, and no word in a whole round of the head")
             assert not face("status")["layers"]
 
-            scene = (folder / "obs-studio/basic/scenes/Untitled.json").read_text()
-            assert "streamerz" not in scene.lower(), "it is in the scene collection"
+            until("off, and gone from the scene collection", lambda: "streamerz" not in saved().lower())
             obs.process.terminate()
             code = obs.process.wait(20)
             assert code == 0, f"OBS ended with {code}"
