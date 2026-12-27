@@ -25,6 +25,10 @@ image = { version = "0.25", default-features = false, features = ["gif", "webp",
 # Already used by GPUI; direct access is needed only for app-window development captures.
 raw-window-handle = { version = "0.6", optional = true }
 
+[dev-dependencies]
+# Numbers read the same on every computer the tests run on.
+streamerz-common = { path = "../crates/streamerz-common", features = ["test-support"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
