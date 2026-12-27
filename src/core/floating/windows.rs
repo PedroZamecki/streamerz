@@ -57,7 +57,7 @@ impl Settings {
         let color = |s: &str| {
             s.is_empty() || (s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|c| c.is_ascii_hexdigit()))
         };
-        let look = |s: &str| matches!(s, "default" | "compact" | "bubble");
+        let look = |s: &str| options::LOOKS.contains(&s);
         if self.id != previous.id {
             return Err(tr("windows.identity").into());
         }
@@ -162,13 +162,16 @@ impl Settings {
                 || entries(&self.users).any(|u| user.eq_ignore_ascii_case(u.trim_start_matches('@'))))
             && (self.roles.is_empty() || entries(&self.roles).any(|role| line[role] == true || line["role"] == role))
             && (self.words.is_empty() || {
-                let text = format!(
-                    "{} {}",
-                    line["text"].as_str().unwrap_or_default(),
-                    line["event"].as_str().unwrap_or_default()
-                )
-                .to_lowercase();
-                entries(&self.words).any(|word| text.contains(&word.to_lowercase()))
+                let text = line["text"].as_str().unwrap_or_default();
+                let event = line["event"].as_str().unwrap_or_default();
+                let hay = if event.is_empty() {
+                    text.to_lowercase()
+                } else if text.is_empty() {
+                    event.to_lowercase()
+                } else {
+                    format!("{text} {event}").to_lowercase()
+                };
+                entries(&self.words).any(|word| hay.contains(&word.to_lowercase()))
             })
     }
     fn rule(&self, line: &Value) -> Option<&Rule> {

@@ -165,8 +165,9 @@ fn range(min: u32, max: u32) -> String {
 
 impl Settings {
     fn patch(&self, patch: &Value) -> Result<Self, String> {
+        let fields = patch.as_object().ok_or(tr("windows.object"))?;
         let mut merged = json!(self);
-        for (k, v) in patch.as_object().ok_or(tr("windows.object"))? {
+        for (k, v) in fields {
             if merged.get(k).is_none() {
                 return Err(trf("windows.unknown", &[("key", k)]));
             }
@@ -174,7 +175,7 @@ impl Settings {
         }
         let mut next: Self = serde_json::from_value(merged).map_err(|err| {
             // Deserialize individual changes only on failure to identify the bad field.
-            for (key, v) in patch.as_object().unwrap() {
+            for (key, v) in fields {
                 if let Err(reason) = serde_json::from_value::<Self>(json!({(key):v})) {
                     return problem(key, &trf("windows.format", &[("reason", &reason.to_string())]));
                 }
@@ -182,7 +183,7 @@ impl Settings {
             trf("windows.format", &[("reason", &err.to_string())])
         })?;
         next.name = next.name.trim().to_owned();
-        if !cfg!(windows) && next.exclude_capture && patch.get("excludeCapture").is_some() {
+        if !cfg!(windows) && next.exclude_capture && fields.contains_key("excludeCapture") {
             return Err(tr("floating.linux").into());
         }
         next.validate(self)?;
@@ -516,15 +517,15 @@ impl Live {
 
 fn listen(e: &Engine, listener: u64, s: &Settings) -> Rc<EventQueue> {
     let queue = Rc::new(EventQueue::default());
-    let mut subs = events::Subs::new();
     let wanted = match s.content.as_str() {
         "events" => json!({"Chat":["Alert","Removed"]}),
         "text" => {
             json!({"Misc":["GlobalVariableCreated","GlobalVariableUpdated","GlobalVariableDeleted"]})
         }
         "chat" => json!({"Chat":["Line","Alert","Removed"]}),
-        _ => Value::Null,
+        _ => return queue,
     };
+    let mut subs = events::Subs::new();
     events::update(&mut subs, &wanted, true);
     e.listen_external(listener, &subs, &queue);
     queue

@@ -1,7 +1,7 @@
 //! Uses the same setting rows and saves as Chat options.
 use super::*;
 use crate::core::sections::{button, choice, row, section, switch};
-const LOOKS: [&str; 3] = ["default", "compact", "bubble"];
+pub(super) const LOOKS: [&str; 3] = ["default", "compact", "bubble"];
 pub(super) const MASKS: [i64; 16] = [3, 10, 9, 11, 2, 8, 1, 0, 4, 5, 6, 7, 12, 13, 14, 15];
 
 /// The screens a window can go on, with the system's pick (empty) first and the one it wants kept.

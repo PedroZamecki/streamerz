@@ -243,11 +243,14 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
     f.toggle("muted", item, PAGES);
     f.slider("zoom", item, (25, 400, 5), "%", PAGES);
     // A page is shown as it is, and only a panel starts see-through.
-    let mut solid = item.clone();
-    if !s.web() {
-        solid["opacity"] = 100.into();
-    }
-    f.slider("opacity", &solid, (10, 100, 5), "%", PAGES);
+    let opacity = if s.web() { item["opacity"].clone() } else { 100.into() };
+    f.add(
+        "opacity",
+        called("opacity"),
+        opacity,
+        json!({"kind":"slider","min":10,"max":100,"step":5,"suffix":"%"}),
+        PAGES,
+    );
 
     let from = f.fields.len();
     for platform in crate::engine::PLATFORMS {
@@ -265,9 +268,14 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
     f.part(from, tr("windows.filters"));
 
     let from = f.fields.len();
-    let looks = ["default", "compact", "bubble"];
-    let names = looks.iter().map(|k| label(k).to_owned()).collect();
-    f.pick("look", item, looks.iter().map(|k| json!(k)).collect(), names, LINES);
+    let names = options::LOOKS.iter().map(|k| label(k).to_owned()).collect();
+    f.pick(
+        "look",
+        item,
+        options::LOOKS.iter().map(|k| json!(k)).collect(),
+        names,
+        LINES,
+    );
     let font = json!({"kind":"font"});
     f.add("font", called("font"), item["font"].clone(), font, WRITTEN);
     f.slider("textSize", item, (10, 40, 1), "px", WRITTEN);
@@ -367,7 +375,7 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         s.name.clear();
         s.key_code = 0;
     }
-    if op != "new" && s.name.is_empty() && op != "duplicate" {
+    if !matches!(op, "new" | "duplicate") && s.name.is_empty() {
         s.name = s.title().to_owned();
     }
     let mut item = json!(s);
