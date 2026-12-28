@@ -278,7 +278,7 @@ module otherwise. "Display" needs a hidden X display.
 Commands and results of the version being worked on go here, with what couldn't be run said plainly. They go in its pull
 request, and the next version starts this section again.
 
-### 1.18.0 on Linux (i7-1355U, Iris Xe, Hyprland desktop)
+### 1.17.1 on Linux (i7-1355U, Iris Xe, Hyprland desktop)
 
 | What | Result |
 |---|---|

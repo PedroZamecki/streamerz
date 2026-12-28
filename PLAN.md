@@ -388,7 +388,7 @@ For every item:
 - Hidden RSS and idle CPU are measured, written in the PR description, and within budget.
 - README (user-facing) and DEVELOPING.md (dev notes) are updated, and the item is ticked here.
 
-## 1.18.0
+## 1.17.1
 
 - [x] Face filters work without Streamerz: looks, layers and timed effects are picked and played in OBS (filter
   properties, hotkeys, obs-websocket requests any program can send) and kept in the scene collection. Streamerz is

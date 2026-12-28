@@ -49,4 +49,13 @@ else
     exit 0
 fi
 
-printf 'tag=v%s.%s.%s\nlast=%s\n' "$major" "$minor" "$patch" "$last" >> "${GITHUB_OUTPUT:?output file}"
+next="$major.$minor.$patch"
+# A version chosen by hand wins over the commit types, until that version has been released.
+if [[ -f packaging/next-version ]]; then
+    pinned=$(<packaging/next-version)
+    if [[ $pinned != "${last#v}" && $(printf '%s\n' "${last#v}" "$pinned" | sort -V | tail -n1) == "$pinned" ]]; then
+        next=$pinned
+    fi
+fi
+
+printf 'tag=v%s\nlast=%s\n' "$next" "$last" >> "${GITHUB_OUTPUT:?output file}"

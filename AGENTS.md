@@ -27,7 +27,8 @@
   (`.github/workflows/build.yml`). Keep that working: don't add steps that change the tree after the PR
   is built.
 - Releases are automatic: each merge to `main` bumps the version from the commit types
-  (`type!:` major, `feat` minor, `fix`/`perf` patch) and publishes the Windows exe and, on Linux, the AppImage,
+  (`type!:` major, `feat` minor, `fix`/`perf` patch; `packaging/next-version` names it instead when it was chosen by
+  hand) and publishes the Windows exe and, on Linux, the AppImage,
   the program alone, the .deb, .rpm and Arch packages and the .flatpak (`dev/packages.sh`, all from one build).
   It also signs and puts the APT, DNF/zypper, pacman and Flatpak repositories on GitHub Pages
   (`dev/publish-repos.sh`, key in the `PACKAGES_GPG_KEY` secret, public half `packaging/streamerz.asc`).
