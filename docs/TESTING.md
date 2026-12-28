@@ -320,3 +320,12 @@ limit. Visual review also found missing guidance for absent OBS and a failed bui
 and captures taken during the command editor transition. The runner now allows the
 transition to settle after timing the response and skips clicking the selected Clock.
 No real plugin, camera, accounts, public service or release package was tested here.
+
+## Button grids and the shortcut row, 2026-12-28
+
+Linux, hidden display. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (also with
+`--features dev-ui`), `cargo test` (2,010 in the program, 308 in the window) and
+`dev/ui-smoke.py` in `en_US` and `pt_BR` passed. The smoke now opens an action with a trigger and a
+sub-action at three widths, and `overflow` reports a button too narrow for its words. With the old
+column rule it failed with six cut buttons, and the new shortcut test failed with the label centred.
+Windows, `dev/check.py`, `dev/crash.py` and the RSS and idle CPU comparison were not run.
