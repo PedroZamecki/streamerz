@@ -751,7 +751,11 @@ fn build_everywhere(ctx: &StreamContext, destinations: &[Value], prepared: Optio
         }
         let step_id = format!("encode:{conn}:{out_id}");
         let rec = state.step_results.get(&step_id);
-        let out_name = d["name"].as_str().unwrap_or("OBS");
+        let out_name = if d["source"] == "obs" {
+            tr("stream.obs_main_output")
+        } else {
+            d["name"].as_str().unwrap_or("OBS")
+        };
         let label = if op == "stop" {
             copy_f("stream.everywhere_encode_stop", &[("name", out_name)])
         } else {
@@ -1532,7 +1536,16 @@ async fn run_everywhere(
             if !check && (targets.is_empty() || !review_holds(ctx, &reviewed_destinations(ctx, &state), &state)?) {
                 return Err(tr("studio.review_changed").into());
             }
-            EVERYWHERE.with_borrow_mut(|e| e.phase = "running");
+            EVERYWHERE.with_borrow_mut(|e| {
+                e.phase = "running";
+                if !check {
+                    // Being tried again, so not failed for now.
+                    for (conn, id) in &targets {
+                        e.step_results.remove(&format!("encode:{conn}:{id}"));
+                    }
+                }
+            });
+            crate::host::changed();
             finish_operation(
                 engine,
                 &state,

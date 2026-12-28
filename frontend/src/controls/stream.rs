@@ -3445,7 +3445,20 @@ impl Sections {
             );
         }
         for step in list(&ew["steps"]) {
-            let mut line = row().child(text(&step["label"]).to_owned());
+            // What happened to each one, once it was asked to happen.
+            let health = match text(&step["state"]) {
+                "done" => "up",
+                "failed" | "blocked" => "down",
+                "unconfirmed" => "attention",
+                _ if ew["phase"] == "running" => "busy",
+                _ => "",
+            };
+            let mut line = row();
+            if ew["operationId"].is_string() && !health.is_empty() {
+                let (icon, tone) = health::appearance(health, cx);
+                line = line.child(Icon::empty().path(format!("icons/{icon}.svg")).small().text_color(tone));
+            }
+            line = line.child(text(&step["label"]).to_owned());
             for k in ["reason", "result"] {
                 if step[k].is_object() {
                     line = line.child(notice::note(text(&step[k]), cx));

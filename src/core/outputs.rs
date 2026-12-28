@@ -813,7 +813,12 @@ async fn stop_live(port: &dyn ObsPort, inventory: &Inventory, selected: Option<&
     let mut results = Vec::new();
     let mut pending = Vec::new();
     for o in targets {
-        let mut result = json!({"id":o.id,"name":o.name,"state":"error"});
+        let name = if o.source == "obs" {
+            crate::i18n::tr("stream.obs_main_output")
+        } else {
+            &o.name
+        };
+        let mut result = json!({"id":o.id,"name":name,"state":"error"});
         if o.active == Some(false) && !o.live() {
             result["state"] = "unchanged".into();
         } else if !o.can_stop() || inventory.outputs.iter().filter(|other| other.same(o)).count() != 1 {
@@ -843,7 +848,8 @@ async fn stop_live(port: &dyn ObsPort, inventory: &Inventory, selected: Option<&
                 None => old.source == "obs-output" && next.runtime_known,
             };
             if stopped {
-                results[*index] = json!({"id":old.id,"name":old.name,"state":"confirmed","active":false});
+                let name = results[*index]["name"].take();
+                results[*index] = json!({"id":old.id,"name":name,"state":"confirmed","active":false});
             }
             !stopped
         });
