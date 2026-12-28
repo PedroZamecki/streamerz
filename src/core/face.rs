@@ -1125,7 +1125,13 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
                 Some(path) => data["design"] = json!(path),
                 None => data["art"] = own_art(own)?.into(),
             }
-            return Ok(vendor(&*port, &connection, data).await?);
+            let mut said = vendor(&*port, &connection, data).await?;
+            // "id" is the request's own in an answer over WebSocket.
+            if let Some(said) = said.as_object_mut() {
+                let id = said.remove("id").unwrap_or_default();
+                said.insert("design".into(), id);
+            }
+            return Ok(said);
         }
         "write" => return design::write(&*port, &connection, req).await,
         "check" => {

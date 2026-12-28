@@ -343,6 +343,18 @@ def main():
             assert keys() == ["crown", "shades", "love+"], keys()
             until("one for 2 seconds goes by itself", lambda: keys() == ["crown", "shades"], 5)
 
+            # A design of the user's goes into the gallery in OBS, and Streamerz finds it there by itself.
+            assert face("write", name="Moon", art={"tone": {"gray": 1}})["status"] == "ok"
+            kept = face("save_design", look="own:Moon", name="Moon rise")
+            assert kept["status"] == "ok" and kept["design"] == "obs_moon_rise", kept
+            until("the design is in the list, by its name", lambda: "Moon rise" in [look["name"] for look in face("list")["looks"]])
+            assert Path(folder / "obs-studio/plugin_config/streamerz-face").is_dir()
+            assert face("add", look="obs_moon_rise")["status"] == "ok"
+            until("the design is on", lambda: keys() == ["crown", "shades", "obs_moon_rise"])
+            time.sleep(.5)
+            (out / "design.png").write_bytes(obs.picture())
+            face("remove", look="obs_moon_rise")
+
             # What is behind the person. Only a real graphics card does it, and another says why not.
             for look in ("soft_room", "no_room"):
                 said = face("add", look=look)
@@ -367,6 +379,7 @@ def main():
             until("Streamerz notices", lambda: face("status")["status"] == "error")
             obs = Obs(folder, obs_port)
             until("the looks are on again after OBS crashed", lambda: keys() == ["crown", "shades"], 60)
+            until("the design is still in the gallery", lambda: "Moon rise" in [look["name"] for look in face("list")["looks"]])
             until("and the face is found", lambda: face("status").get("facesSeen") == 1)
             until("and its actions run again", lambda: runs("a2") > before, 20)
 

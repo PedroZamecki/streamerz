@@ -1389,7 +1389,8 @@ fn obs_gallery_accepts_an_editor_design_and_works_before_listing() {
         let result = request(&engine, &json!({"op":"save_design","look":"own:Moon"}))
             .await
             .unwrap();
-        assert_eq!(result["id"], "obs_moon");
+        assert_eq!(result["design"], "obs_moon");
+        assert!(result["id"].is_null());
         let sent = studio.asked().pop().unwrap();
         assert_eq!(sent["name"], "Moon");
         assert_eq!(sent["design"], json!(design::path("Moon").unwrap().unwrap()));

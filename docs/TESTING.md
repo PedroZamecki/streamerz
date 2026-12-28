@@ -287,6 +287,9 @@ request, and the next version starts this section again.
 | `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed. Both failed once while a Windows check and an OBS were running beside them, and passed alone |
 | `dev/test-face-module.py` in a private OBS with the real add-on | Passed: looks, a timed one, actions on the face, on disk at once, back after OBS is killed, off leaves nothing |
 | The same with `--try-on` | Passed, looked at |
+| `dev/test-face-module.py` with the gallery in OBS | Passed: a design saved from Streamerz is listed, worn, and still there after OBS is killed. Found and fixed: the reply lost the design's id |
+| The gallery in a private OBS 33.0.3, by hand, 300 to 1150 wide, English and Portuguese | Looked at: wear, take off, play, stop, import (JSON and GLB), remove, damaged files, hotkeys after a restart. Not run on Windows |
+| streamerz-obs with the gallery: `ctest`, the Python tests, the release headers | 21 of 21, 11 of 11, built |
 | `dev/face-page.py` in English and dark, Portuguese and light | Passed, looked at |
 | `dev/test-examples.mjs`, a throwaway instance | Passed (the real Spotify song and a system voice aren't on this computer) |
 | Examples panel with a new set, on X11 and a headless Sway | Looked at, the same |
