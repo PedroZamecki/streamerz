@@ -408,7 +408,15 @@ impl WindowsWindowInner {
         Some(0)
     }
 
+    /// Windows sends no press for Print Screen, only its release. A shortcut being recorded needs both.
+    fn press_print_screen(&self, wparam: WPARAM, lparam: LPARAM) {
+        if VIRTUAL_KEY(wparam.loword()) == VK_SNAPSHOT && streamerz_live::shortcut::recording() {
+            self.handle_keydown_msg(wparam, LPARAM(lparam.0 & !(1 << 30)));
+        }
+    }
+
     fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        self.press_print_screen(wparam, lparam);
         let input = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
         })?;
@@ -451,6 +459,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_keyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        self.press_print_screen(wparam, lparam);
         let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
         }) else {
