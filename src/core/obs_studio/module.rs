@@ -228,6 +228,11 @@ pub(super) async fn setup(engine: &Rc<Engine>, value: &Value, setup: Setup) -> R
     invalidate();
     crate::host::changed();
     result?;
+    // OBS says little about a module it can't open, so a log that names the file tells that from one never put there.
+    crate::say(format!(
+        "OBS module: {version} is in {}. OBS runs it the next time it opens.",
+        plan.target.display()
+    ));
     Ok(model(chosen(engine).as_ref()))
 }
 

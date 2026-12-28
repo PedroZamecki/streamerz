@@ -248,10 +248,10 @@ impl crate::ports::ObsPort for ObsHandle {
                 )
             };
             if retry_read(request_type, &request_data) {
-                // A large collection takes long to load. Give it a minute before telling the caller.
+                // The page waits for these, so not for long: `once_ready` reads again when OBS has loaded.
                 let mut retries = 0;
                 let started = tokio::time::Instant::now();
-                while started.elapsed() < Duration::from_secs(60) {
+                while started.elapsed() < Duration::from_secs(8) {
                     let result = send(request_data.clone()).await;
                     if !matches!(&result, Err(error) if error == NOT_READY) {
                         return result;
@@ -691,9 +691,7 @@ async fn run_conn_loop(
                                                 field_matches(t, "connectionId", &info.id)
                                             });
                                             engine.emit("Obs", "Connected", || &args);
-                                            crate::core::preflight::on_obs_connected(&engine, &info.id);
-                                            crate::core::face::returned(&engine, &info.id);
-                                            schedule_catalog(&engine, &info.id, CATALOG_ALL);
+                                            tokio::task::spawn_local(once_ready(engine.clone(), info.id.clone()));
                                             break;
                                         }
                                     }
@@ -912,6 +910,32 @@ fn obs_args(info: &ObsConnInfo) -> Obj {
         a.insert(k.into(), v.into());
     }
     a
+}
+
+/// Reads what OBS has once it finished loading. It takes connections before that and refuses every
+/// request, for as long as a plugin's own window waits for an answer. It never says when it is over,
+/// so one small question asks, and only while it is refused.
+async fn once_ready(engine: Rc<Engine>, connection: String) {
+    let Some(obs) = engine.obs() else { return };
+    let mut retries = 0;
+    while let Err(error) = obs.send_request(Some(&connection), "GetVersion", json!({})).await {
+        if error != NOT_READY {
+            break;
+        }
+        tokio::time::sleep(crate::http::reconnect_delay(&mut retries, 20) / 4).await;
+    }
+    // Closed meanwhile: the next connection asks again.
+    if !obs.is_connected(Some(&connection)) {
+        return;
+    }
+    crate::core::preflight::on_obs_connected(&engine, &connection);
+    crate::core::face::returned(&engine, &connection);
+    schedule_catalog(&engine, &connection, CATALOG_ALL);
+    if retries > 0 && crate::core::obs_studio::active() {
+        // The page is open, and read nothing yet.
+        crate::core::obs_studio::refresh(&engine).await;
+        crate::host::changed();
+    }
 }
 
 /// Coalesces rapid scene/input bursts per connection into one scoped catalog refresh.
@@ -1419,6 +1443,51 @@ mod tests {
             assert!(!retry_read("CallVendorRequest", &json!({"requestType":"start_output"})));
         };
         tokio::join!(answer, request);
+    }
+
+    #[test]
+    fn what_obs_has_is_read_once_it_finished_loading_however_long_that_takes() {
+        crate::engine::tests::run(async {
+            struct Loading(std::cell::Cell<u32>, std::cell::RefCell<Vec<String>>);
+            impl crate::ports::ObsPort for Loading {
+                fn send_request<'a>(
+                    &'a self,
+                    _: Option<&'a str>,
+                    kind: &'a str,
+                    _: Value,
+                ) -> crate::ports::Fut<'a, Result<Value, String>> {
+                    self.1.borrow_mut().push(kind.into());
+                    let left = self.0.get();
+                    self.0.set(left.saturating_sub(1));
+                    Box::pin(async move {
+                        if left > 0 {
+                            Err(NOT_READY.into())
+                        } else {
+                            Ok(json!({}))
+                        }
+                    })
+                }
+                fn is_connected(&self, _: Option<&str>) -> bool {
+                    true
+                }
+                fn connect(&self, _: Option<&str>) {}
+                fn disconnect(&self, _: Option<&str>) {}
+                fn reload(&self) {}
+            }
+            let obs = Rc::new(Loading(std::cell::Cell::new(2), Default::default()));
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            engine.set_obs(obs.clone());
+            once_ready(engine.clone(), "loading".into()).await;
+            assert_eq!(
+                obs.1.borrow()[..3],
+                ["GetVersion"; 3],
+                "nothing else is asked while it loads"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            for kind in ["GetSceneList", "GetInputList", "GetOutputList"] {
+                assert!(obs.1.borrow().iter().any(|k| k == kind), "{kind} was not read");
+            }
+        });
     }
 
     #[tokio::test]
