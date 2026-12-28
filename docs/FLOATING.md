@@ -11,7 +11,9 @@ window to the tray. Quitting Streamerz ends both windows.
 3. Choose the platforms and whether to show events, badges and avatars. Hide commands skips
    messages starting with `!` or `/`. Hide bots recognizes your configured bots and common
    bot names. Add any other names separated by commas. The lines on the screen follow at once.
-4. Press **Lock** on the floating window, or Ctrl+Shift+F9. Pick another shortcut, or none, in the settings. Clicks now reach
+4. Press **Lock** on the floating window, or Ctrl+Shift+F9. To change it, open **Screen and size** and click the
+   keyboard button beside **Lock shortcut**. Press the combination, then save. Esc cancels recording.
+   Use the list to pick a key by hand or the eraser to turn the shortcut off. Clicks now reach
    the game. Once the last line fades there is no window at all. Unlock with the same shortcut,
    from the tray or in Chat. The tray can also show or hide chat.
 

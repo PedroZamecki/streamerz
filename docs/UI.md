@@ -14,6 +14,7 @@ family and Lucide.
 | Editable entity lists, singleton settings, selection, filtering and actions | `controls/list.rs` |
 | Virtualized tables, cell rendering and matching context menus | `controls/rows.rs` |
 | Schema forms and masked secrets | `controls/form.rs` |
+| Key combinations in forms and settings | `controls/shortcut.rs` |
 | Input, confirmation, choice and report prompts | `controls/prompt.rs` |
 | Validation messages | `controls/notice.rs` |
 | Connection and file health | `controls/health.rs` |
@@ -388,6 +389,12 @@ OK). Ask the least: one field per thing asked, its icon and hint saying what goe
 only as they're needed (a list of answers shows two, then one more as the last is filled). Show choices
 with their logos or icons, and grey out with a reason what can't be picked now. A platform picker uses
 the shared select. Put the platform logo to the left of the name in both the selected value and the menu.
+
+For a shortcut, show one keyboard button with the current combination or Record shortcut. A click takes
+the next key with its held modifiers, before dialog or app commands, and swallows its repeats until it is
+let go. Escape, clicking away and losing focus cancel. Keep Clear and a searchable manual list beside it.
+When a key cannot be identified, leave the previous value alone and explain how to pick it. A pair of
+fields keeps its original edit indexes.
 
 A value is set with the control made for it, never typed in a code: a colour is picked (the field's widget
 `color`: a swatch that opens a palette and sliders for hue, saturation, lightness and opacity, with the

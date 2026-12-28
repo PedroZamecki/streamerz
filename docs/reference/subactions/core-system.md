@@ -49,7 +49,7 @@ Presses a key, with optional modifier keys.
 
 | Field | Key | What it holds |
 | --- | --- | --- |
-| Key | `key` | The key to press. |
+| Key | `key` | Click the keyboard button and press the combination, or use the list. Esc cancels recording. |
 | Modifiers | `modifiers` | A number of flags added together: 1 Alt, 2 Control, 4 Shift, 8 Windows. |
 
 ### Arguments
