@@ -465,6 +465,25 @@ fn stream_lifecycle_through_backend() {
             assert_eq!(state(&inventory, &main)["reconnecting"], false);
             println!("PASS main reconnection: receiver replaced, state confirmed, no duplicate start");
         }
+        if std::env::var("STREAMERZ_TEST_OBS_CASE").as_deref() == Ok("stock-multitrack") {
+            let list = ask(obs.as_ref(), "verification", "GetOutputList", json!({}))
+                .await
+                .unwrap();
+            let live: Vec<_> = list["outputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|o| o["outputActive"] == true)
+                .map(|o| o["outputName"].as_str().unwrap())
+                .collect();
+            assert_eq!(live, ["rtmp multitrack video"], "{list}");
+            crate::core::stream::act(&e, "obs.stop_all").unwrap();
+            main_receiver.closed().await;
+            println!("main shown stopped {:?} after it closed", shown_as(&main, false).await);
+            obs.disconnect(Some("verification"));
+            println!("PASS enhanced broadcasting: the main stream shows live and stop all closed it");
+            return;
+        }
         command(&e, "stop", std::slice::from_ref(&main)).await;
         main_receiver.closed().await;
         assert_eq!(state(&list(&e).await, &main)["active"], false);

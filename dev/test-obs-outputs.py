@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PLUGINS = Path.home() / ".config/obs-studio/plugins"
 SOURCES = {"suite": "aitum-stream-suite", "vertical": "aitum-vertical-canvas", "multi": "aitum-multistream", "rtmp": "sorayuki.multi_rtmp", "stock": "obs"}
 MODULES = ["aitum-stream-suite", "vertical-canvas", "aitum-multistream", "obs-multi-rtmp"]
-CASES = ["stock", "suite", "suite-vertical", "vertical", "multi", "multi-vertical", "rtmp", "stock-reconnect", "multi-no-main", "suite-browser", "multi-all", "multi-module"]
+CASES = ["stock", "suite", "suite-vertical", "vertical", "multi", "multi-vertical", "rtmp", "stock-reconnect", "multi-no-main", "suite-browser", "multi-all", "multi-module", "stock-multitrack"]
 
 
 def free_port(port):
@@ -73,6 +73,23 @@ def settings(folder, case, port):
     ]})
     write(config / "plugin_config/vertical-canvas/config.json", {"canvas": [{"current_scene": "Vertical Scene", "width": 180, "height": 320, "streaming_video_bitrate": 500, "audio_bitrate": 64, "stream_advanced_settings": True, "stream_encoder": "obs_x264", "stream_encoder_settings": {"bitrate": 500, "keyint_sec": 1, "preset": "ultrafast"}, "stream_audio_track": 0, "backtrack": False, "stream_outputs": [{"name": "TikTok test", "stream_server": "rtmp://127.0.0.1:19452/live", "stream_key": "test", "enabled": True}]}]})
     write(config / "plugin_config/aitum-multistream/config.json", {"profiles": [{"name": "Untitled", "outputs": [{"name": "Kick test", "advanced": True, "server": "rtmp://127.0.0.1:19453/live", "key": "test"}]}]})
+
+    if case == "stock-multitrack":
+        # Enhanced broadcasting with its config written here, so OBS asks no service for one.
+        x264 = {"rate_control": "CBR", "bitrate": 300, "keyint_sec": 1, "preset": "ultrafast"}
+        tracks = {
+            "meta": {"service": "test", "schema_version": "2024-06-04", "config_id": ""},
+            "ingest_endpoints": [{"protocol": "RTMP", "url_template": "rtmp://127.0.0.1:19450/live/{stream_key}"}],
+            "encoder_configurations": [
+                {"type": "obs_x264", "width": width, "height": height, "canvas_index": 0, "settings": x264}
+                for width, height in [(320, 180), (160, 90)]
+            ],
+            "audio_configurations": {"live": [{"codec": "ffmpeg_aac", "track_id": 1, "channels": 2, "settings": {"bitrate": 64}}]},
+        }
+        # OBS keeps the text inside JSON, and its settings files double every backslash.
+        text = json.dumps({"text": json.dumps(tracks)}).replace("\\", "\\\\")
+        with (profile / "basic.ini").open("a") as file:
+            file.write("[Stream1]\nEnableMultitrackVideo=true\nMultitrackVideoConfigOverrideEnabled=true\nMultitrackVideoConfigOverride=" + text + "\n")
 
     if case in ("multi-all", "multi-module"):
         vertical = config / "plugin_config/vertical-canvas/config.json"
@@ -158,6 +175,8 @@ def main():
                 free_port(number)
             settings(folder, case, port)
             env = dict(os.environ, DISPLAY=":99", QT_QPA_PLATFORM="xcb", XDG_CONFIG_HOME=str(folder), XDG_DATA_HOME=str(folder / "data"), XDG_CACHE_HOME=str(folder / "cache"), STREAMERZ_TEST_OBS_CASE=case, STREAMERZ_TEST_OBS_PORT=str(port), STREAMERZ_TEST_OBS_SOURCE=SOURCES[base])
+            # Nothing outside: the plugins look for updates, and their question would block OBS.
+            env.update(dict.fromkeys(["http_proxy", "https_proxy", "HTTPS_PROXY", "ALL_PROXY"], "http://127.0.0.1:9"))
             for name in ["WAYLAND_DISPLAY", "OBS_PLUGINS_PATH", "OBS_PLUGINS_DATA_PATH", "STREAMERZ_TEST_OBS_OUTPUT_NAME", "STREAMERZ_TEST_OBS_TARGET_PORT", "STREAMERZ_TEST_OBS_RECONNECT", "STREAMERZ_TEST_OBS_NO_MAIN"]:
                 env.pop(name, None)
             if case == "stock-reconnect": env["STREAMERZ_TEST_OBS_RECONNECT"] = "1"
