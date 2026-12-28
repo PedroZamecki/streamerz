@@ -83,8 +83,7 @@ pub fn offered(saved: i64) -> Vec<Key> {
     if !list.iter().any(|k| k.code == saved) {
         list.extend(by_code(saved));
     }
-    // The keypad goes last: searching "/" or "1" must offer the main keyboard's key first.
-    list.sort_by_key(|k| k.name.starts_with("Num "));
+    order(&mut list);
     // A keyboard can have one sign twice: "\" on a US layout, beside Enter and beside Shift.
     for at in 1..list.len() {
         if list[..at].iter().any(|k| k.name == list[at].name) {
@@ -92,6 +91,12 @@ pub fn offered(saved: i64) -> Vec<Key> {
         }
     }
     list
+}
+
+/// Single signs first and the keypad last: searching "/" or "1" must offer the main keyboard's key
+/// before "Play/Pause" or "Num /".
+fn order(list: &mut [Key]) {
+    list.sort_by_key(|k| (k.name.starts_with("Num "), k.name.chars().count() > 1));
 }
 
 /// The key Keyboard Press names: as this keyboard shows it, or by its keysym.
@@ -456,11 +461,15 @@ mod linux {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_list_offers_the_main_keyboard_before_the_keypad() {
-        let list = super::offered(0);
-        let first = list.iter().position(|k| k.name.starts_with("Num ")).unwrap();
-        assert!(list[first..].iter().all(|k| k.name.starts_with("Num ")));
-        assert!(list.iter().position(|k| k.name == "/").unwrap() < first);
+    fn a_search_offers_the_sign_itself_first() {
+        let key = |name: &str| super::Key {
+            name: name.into(),
+            ..super::super::keys()[0].clone()
+        };
+        // A Brazilian keyboard has "/" at the end of the table, after the media and keypad keys.
+        let mut list = ["Play/Pause", "Num /", "F1", "1", "/"].map(key);
+        super::order(&mut list);
+        assert_eq!(list.map(|k| k.name), ["1", "/", "Play/Pause", "F1", "Num /"]);
     }
 
     use super::*;
