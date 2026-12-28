@@ -234,7 +234,7 @@ Use `check_effect` com a mesma arte para conferir sem imagem. A prévia usa o ma
 Duration vai de 0.25 a 30 segundos e cobre todos os keys. Impact inicia a deformação, a explosão de partículas e as estrelas
 em órbita opcionais. Para usar um GLB, troque parts por `"model":"toy.glb"` e inclua `files` como num visual.
 Use `save_effect` com a arte e o nome Pop. O módulo desenha o rascunho antes de o Streamerz salvar.
-O mesmo arquivo JSON funciona no seletor de efeito personalizado do filtro do OBS.
+O mesmo arquivo JSON pode ser adicionado com **Importar** na Galeria do Streamerz, no OBS.
 
 ```json
 {"op":"play","camera":"Camera","effect":"own:Pop","size":100,"speed":125}

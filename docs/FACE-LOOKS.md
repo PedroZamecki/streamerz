@@ -234,7 +234,7 @@ Use `check_effect` with the same art for a check without a picture. The preview 
 Duration is 0.25 to 30 seconds and covers all keys. Impact starts the bend, particle burst and optional
 orbiting stars. To use a GLB, replace parts with `"model":"toy.glb"` and include `files` as for a look.
 Use `save_effect` with the art and name Pop. The module draws the draft before Streamerz saves it.
-The same JSON file works in the OBS filter's Custom effect picker.
+The same JSON file can be added with **Import** in OBS's Streamerz gallery.
 
 ```json
 {"op":"play","camera":"Camera","effect":"own:Pop","size":100,"speed":125}

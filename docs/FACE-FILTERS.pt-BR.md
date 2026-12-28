@@ -34,7 +34,7 @@ apague esse arquivo da pasta de plugins do OBS.
   Mãos e cabelos soltos podem tremular um pouco, mais no escuro.
 - Alguns visuais esperam por você: abra a boca para o arco-íris, sorria para os corações, pisque um olho para as estrelas, mande um beijo.
 - O OBS salva os visuais que ficam na coleção de cenas. Visuais com tempo terminam no OBS e nunca voltam depois de reiniciar.
-- Só no OBS, adicione os **Filtros faciais do Streamerz** a uma câmera, escolha um visual e clique em **Add layer**.
+- Só no OBS, abra **Painéis > Galeria do Streamerz**, escolha uma câmera e clique num visual ou efeito. **Importar** adiciona os seus.
   Defina atalhos em Configurações, Atalhos. Stream Deck, Streamer.bot e scripts também podem enviar
   [pedidos de fornecedor](https://github.com/PedroZamecki/streamerz-obs/blob/main/docs/PROTOCOL.md).
 

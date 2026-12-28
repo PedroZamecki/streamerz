@@ -34,7 +34,7 @@ delete that file from OBS's plugin folder.
   Hands and loose hair can flicker a little, more so in the dark.
 - Some looks wait for you: open your mouth for the rainbow, smile for the hearts, wink for the stars, send a kiss.
 - OBS saves lasting looks in its scene collection. Timed looks end in OBS and never replay after a restart.
-- In OBS alone, add **Streamerz face filters** to a camera, choose a look and press **Add layer**.
+- In OBS alone, open **Docks > Streamerz gallery**, pick a camera and click a look or an effect. **Import** adds your own.
   Bind shortcuts in Settings, Hotkeys. Stream Deck, Streamer.bot and scripts can also send
   [vendor requests](https://github.com/PedroZamecki/streamerz-obs/blob/main/docs/PROTOCOL.md).
 
