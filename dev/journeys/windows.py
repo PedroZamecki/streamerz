@@ -7,7 +7,10 @@ from pathlib import Path
 import os
 import re
 import signal
+import subprocess as sp
 import time
+
+from floating import stop
 
 PAGE = """<!doctype html><style>body{margin:0;background:white;color:black;font:700 24px sans-serif}
 main{position:fixed;inset:0;background:white}aside{background:#6d28d9;color:white;padding:16px}
@@ -36,6 +39,30 @@ class Quiet(SimpleHTTPRequestHandler):
 def shown(w, name):
     """A page is on the screen once it is loaded."""
     return (w.ask("StreamerzFloatingChat", op="read", window=name)["window"] or {}).get("page") == "ready"
+
+
+def shortcuts(w):
+    if w.desk.wayland:
+        # A test desktop has a keyboard only while one types. Without one, a window is never active.
+        w.stack.callback(stop, sp.Popen(["wtype", "-s", "100000", "-k", "Shift_L"], env=w.desk.env))
+    w.start()
+    w.observe("Start Streamerz", "Floating is in the sidebar.", "Floating")
+    w.click("Floating", "The page offers a new window.", "New window")
+    w.click("New window", "The form asks for a name.", "Name", role="Button")
+    w.click("Screen and size", "One button sets the lock shortcut.", "Record shortcut")
+    w.click("Record shortcut", "The recorder explains how to cancel.", "Press the keys")
+    w.keys("Escape")
+    w.observe("Press Esc", "The form stays open with no shortcut.", "Record shortcut")
+    w.click("Record shortcut", "The next press belongs to the recorder.", "Press the keys")
+    if w.desk.wayland:
+        w.desk.run("wtype", "-s", "120", "-M", "ctrl", "-k", "k", "-m", "ctrl")
+    else:
+        w.keys("ctrl+k")
+    w.observe("Press Ctrl+K", "The shortcut appears and the palette stays closed.", "Ctrl+K")
+    w.click("Choose from list", "The manual picker offers modifiers and a key list.", "Shift")
+    w.click("Shift", "Shift joins the shortcut.", "Ctrl+Shift+K")
+    w.click("Clear", "The shortcut is off.", "Record shortcut")
+    w.click("Cancel", "The new window is discarded.", lambda: not w.has("Cancel"))
 
 
 def windows(w):
