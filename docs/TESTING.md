@@ -294,7 +294,8 @@ request, and the next version starts this section again.
 | `dev/busy.py`, against 1.17.0 built here | The same: a start in 7 ms, 17 to 199 us a message, the slowest 0.3 to 0.4 ms |
 | `dev/crash.py` on the release build | Back with OBS within 0.3 s after each crash, stays closed after the fourth |
 | streamerz-obs: `ctest`, the Python tests, the commit rule, the release build against the pinned headers | 20 of 20, 10 of 10, passed |
-| streamerz-web: `npm run check` | 98 unit, 5 MCP, 44 browser and 3 account tests passed |
+| streamerz-web: `npm run check` | 99 unit, 5 MCP, 45 browser and 3 account tests passed |
+| Every page of the website's dev server, two sizes, both languages | 246 addresses each. Found and fixed: preview pages 404 in dev, search dead on two guides, three layout faults |
 | Not run | Windows (the laptop didn't answer), a camera and a real person, `shellcheck`, Hyprland itself, release packaging, signing, live accounts, GitHub-only checks |
 
 ## Desktop journeys, 2026-12-26
