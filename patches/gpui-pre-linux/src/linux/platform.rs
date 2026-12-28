@@ -1382,6 +1382,32 @@ pub(super) fn keystroke_from_xkb(
     mut modifiers: gpui::Modifiers,
     keycode: Keycode,
 ) -> gpui::Keystroke {
+    // Shortcuts need the key on this layout before Shift, Caps Lock or compose,
+    // including a distinct keypad and the original Shift bit. Never guess US positions.
+    if streamerz_live::shortcut::recording() {
+        let map = state.get_keymap();
+        let layout = state.key_get_layout(keycode);
+        let base = map.key_get_syms_by_level(keycode, layout, 0);
+        let shifted = map.key_get_syms_by_level(keycode, layout, 1);
+        let key = match (base, shifted) {
+            _ if state.mod_name_is_active("Mod5", xkb::STATE_MODS_EFFECTIVE)
+                || state.mod_name_is_active("Mod3", xkb::STATE_MODS_EFFECTIVE) => String::new(),
+            // XKB puts keypad digits (Num Lock) and some layouts' number rows on level two.
+            ([first], [second]) if first.is_keypad_key()
+                || second.key_char().is_some_and(|c| c.is_ascii_digit()) =>
+            {
+                xkb::keysym_get_name(*second)
+            }
+            ([sym], _) => xkb::keysym_get_name(*sym),
+            _ => String::new(),
+        };
+        return gpui::Keystroke {
+            key: format!("xkb:{key}"),
+            key_char: None,
+            modifiers,
+        };
+    }
+
     let key_utf32 = state.key_get_utf32(keycode);
     let key_utf8 = state.key_get_utf8(keycode);
     let key_sym = state.key_get_one_sym(keycode);

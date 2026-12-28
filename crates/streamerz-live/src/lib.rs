@@ -19,6 +19,7 @@
 //! [`slot`] when it draws the image. This crate knows no graphics library.
 pub mod layer;
 pub mod refresh;
+pub mod shortcut;
 #[cfg(test)]
 mod tests;
 

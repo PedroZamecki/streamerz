@@ -1633,6 +1633,19 @@ fn parse_normal_key(
     lparam: LPARAM,
     mut modifiers: Modifiers,
 ) -> Option<(Keystroke, bool)> {
+    // RegisterHotKey uses the virtual key. Converting to text first loses keypad,
+    // media and shifted keys. Right Alt with synthetic Ctrl is indistinguishable
+    // from AltGr. A non-extended navigation key can be a keypad key with Num Lock off.
+    if streamerz_live::shortcut::recording() {
+        let extended = lparam.0 & (1 << 24) != 0;
+        let ambiguous = (modifiers.control && is_virtual_key_pressed(VK_RMENU))
+            || (vkey == VK_RETURN && extended)
+            || (!extended && matches!(vkey, VK_HOME | VK_END | VK_PRIOR | VK_NEXT
+                | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_INSERT | VK_DELETE));
+        let key = if ambiguous { String::new() } else { format!("vk:{}", vkey.0) };
+        return Some((Keystroke { key, modifiers, key_char: None }, false));
+    }
+
     let (key_char, prefer_character_input) = process_key(vkey, lparam.hiword());
 
     let key = parse_immutable(vkey).or_else(|| {
