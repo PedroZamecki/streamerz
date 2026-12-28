@@ -35,3 +35,21 @@ def command(w):
             w.click("Save", "The editor closes and the command stays enabled.", lambda: not w.has("Reply text"))
     w.click("Delete", "A confirmation names !journey.", "Delete !journey")
     w.click("Delete !journey", "Only built-in commands remain.", lambda: not w.has("!journey"))
+
+
+def tiktok_sending(w):
+    """A live can be read while the paired browser is gone. Never launch it in dev mode."""
+    w.start(tiktok=dict(bridgeToken="ab" * 32, manualConnect=True))
+    w.expected.append(r"\[WARN\] TikTok: TikTok chat cannot send\. Open the browser with the Streamerz extension and check Accounts > TikTok\.")
+    w.expected.append(r"\[WARN\] Keyring unavailable .*")
+    w.observe("Start with a paired browser offline", "Accounts is available in the sidebar.", "Accounts")
+    w.click("Accounts", "The platform tabs include TikTok.", lambda: w.entries("TikTok"))
+    tab = next(e["label"] for e in w.entries("TikTok") if e["label"].split(",")[0] == "TikTok")
+    w.click(tab, "The browser account is waiting for the extension.", "Set up")
+    w.ask("SimulateChatConnection", platform="tiktok", connected=True)
+    w.observe("The live starts without the browser", "The browser account explains how to restore sending.",
+              lambda: "TikTok chat cannot send" in w.log.read_text(), seconds=12)
+    w.click("Set up", "The same warning and the available browsers are visible.", "Close")
+    w.click("Close", "The browser account still needs attention.", "Set up")
+    w.ask("SimulateChatConnection", platform="tiktok", connected=False)
+    w.observe("The live ends", "The warning clears and the browser account returns to waiting.")
