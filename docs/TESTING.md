@@ -405,3 +405,21 @@ Linux, on the combined branch after both fixes and the reopen switch.
 | `dev/journeys.py run shortcuts command` | `shortcuts` passed. `command` passed its steps, with two marginal slow ones while the load was 4 to 8 |
 | `dev/crash.py` on the release build | Back and connected to OBS in 0.3 s; stays closed after the fourth crash and after quit |
 | `dev/hidden.py`, 1.17.0 then 1.17.1, run twice with the order swapped | 1.17.0: 6.6 to 6.8 MB alone, 13.1 to 13.7 MB with OBS. 1.17.1: 6.4 to 6.6 MB alone, 12.9 to 13.5 MB with OBS. Idle CPU 0.00% in every run |
+
+## Windows pass for TikTok recovery, OBS outputs and shortcuts, 2026-12-28
+
+On a real Windows 11 laptop with a Brazilian keyboard, at 8a313f06 (module 9c7684e, extension e9dbd92).
+
+| Check | Result |
+| --- | --- |
+| fmt, clippy, fast and release builds | Passed |
+| `cargo test --workspace`, window tests | Passed. `scenario::tests::scenarios` (files) failed once in eight runs, unchanged by this version |
+| `dev/ui-smoke.py` (both languages), `dev/windows-crash.py` | Passed |
+| Hidden with OBS, release | 4.4 MB of its own, 0.00% CPU (1.17.0: 4.3 MB) |
+| Shortcuts, real presses | The Brazilian punctuation keys, keypad `,` and `.` and Keyboard Press work. Print Screen with Ctrl or Alt fires; alone, Windows opens screen capture instead (the form now says so) |
+| TikTok sending, Brave with a scratch profile | Started in the background and linked in under 1 s with no window and unmoved focus; the switch turns it off; the warning reaches the notification center. Not tried: a real live |
+| OBS 32.1.2 and portable 33.0.3, with and without the module | Outputs shown and all stopped, local receivers only |
+| Portable OBS | It does not read `%ProgramData%`, where Streamerz installs the module |
+| Not run | A module install into `%ProgramData%` for a normal OBS 33 |
+
+After this pass the key list got the keypad last and the Print Screen note; both were tested on Linux only.
