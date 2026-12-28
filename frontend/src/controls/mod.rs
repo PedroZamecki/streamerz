@@ -28,6 +28,7 @@ pub mod prompt;
 pub mod reads;
 pub mod rows;
 pub mod sections;
+pub mod shortcut;
 pub mod slot;
 pub mod tabs;
 pub mod tiles;

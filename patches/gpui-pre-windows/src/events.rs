@@ -1642,7 +1642,14 @@ fn parse_normal_key(
             || (vkey == VK_RETURN && extended)
             || (!extended && matches!(vkey, VK_HOME | VK_END | VK_PRIOR | VK_NEXT
                 | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_INSERT | VK_DELETE));
-        let key = if ambiguous { String::new() } else { format!("vk:{}", vkey.0) };
+        // The same code is another sign on another layout: it goes along, to be told apart.
+        let sign = match vkey.0 {
+            0xba..=0xe2 => char::from_u32(unsafe { MapVirtualKeyW(vkey.0.into(), MAPVK_VK_TO_CHAR) } & 0xffff)
+                .filter(|c| !c.is_control()),
+            _ => None,
+        };
+        let sign = sign.map(String::from).unwrap_or_default();
+        let key = if ambiguous { String::new() } else { format!("vk:{}{sign}", vkey.0) };
         return Some((Keystroke { key, modifiers, key_char: None }, false));
     }
 

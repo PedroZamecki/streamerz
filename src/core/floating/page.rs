@@ -319,7 +319,8 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
     let names = std::iter::once(tr("floating.off").to_owned())
         .chain(keys.iter().map(|k| k.name.clone()))
         .collect();
-    f.pick("keyCode", item, codes, names, ANY);
+    f.pick("keyCode", item, codes, names, ANY)["widget"]["shortcut"] =
+        crate::hotkeys::shortcut::lock(s.key_code, s.modifier_mask, &options::MASKS);
     let code = if s.key_code == 0 { 120 } else { s.key_code };
     let masks = options::MASKS.iter().map(|m| json!(m)).collect();
     // Without a key it says the modifiers alone.
@@ -332,7 +333,7 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
             }
         })
         .into();
-    f.pick("modifierMask", item, masks, names, ANY);
+    f.pick("modifierMask", item, masks, names, ANY)["hidden"] = true.into();
     f.part(from, tr("floating.place"));
 
     let from = f.fields.len();

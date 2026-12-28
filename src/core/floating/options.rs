@@ -41,25 +41,14 @@ pub fn sections(e: &Engine) -> Vec<Value> {
         if cfg!(windows) {
             main.push(option("excludeCapture", tr("floating.capture")))
         }
-        let mut keys = vec![tr("floating.off").to_owned()];
-        keys.extend(crate::hotkeys::keys().iter().map(|k| k.name.clone()));
-        let index = crate::hotkeys::keys()
-            .iter()
-            .position(|k| k.code == s.key_code)
-            .map_or(0, |n| n + 1);
-        main.push(row("keyCode", tr("floating.keyCode"), "", choice(index, keys)));
-        if index > 0 {
-            let labels = MASKS.map(|mask| crate::hotkeys::label(s.key_code, mask));
-            main.push(row(
-                "modifierMask",
-                tr("floating.modifierMask"),
-                "",
-                choice(
-                    MASKS.iter().position(|m| *m == s.modifier_mask).unwrap_or(0),
-                    labels.into(),
-                ),
-            ));
-        }
+        main.push(row(
+            "keyCode",
+            tr("floating.keyCode"),
+            "",
+            json!({
+                "type":"shortcut", "shortcut":crate::hotkeys::shortcut::trigger(s.key_code, s.modifier_mask)
+            }),
+        ));
     }
     let mut groups = vec![section(tr("floating.window"), "app-window", main)];
     if !s.enabled {
@@ -131,6 +120,14 @@ pub fn sections(e: &Engine) -> Vec<Value> {
 pub fn set(e: &Rc<Engine>, key: &str, value: &Value) -> Result<Value, String> {
     let index = value.as_u64().map_or(usize::MAX, |n| n as usize);
     let bad = || problem(key, tr("windows.choice"));
+    if key == "keyCode" && value.is_object() {
+        // One settings change, so an intermediate combination is never registered.
+        update(
+            e,
+            &json!({"keyCode":value["keyCode"],"modifierMask":value["modifierMask"]}),
+        )?;
+        return Ok(json!({"accepted":true}));
+    }
     let v = match key {
         "screen" => screens(e, &settings(e)).get(index).ok_or_else(bad)?.clone().into(),
         "keyCode" if index == 0 => 0.into(),

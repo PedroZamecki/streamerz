@@ -1162,6 +1162,10 @@ mod tests {
                 options::set(&e, k, &v).unwrap();
             }
             assert_eq!(settings(&e).look, "compact");
+            options::set(&e, "keyCode", &json!({"keyCode":-4095,"modifierMask":10})).unwrap();
+            assert_eq!((settings(&e).key_code, settings(&e).modifier_mask), (-4095, 10));
+            assert!(options::set(&e, "keyCode", &json!({"keyCode":65,"modifierMask":16})).is_err());
+            assert_eq!((settings(&e).key_code, settings(&e).modifier_mask), (-4095, 10));
             assert!(options::set(&e, "keyCode", &json!(99999)).is_err());
             assert!(options::set(&e, "screen", &json!(99999)).is_err());
             assert!(options::set(&e, "seconds", &json!("0")).is_err());

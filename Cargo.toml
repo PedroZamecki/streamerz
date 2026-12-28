@@ -169,7 +169,8 @@ wat = "1"
 tray-icon = { path = "patches/tray-icon" }
 # Falls back to Direct3D's software renderer (WARP) when no GPU can draw the window. An image that changes by itself
 # (crates/streamerz-live) is presented without drawing the window again, and a window with nothing to draw is no
-# longer woken at every refresh of the screen.
+# longer woken at every refresh of the screen. While a shortcut is recorded (streamerz_live::shortcut) a key comes as
+# its virtual key: GPUI's names lose the keypad, the media keys and what Shift was held with.
 gpui-pre-windows = { path = "patches/gpui-pre-windows" }
 # blocking 1.7.0 keeps idle pool threads forever, each waking twice a second (the renderer's only idle
 # wakeups on Wayland): a one-character fix lets them end after half a second of no work.
@@ -179,6 +180,8 @@ blocking = { path = "patches/blocking" }
 # presented without drawing the window again, and on Wayland it is a surface of its own, under the window or over it
 # (src/linux/wayland/planes.rs): the window doesn't even present. Its system notifications and keyring, which
 # nothing here calls, are left out: they brought a second zbus and 26 crates.
+# While a shortcut is recorded a key comes as its keysym, for the same reason, and a held key on X11 repeats without
+# made-up releases, as it does elsewhere.
 gpui-pre-linux = { path = "patches/gpui-pre-linux" }
 # The window asked for Vulkan and OpenGL at once, and opening OpenGL loads its whole driver (EGL, Mesa's
 # gallium and LLVM: about 25 MB) even when Vulkan draws: OpenGL is asked for only when Vulkan can't.

@@ -5,6 +5,7 @@ mod stream;
 use super::{
     form::Form,
     rows::{KeyMenu, Rows},
+    shortcut::{Changed, Shortcut},
 };
 use crate::send;
 use crate::theme::{
@@ -54,6 +55,7 @@ pub struct Sections {
     domain: String,
     /// Where responses to this page's requests come back, as an id prefix.
     route: String,
+    shortcut: Option<(Entity<Shortcut>, Subscription)>,
     selects: HashMap<String, Entity<SelectState<Vec<String>>>>,
     inputs: HashMap<String, Entity<InputState>>,
     /// Last value sent to or confirmed by the core for each text setting.
@@ -103,6 +105,7 @@ impl Sections {
             domain: model["domain"].as_str().unwrap_or_default().to_owned(),
             model: std::rc::Rc::new(Value::Null),
             route,
+            shortcut: None,
             selects: HashMap::new(),
             inputs: HashMap::new(),
             sent_text: HashMap::new(),
@@ -184,11 +187,27 @@ impl Sections {
     }
 
     pub fn update_model(&mut self, model: Value, window: &mut Window, cx: &mut Context<Self>) {
+        let mut shortcut = None;
         for section in model["sections"].as_array().into_iter().flatten() {
             for row in section["rows"].as_array().into_iter().flatten() {
                 let key = row["key"].as_str().unwrap_or_default().to_owned();
                 let control = &row["control"];
                 match control["type"].as_str() {
+                    Some("shortcut") => {
+                        let spec = &control["shortcut"];
+                        if let Some((field, sub)) = self.shortcut.take() {
+                            if control_of(&self.model, &key) != Some(control) {
+                                field.update(cx, |field, cx| field.show(spec, cx));
+                            }
+                            shortcut = Some((field, sub));
+                        } else {
+                            let field = cx.new(|cx| Shortcut::new(spec, cx));
+                            let sub = cx.subscribe(&field, move |this, field, _: &Changed, cx| {
+                                this.set(&key, field.read(cx).setting());
+                            });
+                            shortcut = Some((field, sub));
+                        }
+                    }
                     Some("select") => {
                         let options: Vec<String> = control["options"]
                             .as_array()
@@ -206,7 +225,8 @@ impl Sections {
                             Some(select) => {
                                 // The items follow the model (a new language renames them); `self.model`
                                 // still holds the ones the box shows.
-                                let renamed = options_of(&self.model, &key) != Some(&control["options"]);
+                                let renamed =
+                                    control_of(&self.model, &key).map(|c| &c["options"]) != Some(&control["options"]);
                                 if renamed || select.read(cx).selected_index(cx) != selected {
                                     select.update(cx, |select, cx| {
                                         if renamed {
@@ -279,6 +299,7 @@ impl Sections {
                 }
             }
         }
+        self.shortcut = shortcut;
         let endpoints = |v: &Value| {
             v["sections"]
                 .as_array()
@@ -971,6 +992,11 @@ impl Sections {
             line
         };
         match control["type"].as_str() {
+            Some("shortcut") => div()
+                .w(px(300.))
+                .max_w_full()
+                .children(self.shortcut.as_ref().map(|(field, _)| field.clone()))
+                .into_any_element(),
             Some("switch") => {
                 let key = key.to_owned();
                 let mut line = div()
@@ -1036,14 +1062,14 @@ impl Sections {
     }
 }
 
-/// The options the select of row `key` has in `model`.
-fn options_of<'a>(model: &'a Value, key: &str) -> Option<&'a Value> {
+/// The control of row `key` in `model`.
+fn control_of<'a>(model: &'a Value, key: &str) -> Option<&'a Value> {
     model["sections"]
         .as_array()?
         .iter()
         .flat_map(|section| section["rows"].as_array().into_iter().flatten())
         .find(|row| row["key"] == key)
-        .map(|row| &row["control"]["options"])
+        .map(|row| &row["control"])
 }
 
 /// A card's frame: rounded, bordered, a shade apart from the page.

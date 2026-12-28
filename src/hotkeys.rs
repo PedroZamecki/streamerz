@@ -10,6 +10,8 @@
 //! - Linux on Wayland, clicks: the mice themselves (`devinput`), once the user allows it: Wayland gives
 //!   no program the clicks made in other windows.
 
+pub mod shortcut;
+
 use crate::engine::Engine;
 use crate::model::Obj;
 use serde_json::{json, Value};
@@ -198,7 +200,10 @@ pub fn keys_field(code: i64, mask: i64) -> (Value, Value) {
         json!({"key": "key", "label": tr("field.key"), "widget": {"kind": "text"}, "value": value["key"],
         "choices": list, "strict": true, "allowEmpty": code == 0, "line": 1}),
     );
-    (json!({"kind": "parts", "parts": parts}), value)
+    (
+        json!({"kind": "parts", "parts": parts, "shortcut":shortcut::trigger(code,mask)}),
+        value,
+    )
 }
 
 /// The part of a trigger's form that says how it is caught here, with the button that allows reading
@@ -251,6 +256,9 @@ pub async fn change_access(req: &Value) -> Result<Value, String> {
 
 /// "Ctrl+Shift+F14", as the form shows it.
 pub fn label(code: i64, mask: i64) -> String {
+    if code == 0 {
+        return crate::i18n::tr("floating.off").to_owned();
+    }
     let key = by_code(code).map_or_else(|| format!("key {code}"), |k| k.name.clone());
     let mut parts: Vec<String> = MODS
         .iter()

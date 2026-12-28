@@ -96,7 +96,7 @@ happens twice?
 | a film the OBS module plays | its file is missing, cut short or damaged | the last picture stays, and the file is tried again after 2 seconds, then 4, up to a minute |
 | Own servers (WebSocket, HTTP, UDP, Stream Deck, custom) | another program holds the port | shown as an error, taken as soon as it is free, the error goes away |
 | Browser extension | the browser, a tab or Streamerz restarts | connects again and follows the same live |
-| Shortcut recording | Cancel, focus loss, window closes or crashes | the window releases its grabs for capture. Ending capture or losing the renderer pipe restores the current shortcuts, including edits made elsewhere |
+| Shortcut recording | Cancel, focus loss, window closes or crashes | Streamerz lets its own shortcuts go while it records. They come back once the recorded key is let go, or when the recording is cancelled, the window loses focus or its process ends, with any change made meanwhile |
 | Hotkeys | Hyprland loads its settings again, the desktop's portal restarts | given to the desktop again |
 | Allow button of Key Press and Mouse Click (Wayland) | the password window is closed, or there is none to ask with | nothing changes, the form says so and the button stays; without polkit it asks in a terminal |
 | MIDI | plugged in later, or unplugged and back | listened to |

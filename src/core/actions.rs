@@ -1433,6 +1433,12 @@ fn automation_form(
     {
         out["okLabel"] = tr("btn.add").into();
     }
+    if !trigger && edit::kind(&item) == 1012 {
+        let name = field(&item, "key");
+        let flags = item.get("modifiers").and_then(Value::as_i64).unwrap_or_default();
+        out["fields"][0]["widget"]["shortcut"] = crate::hotkeys::shortcut::keyboard(name, flags);
+        out["fields"][1]["hidden"] = true.into();
+    }
     if edit::kind(&item) == 99886 {
         let field = &mut out["fields"][0];
         field["choices"] = super::floating::choices(engine).into();

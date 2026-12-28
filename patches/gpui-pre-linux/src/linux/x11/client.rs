@@ -488,6 +488,20 @@ impl X11Connection {
                 &xkb::SelectEventsAux::new(),
             ),
         )?;
+        // A held key repeats as presses only, as on Wayland and Windows. Without this each repeat
+        // starts with a made-up release, and the recorder can't tell when the key is really let go.
+        get_reply(
+            || "Failed to ask for detectable auto repeat",
+            xcb_connection.xkb_per_client_flags(
+                xkb::ID::USE_CORE_KBD.into(),
+                xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT,
+                xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT,
+                xkb::BoolCtrl::default(),
+                xkb::BoolCtrl::default(),
+                xkb::BoolCtrl::default(),
+            ),
+        )
+        .log_err();
 
         let xkb_context = new_xkb_context()?;
         let xkb_device_id = xkbc::x11::get_core_keyboard_device_id(&xcb_connection);
