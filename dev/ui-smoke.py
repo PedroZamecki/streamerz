@@ -321,6 +321,32 @@ def main():
                         before = None if now == before else now
                         time.sleep(.2)
                     assert not footer_close(), f"Close left {name} open"
+                def open_action_layout():
+                    # An open action with a trigger and a sub-action shows every row of buttons under its
+                    # lists: `overflow` fails on one too narrow for its words.
+                    def ask(request, **values):
+                        reply = ws.ask(dict(values, request=request, id="layout-open"))
+                        assert reply["status"] == "ok", reply
+                        return reply
+                    action = ask("StreamerzEditEntity", kind="act:action_add", changes=[{"field": 0, "value": "Open action"}])["saved"]
+                    for kind, code in (("act:trigger_add", "101"), ("act:sub_add", "99900")):
+                        form = ask("StreamerzEntityForm", kind=kind, actionId=action, code=code, anchor="")
+                        ask("StreamerzEditEntity", kind=form["kind"], changes=[])
+                    for width, height in ((1280, 900), (1100, 800), (540, 700)):
+                        resize(width, height)
+                        load_page("Actions")
+                        click("Open action")
+                        deadline = time.monotonic() + 10
+                        while not json.loads(ui("bounds " + strings["actions.triggers_heading"] + ": ")):
+                            assert time.monotonic() < deadline, "the action did not open"
+                            time.sleep(.05)
+                        # Off the row, so its tooltip isn't measured: the page's right margin.
+                        left, top, across, down = (float(n) for n in re.search(r" at (-?[\d.]+),(-?[\d.]+) ([\d.]+)x([\d.]+) shown", ui("windows")).groups())
+                        hands("mousemove", str(round(left + across - 5)), str(round(top + down / 2)), "click", "1")
+                        time.sleep(.3)
+                        no_overflow(f"action-open-{width}")
+                        shot(f"action-open-{width}")
+                    ask("StreamerzCoreAction", domain="actions", action="action_delete", itemId=action)
                 def layout_pass():
                     for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Faces", "Sounds", "Log", "Settings", "Addons", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                         if args.page and page.casefold() != args.page.casefold():
@@ -461,7 +487,9 @@ def main():
                                 close_btn = footer_close()[0]
                                 assert len(add_btns) == 1 and len(obs_btns) == 1, (add_btns, obs_btns)
                                 assert add_btns[0]["w"] > 40 and obs_btns[0]["w"] > 40, (add_btns[0], obs_btns[0])
-                                assert abs(add_btns[0]["y"] - obs_btns[0]["y"]) < 4, (add_btns[0], obs_btns[0])
+                                # One line where the three fit whole; a narrow window wraps them rather than cut one.
+                                if width == 1100:
+                                    assert abs(add_btns[0]["y"] - obs_btns[0]["y"]) < 4, (add_btns[0], obs_btns[0])
                                 assert add_btns[0]["y"] + add_btns[0]["h"] < close_btn["y"], (add_btns[0], close_btn)
                                 shot(f"examples-{width}")
                                 if width in (540, 1100):
@@ -526,6 +554,8 @@ def main():
                                     no_overflow(f"{option['id']}-{width}")
                                     assert shot(f"{option['id']}-{width}") == (width, height)
                                 select_section(options[0])
+                        if page == "Actions":
+                            open_action_layout()
                     if args.page:
                         return
                     # Every linked action must remain reachable, including beyond the first row.

@@ -2,6 +2,7 @@
 
 use crate::Frontend;
 use gpui_kit::component::WindowExt;
+use gpui_kit::test::TestWindowExt;
 use gpui_kit::*;
 use serde_json::json;
 
@@ -366,7 +367,18 @@ fn run(command: &str, view: &Entity<Frontend>, window: &mut Window, cx: &mut App
                 .collect::<Vec<_>>()
                 .join("\n")
         }
-        "overflow" => json!(overflow(window)).to_string(),
+        // A new frame, so the buttons drawn now report the ones cut off.
+        "overflow" => {
+            crate::controls::body::clipped_bodies();
+            window.render_frame(cx);
+            let cut = crate::controls::body::clipped_bodies().into_iter().map(|at| {
+                json!({"cut button": true, "x": f32::from(at.origin.x).round(), "y": f32::from(at.origin.y).round(),
+                    "w": f32::from(at.size.width).round()})
+            });
+            let mut found = overflow(window);
+            found.extend(cut);
+            json!(found).to_string()
+        }
         "panic" => {
             let msg = argument.trim();
             panic!("{}", if msg.is_empty() { "simulated ui panic" } else { msg });

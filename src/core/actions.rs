@@ -568,7 +568,7 @@ fn editor(config: &crate::Config, action: &Action, ready: &super::requirements::
         "searchHint": tr("actions.search_subactions"),
         "detail": {"title": group, "text": trf("actions.action_details_desc", &[("triggers", &action.triggers.len().to_string()), ("subactions", &action.sub_actions.len().to_string())])},
         "triggers": {"title": tr("actions.triggers_heading"), "empty": tr("actions.empty_triggers"), "perRow": 6, "nodes": triggers, "buttons": trigger_buttons},
-        "subs": {"title": tr("actions.subactions_heading"), "searchHint": tr("actions.search_subactions"), "empty": tr("actions.empty_subactions"), "perRow": 7, "nodes": subs, "buttons": sub_buttons}})
+        "subs": {"title": tr("actions.subactions_heading"), "searchHint": tr("actions.search_subactions"), "empty": tr("actions.empty_subactions"), "perRow": 8, "nodes": subs, "buttons": sub_buttons}})
 }
 
 /// `StreamerzCoreView` for `actions` (the tree and the open action's editor) and `actions_picker`.

@@ -11,6 +11,7 @@ pub mod find;
 pub mod flow;
 pub mod form;
 pub mod gallery;
+pub mod grid;
 pub mod health;
 pub mod images;
 pub mod layer;
