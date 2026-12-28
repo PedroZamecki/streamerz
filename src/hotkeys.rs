@@ -401,12 +401,31 @@ pub fn hyprland_lua() -> bool {
 /// Running listeners.
 #[derive(Default)]
 pub struct Live {
+    recording: bool,
     combos: Vec<(i64, i64)>,
     mouse: bool,
     #[cfg(not(windows))]
     task: Option<crate::emote_events::Abort>,
     #[cfg(windows)]
     thread: Option<win::Listener>,
+}
+
+/// Owned by one renderer pipe. Even a cancelled serve future puts the shortcuts back.
+pub struct Recording(Rc<Engine>);
+
+impl Recording {
+    pub fn start(engine: &Rc<Engine>) -> Self {
+        engine.hotkeys.borrow_mut().recording = true;
+        engine.hotkeys_sync();
+        Self(engine.clone())
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.0.hotkeys.borrow_mut().recording = false;
+        self.0.hotkeys_sync();
+    }
 }
 
 impl Engine {
@@ -442,7 +461,11 @@ impl Engine {
 
     /// Start, change or stop listening to match the triggers (cheap when nothing changed).
     pub fn hotkeys_sync(self: &Rc<Self>) {
-        let (combos, mouse) = self.hotkeys_wanted();
+        let (combos, mouse) = if self.hotkeys.borrow().recording {
+            (Vec::new(), self.uses_trigger(T_MOUSE_CLICK))
+        } else {
+            self.hotkeys_wanted()
+        };
         let mut live = self.hotkeys.borrow_mut();
         if live.combos == combos && live.mouse == mouse {
             return;
@@ -475,6 +498,10 @@ impl Engine {
 
     /// A combination was pressed: the Hotkey Press triggers for it.
     pub fn fire_hotkey(self: &Rc<Self>, code: i64, mask: i64) {
+        // A press already queued by the old listener must not run an action during capture.
+        if self.hotkeys.borrow().recording {
+            return;
+        }
         let n = norm(mask);
         let targets: Vec<_> = self
             .config()
@@ -1205,6 +1232,38 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn losing_the_recorder_restores_the_current_shortcuts() {
+        use crate::core::floating;
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions":[]}));
+            let set = |code| {
+                floating::request(
+                    &e,
+                    &json!({"op":"set","settings":{
+                        "enabled":true, "locked":false, "keyCode":code, "modifierMask":3
+                    }}),
+                )
+                .unwrap();
+                e.hotkeys_sync();
+            };
+            set(76);
+            assert_eq!(e.hotkeys.borrow().combos, [(76, 3)]);
+            let pipe = Recording::start(&e);
+            set(77);
+            assert!(e.hotkeys.borrow().combos.is_empty());
+            e.fire_hotkey(77, 3);
+            let locked = || floating::request(&e, &json!({})).unwrap()["settings"]["locked"].clone();
+            assert_eq!(locked(), false);
+            drop(pipe);
+            assert_eq!(e.hotkeys.borrow().combos, [(77, 3)]);
+            e.fire_hotkey(77, 3);
+            assert_eq!(locked(), true);
+            set(0);
+        });
+    }
 
     #[test]
     fn every_modifier_has_its_check_box() {
