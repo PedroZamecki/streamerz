@@ -352,3 +352,25 @@ Windows, `dev/check.py`, `dev/crash.py` and the RSS and idle CPU comparison were
 | `cargo test`: the program and its crates, the window | 2,113 and 312 passed. The shortcut tests also passed as a Windows program under Wine |
 | The layout read from a real Hyprland session | Its own keys were listed. Firing there was not tried |
 | Not run | Real Windows, KDE, GNOME, reading the keyboards on Wayland without the portal |
+
+## TikTok sending comes back by itself, 2026-12-28
+
+Linux, hidden display. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test --workspace`, the extension's 131 tests, `cargo xwin check -p streamerz --tests`,
+the `tiktok-sending` and `command` journeys and `dev/ui-smoke.py` in `en_US` and `pt_BR` passed.
+The first journey pictures showed the warning running out of its card, so it is shorter and wraps now.
+
+The background start was tried with the bundled extension installed in scratch profiles of
+Chromium 159 and Brave 1.101.68, against a stand-in for Streamerz's socket:
+
+| Case | Chromium | Brave |
+|---|---|---|
+| Closed, `--no-startup-window` | connected in 0.3 s, no window, still connected later | the same |
+| Closed, background apps turned off in the browser | starts and ends by itself, not connected: the streamer is told | connected, still there after 38 s |
+| Already open with a window | goes to the open browser, no new window, focus unchanged | the same |
+| Last window closed | stays connected | the same |
+| Last window closed, background apps turned off | the browser ends and the link with it | the same |
+
+Firefox headless holds the profile and keeps the normal window from opening, so it is only told about.
+Not tested: the background start and the notification on real Windows, a real TikTok live,
+`dev/check.py`, `dev/crash.py`, and the RSS and idle CPU comparison.

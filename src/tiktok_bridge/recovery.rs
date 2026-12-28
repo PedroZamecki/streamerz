@@ -50,7 +50,7 @@ impl Bridge {
 
     pub(crate) fn sending_warning(&self) -> Option<&'static str> {
         (self.recovery.phase.get() == Phase::Warned && !self.is_connected())
-            .then(|| crate::i18n::tr("accounts.tiktok_sending.reopen"))
+            .then(|| crate::i18n::tr("accounts.tiktok_sending.away"))
     }
 }
 

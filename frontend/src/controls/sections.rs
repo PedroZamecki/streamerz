@@ -713,12 +713,14 @@ impl Sections {
                     .flex()
                     .items_center()
                     .min_w_0()
+                    // A long reason takes lines of its own under the title instead of leaving the card.
+                    .max_w_full()
                     .gap(px(SPACE_XS))
                     .text_color(color)
                     .text_size(px(FONT_CAPTION))
                     .line_height(px(LINE_CAPTION))
-                    .child(Icon::empty().path(format!("icons/{icon}.svg")).small())
-                    .child(text)
+                    .child(Icon::empty().path(format!("icons/{icon}.svg")).small().flex_shrink_0())
+                    .child(div().min_w_0().child(text))
                     .tooltip(super::tip::tip(tip, true)),
             );
         }

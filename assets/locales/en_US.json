@@ -2161,6 +2161,7 @@
   "accounts.tiktok_sending.page_copied": "Copied",
   "accounts.tiktok_sending.why": "TikTok requires a secure helper extension in your browser to send chat messages with your account. Keep your browser open in the background while streaming so Streamerz can deliver your messages.",
   "accounts.tiktok_sending.reopen": "TikTok chat cannot send. Open the browser with the Streamerz extension and check Accounts > TikTok.",
+  "accounts.tiktok_sending.away": "Can't send. Open the browser with the Streamerz extension.",
   "accounts.tiktok_sending.browser_closed": "Browser is closed. Keep your browser open in the background to send TikTok chat.",
   "accounts.tiktok_sending.installed_running": "Extension added (Browser open)",
   "accounts.tiktok_sending.installed_closed": "Extension added (Browser closed)",
