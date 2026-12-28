@@ -1539,11 +1539,11 @@ fn automation_form(
         out["notes"] = json!(notes);
     }
     // Each field says what it holds, as its reference does.
-    let doc = if trigger { "trigger" } else { "subaction" };
+    let doc = crate::docs::text(if trigger { "trigger" } else { "subaction" }, kind);
     for field in out["fields"].as_array_mut().into_iter().flatten() {
         if field.get("tip").is_none() {
             let key = field["key"].as_str().unwrap_or_default();
-            if let Some(tip) = crate::docs::field_tip(doc, kind, key) {
+            if let Some(tip) = doc.as_deref().and_then(|text| crate::docs::field_tip(text, key)) {
                 field["tip"] = tip.into();
             }
         }
@@ -1794,8 +1794,7 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
                 };
                 let title = labels::trigger_title(edit::kind(&item));
                 let hint = crate::docs::summary("trigger", edit::kind(&item) as u32)
-                    .unwrap_or(tr("actions.trigger_hint"))
-                    .to_owned();
+                    .unwrap_or_else(|| tr("actions.trigger_hint").to_owned());
                 (item, title, hint)
             } else {
                 let mut item = match plugin_pick(code) {
@@ -1832,9 +1831,7 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             let at = trigger_index(action, part(3)).ok_or_else(item_gone)?;
             let item = action.triggers[at].clone();
             let code = edit::kind(&item) as u32;
-            let hint = crate::docs::summary("trigger", code)
-                .unwrap_or(tr("actions.trigger_hint"))
-                .to_owned();
+            let hint = crate::docs::summary("trigger", code).unwrap_or_else(|| tr("actions.trigger_hint").to_owned());
             let mut out = automation_form(
                 engine,
                 &config,
@@ -1868,7 +1865,7 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             let code = edit::kind(&item);
             let title = labels::sub_title(code);
             // What it does, as its reference says it (the fields are right below, by name).
-            let hint = crate::docs::summary("subaction", code as u32).map_or_else(|| title.clone(), str::to_string);
+            let hint = crate::docs::summary("subaction", code as u32).unwrap_or_else(|| title.clone());
             Ok(automation_form(engine, &config, &parts, false, item, title, hint))
         }
         other => Err(format!("no form {other}")),
@@ -4287,12 +4284,12 @@ mod tests {
         );
         assert_eq!(form["status"], "ok", "{form}");
         let hint = form["hint"].as_str().unwrap();
-        assert_eq!(Some(hint), crate::docs::summary("subaction", 581));
+        assert_eq!(Some(hint), crate::docs::summary("subaction", 581).as_deref());
         assert!(!hint.contains("messageId"), "{hint}");
         let message = &form["fields"][field(&form, "messageId")];
         assert_eq!(
             message["tip"].as_str(),
-            crate::docs::field_tip("subaction", 581, "messageId")
+            crate::docs::field_tip(&crate::docs::text("subaction", 581).unwrap(), "messageId")
         );
         assert_eq!(form["fix"]["go"], "Accounts", "{form}");
     }

@@ -420,7 +420,7 @@ fn trigger_summary(code: u32, _raw_name: &str, title: &str, category: &str) -> S
         return crate::i18n::tr("automation.kick_follow_description").into();
     }
     if let Some(text) = crate::docs::summary("trigger", code) {
-        return text.into();
+        return text;
     }
     match code {
         1 => "Fires when triggered programmatically via ExecuteCodeTrigger or external API calls.".into(),
@@ -548,7 +548,7 @@ pub fn sub_action_description(code: u32, name: &str, category: &str) -> String {
 
 fn sub_action_summary(code: u32, name: &str, category: &str) -> String {
     if let Some(text) = crate::docs::summary("subaction", code) {
-        return text.into();
+        return text;
     }
     let said = match code {
         1 => "Plays a sound file.",

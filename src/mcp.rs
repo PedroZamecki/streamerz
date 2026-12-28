@@ -818,7 +818,7 @@ impl Client {
                     .into_iter()
                     .take(limit)
                     .map(|e| {
-                        json!({"kind": e.kind, "code": e.code, "title": e.title, "about": crate::docs::summary(e.kind, e.code).unwrap_or("")})
+                        json!({"kind": e.kind, "code": e.code, "title": e.title, "about": crate::docs::summary(e.kind, e.code).unwrap_or_default()})
                     })
                     .collect();
                 Ok(json!({ "found": found }))
@@ -1480,9 +1480,23 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+/// The language picked in the settings file, empty (the system's) when there is none.
+fn saved_language(config: &[u8]) -> String {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Saved {
+        locale: String,
+    }
+    serde_json::from_slice::<Saved>(config).unwrap_or_default().locale
+}
+
 /// Serve MCP on stdin/stdout until stdin closes.
 pub fn run() {
     crate::set_quiet(true);
+    // Guides are answered here, maybe before the app is reached: speak its language.
+    crate::i18n::set(&saved_language(
+        &std::fs::read(crate::config_path()).unwrap_or_default(),
+    ));
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -1545,6 +1559,13 @@ fn reply(message: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guides_are_in_the_language_of_the_settings() {
+        assert_eq!(saved_language(br#"{"locale":"pt_BR","other":1}"#), "pt_BR");
+        assert_eq!(saved_language(b"{}"), "");
+        assert_eq!(saved_language(b""), "");
+    }
 
     #[test]
     fn core_actions_from_mcp_say_so() {

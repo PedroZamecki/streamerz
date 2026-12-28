@@ -1577,7 +1577,14 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String>
             if config.http.auto_start {
                 crate::oauth::open_browser(&format!("{}/overlays/-/guide", overlays::base(&config)));
             } else {
-                crate::oauth::open_browser("https://github.com/PedroZamecki/streamerz/blob/main/docs/OVERLAYS.md");
+                let page = if crate::i18n::active() == "pt_BR" {
+                    "OVERLAYS.pt-BR.md"
+                } else {
+                    "OVERLAYS.md"
+                };
+                crate::oauth::open_browser(&format!(
+                    "https://github.com/PedroZamecki/streamerz/blob/main/docs/{page}"
+                ));
             }
             accepted
         }
