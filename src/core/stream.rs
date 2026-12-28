@@ -24,6 +24,7 @@
 use super::accounts::same_account as same;
 use super::view::{button, buttons, state};
 use crate::oauth::token_ready;
+use crate::tiktok_bridge::SendError;
 use crate::{
     automation::schema::{F, W},
     engine::Engine,
@@ -1849,7 +1850,7 @@ pub(crate) fn tiktok_title_ready(e: &Rc<Engine>) {
         if !e.tiktok_connected() || b.logged_in() != Some(true) || !access(&e).ready[TIKTOK] {
             return;
         }
-        // Claim it before sending. An answer lost after this point must never cause another POST.
+        // Claimed before sending: an answer lost after this point must never cause another POST.
         let Some((room, title)) = b.pending_title.borrow_mut().take() else {
             return;
         };
@@ -1860,28 +1861,53 @@ pub(crate) fn tiktok_title_ready(e: &Rc<Engine>) {
         }
         crate::core::stream_studio::note_tiktok_title_state("applying", None, None);
         crate::host::changed();
-        match crate::tiktok_bridge::set_stream_title(&e, &title).await {
-            Ok(()) => {
-                crate::webcast::room_titled(&title);
-                e.change(|c| {
-                    if c.tiktok.next_title.trim() == title {
-                        c.tiktok.next_title.clear();
+        let mut tries = 0;
+        let why = loop {
+            match crate::tiktok_bridge::set_saved_title(&e, &title).await {
+                Ok(()) => {
+                    crate::webcast::room_titled(&title);
+                    e.change(|c| {
+                        if c.tiktok.next_title.trim() == title {
+                            c.tiktok.next_title.clear();
+                        }
+                    });
+                    crate::core::stream_studio::note_tiktok_title_state("applied", None, Some(title.clone()));
+                    crate::say(format!("TikTok: set the live's title to the one saved for it: {title}"));
+                    ASKED.set(None);
+                    crate::host::changed();
+                    return;
+                }
+                Err(SendError::Unknown(why)) => break why,
+                Err(failed) => {
+                    tries += 1;
+                    if tries >= TIKTOK_TITLE_TRIES {
+                        break failed.reason().to_owned();
                     }
-                });
-                crate::core::stream_studio::note_tiktok_title_state("applied", None, Some(title.clone()));
-                crate::say(format!("TikTok: set the live's title to the one saved for it: {title}"));
-                ASKED.set(None);
+                }
             }
-            Err(why) => {
-                crate::core::stream_studio::note_tiktok_title_state("failed", Some(why.clone()), None);
-                crate::error(format!(
-                    "TikTok: couldn't confirm the saved title ({why}). It stays saved for the next live."
-                ));
+            tokio::time::sleep(TIKTOK_TITLE_WAIT).await;
+            if e.tiktok().and_then(|t| t.room_id()).as_deref() != Some(room.as_str())
+                || e.config().tiktok.next_title.trim() != title
+            {
+                return;
             }
-        }
+            // Nothing was set and the browser or the live went: the next one that is ready takes it.
+            if !e.tiktok_connected() || b.logged_in() != Some(true) || !access(&e).ready[TIKTOK] {
+                b.pending_title.borrow_mut().get_or_insert((room, title));
+                return;
+            }
+        };
+        crate::core::stream_studio::note_tiktok_title_state("failed", Some(why.clone()), None);
+        crate::error(format!(
+            "TikTok: couldn't confirm the saved title ({why}). It stays saved for the next live."
+        ));
         crate::host::changed();
     });
 }
+
+/// How many times TikTok is asked for the saved title when it says no, and the wait between two.
+const TIKTOK_TITLE_TRIES: u32 = 6;
+const TIKTOK_TITLE_WAIT: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 10_000 });
 
 /// A live started or ended on `platform`: the page says so at once (a read follows, with the rest).
 pub fn live_changed(platform: &str, live: bool) {

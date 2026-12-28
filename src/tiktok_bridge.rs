@@ -762,7 +762,7 @@ impl SendError {
 #[derive(Default)]
 pub struct Bridge {
     recovery: recovery::Recovery,
-    /// The room and title saved at the start of this live, until the first attempt leaves.
+    /// The room and title saved at the start of this live, until an attempt may have reached TikTok.
     pub(crate) pending_title: RefCell<Option<(String, String)>>,
     link: RefCell<Option<Link>>,
     serial: std::cell::Cell<u64>,
@@ -1565,16 +1565,24 @@ fn sent(reply: &Value) -> Result<(), SendError> {
     })
 }
 
-async fn webcast_post(e: &Rc<Engine>, endpoint: &str, mut body: Value) -> Result<(), String> {
+async fn webcast_post(e: &Rc<Engine>, endpoint: &str, body: Value) -> Result<(), String> {
+    webcast_try(e, endpoint, body)
+        .await
+        .map_err(|failed| failed.reason().to_owned())
+}
+
+/// [`webcast_post`], saying whether a failed request may still have reached TikTok.
+async fn webcast_try(e: &Rc<Engine>, endpoint: &str, mut body: Value) -> Result<(), SendError> {
+    let no_live = || SendError::NotSent("TikTok isn't connected to a live".into());
     if !e.tiktok_connected() {
-        return Err("TikTok isn't connected to a live".into());
+        return Err(no_live());
     }
-    let room = e
-        .tiktok()
-        .and_then(|t| t.room_id())
-        .ok_or("TikTok isn't connected to a live")?;
+    let room = e.tiktok().and_then(|t| t.room_id()).ok_or_else(no_live)?;
     let b = &e.tiktok_bridge;
-    let params = b.params().await?;
+    let params = b.params().await.map_err(SendError::NotSent)?;
+    if !b.is_connected() {
+        return Err(SendError::NotSent(NOT_CONNECTED.into()));
+    }
     let mut query: Vec<(&str, String)> = params
         .iter()
         .filter(|(k, _)| k != "room_id")
@@ -1586,17 +1594,22 @@ async fn webcast_post(e: &Rc<Engine>, endpoint: &str, mut body: Value) -> Result
     let url = format!("https://webcast.tiktok.com/webcast/room/{endpoint}/?{}", q.join("&"));
     body["room_id"] = room.into();
     let init = json!({"method": "POST", "headers": {"content-type": "application/json; charset=UTF-8"}, "body": body.to_string()});
-    let (status, json) = b.fetch(&url, init).await?;
+    let (status, json) = b.fetch(&url, init).await.map_err(SendError::Unknown)?;
     let r = answer(status, &json);
     if r.is_err() {
         b.params.borrow_mut().take();
     }
-    r
+    r.map_err(SendError::Refused)
 }
 
 /// Sets stream title on TikTok LIVE for the broadcaster.
 pub async fn set_stream_title(e: &Rc<Engine>, title: &str) -> Result<(), String> {
     webcast_post(e, "update_room", json!({"title": title})).await
+}
+
+/// [`set_stream_title`] for the title saved for a live, which is tried again when that is safe.
+pub(crate) async fn set_saved_title(e: &Rc<Engine>, title: &str) -> Result<(), SendError> {
+    webcast_try(e, "update_room", json!({"title": title})).await
 }
 
 /// Pins a chat comment in TikTok LIVE chat.
@@ -2370,12 +2383,40 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let request: Value = serde_json::from_str(&sent).unwrap();
             assert!(sent.contains("room_id=456"));
-            assert!(b.test_reply(
-                request["id"].as_u64().unwrap(),
-                json!({"status":200,"body":"{\"status_code\":0}"})
-            ));
+            let answer = |sent: &str, reply: Value| {
+                let request: Value = serde_json::from_str(sent).unwrap();
+                assert!(b.test_reply(request["id"].as_u64().unwrap(), reply));
+            };
+            // TikTok said no and the browser went before the next try: it waits for the browser.
+            answer(&sent, json!({"status":503,"body":""}));
+            tokio::task::yield_now().await;
+            b.test_disconnect();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(b.pending_title.borrow().is_some());
+            let mut again = b.test_sender("run-3");
+            b.test_account("pedrozamecki", "42");
+            tiktok_title_ready(&e);
+            let sent = tokio::time::timeout(Duration::from_secs(1), again.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            // A refusal with the browser still there is tried again by itself.
+            answer(&sent, json!({"status":503,"body":""}));
+            let sent = loop {
+                let sent = tokio::time::timeout(Duration::from_secs(1), again.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if sent.contains("/update_room/") {
+                    break sent;
+                }
+                answer(
+                    &sent,
+                    json!({"params": {"aid": "1988", "device_id": "42"}, "page": "page-1"}),
+                );
+            };
+            answer(&sent, json!({"status":200,"body":"{\"status_code\":0}"}));
             tokio::task::yield_now().await;
             assert!(e.config().tiktok.next_title.is_empty());
         });

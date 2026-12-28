@@ -5,7 +5,10 @@ use super::{set_up, Bridge, Engine, EXTENSION_ID};
 use crate::browsers::Browser;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// A browser that keeps closing is started once in this long, however often its link comes and goes.
+const AGAIN: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum Phase {
@@ -20,6 +23,19 @@ enum Phase {
 pub(super) struct Recovery {
     phase: Cell<Phase>,
     task: RefCell<Option<tokio::task::AbortHandle>>,
+    /// When a browser was last started, which outlives the outage it was started for.
+    woke: Cell<Option<Instant>>,
+}
+
+impl Recovery {
+    /// Takes the one start allowed for now.
+    fn may_start(&self) -> bool {
+        let free = self.woke.get().is_none_or(|at| at.elapsed() >= AGAIN);
+        if free {
+            self.woke.set(Some(Instant::now()));
+        }
+        free
+    }
 }
 
 impl Bridge {
@@ -67,7 +83,7 @@ pub(crate) fn recover(e: &Rc<Engine>, waiting: bool) {
         }
         if needed(e) && b.refused().is_empty() {
             b.recovery.phase.set(Phase::Starting);
-            if !cfg!(test) && !e.dev() {
+            if b.recovery.may_start() && !cfg!(test) && !e.dev() {
                 wake(e).await;
             }
             // Allow a sleeping worker's half-minute alarm to fire.
@@ -103,17 +119,17 @@ fn background_command(
     picked: &str,
     folder: &std::path::Path,
 ) -> Option<(&'static str, std::process::Command)> {
-    let mut found = None;
+    let mut found: Option<(&Browser, Option<String>)> = None;
     for b in browsers.iter().filter(|b| picked.is_empty() || b.name == picked) {
         for copy in b.extension_installs(EXTENSION_ID, folder) {
             if copy.state != "enabled" || copy.expected_folder == Some(false) {
                 continue;
             }
+            let profile = (b.data.file_name() != Some(copy.profile.as_ref())).then_some(copy.profile);
             // Firefox headless takes over the profile, even for the next ordinary launch.
-            if found.is_some() || b.is_firefox_based() {
+            if b.is_firefox_based() || found.as_ref().is_some_and(|(at, p)| at.name != b.name || *p != profile) {
                 return None;
             }
-            let profile = (b.data.file_name() != Some(copy.profile.as_ref())).then_some(copy.profile);
             found = Some((b, profile));
         }
     }
@@ -132,7 +148,13 @@ async fn wake(e: &Engine) {
     if !needed(e) || !e.tiktok_bridge.refused().is_empty() {
         return;
     }
-    match tokio::process::Command::from(command).spawn() {
+    let quiet = std::process::Stdio::null;
+    let started = tokio::process::Command::from(command)
+        .stdin(quiet())
+        .stdout(quiet())
+        .stderr(quiet())
+        .spawn();
+    match started {
         Ok(_) => crate::say(format!("TikTok: asked {name} to start in the background for chat")),
         Err(err) => crate::warn(format!("TikTok: couldn't start {name} in the background ({err})")),
     }
@@ -210,6 +232,15 @@ mod tests {
             drop(back);
             tokio::time::sleep(Duration::from_millis(30)).await;
             assert!(b.recovery.phase.get() == Phase::Grace);
+            // The link came and went: the browser isn't started again so soon, only the warning is back.
+            let woke = b.recovery.woke.get();
+            assert!(woke.is_some());
+            recover(&e, true);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(b.sending_warning().is_some());
+            assert_eq!(b.recovery.woke.get(), woke);
+            b.recovery.woke.set(Instant::now().checked_sub(AGAIN));
+            assert!(b.recovery.may_start() && !b.recovery.may_start());
             b.stop_recovery();
             assert!(b.recovery.task.borrow().is_none());
             e.change(|c| c.tiktok.bridge_token.clear());
