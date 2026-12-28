@@ -970,6 +970,8 @@ impl OverlayGeneratorPage {
                 div()
                     .flex()
                     .items_center()
+                    .min_w_0()
+                    .max_w_full()
                     .gap(px(SPACE_XS))
                     .text_size(px(FONT_CAPTION))
                     .text_color(theme::quiet(cx))
@@ -977,9 +979,10 @@ impl OverlayGeneratorPage {
                         Icon::empty()
                             .path(format!("icons/{icon}.svg"))
                             .size(px(12.))
+                            .flex_shrink_0()
                             .text_color(color),
                     )
-                    .child(text),
+                    .child(div().min_w_0().child(text)),
             );
         }
 

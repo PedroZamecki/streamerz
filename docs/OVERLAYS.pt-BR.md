@@ -100,45 +100,47 @@ aqui (com as ações, nos que têm); daí em diante ele é seu: mude as configur
 
 | Exemplo | Mostra | Usa |
 |---|---|---|
-| Clock | A hora do dia | só configurações, o mais simples |
+| Relógio (Clock) | A hora do dia | só configurações, o mais simples |
 | Subathon | Uma contagem regressiva que cresce com inscrições da Twitch, presentes da comunidade e doações correspondentes, mesmo com a página fechada | ações de contagem, `streamerz.countdown`, configurações de duração, cor e fonte |
-| Viewer counter | Os espectadores de cada plataforma e o total, subindo e descendo | o tópico `viewers`, uma configuração `platforms` |
-| Ad break | Um selo com o tempo que falta enquanto a Twitch toca um anúncio | o tópico `ad`, contando a partir da hora do fim |
-| Now playing | A música do app do Spotify neste computador: capa, título, artista e uma barra que a acompanha. Três layouts, com a cor de destaque tirada da capa | `streamerz.song`, `streamerz.position` (não precisa de login no Spotify) |
-| Chat overlay | O chat de todas as plataformas como a página Chat o desenha: selos, emotes de todos os provedores, respostas, eventos | `streamerz.chat`, `streamerz.alerts`, `streamerz.line` |
-| Flying chat | As mensagens atravessam a tela, da direita para a esquerda (danmaku) | `streamerz.chat`, `streamerz.line` |
-| Emote wall | Os emotes do chat sobem pela tela, com limite por mensagem e na tela; a moderação os remove | `streamerz.chat`, imagens de emotes já resolvidas, transformações CSS |
-| Top gifters | Inscrições de presente da Twitch, contadas por ações com a página fechada; mude Period para começar do zero | valores persistentes do grupo, `streamerz.onSettings`, sem escrita pela página |
-| Credits roll | Nomes escolhidos da live rolam uma vez ou em repetição | uma leitura HTTP de `/GetCredits`, uma `list` de seções, uma animação do navegador |
-| Song request queue | Os próximos pedidos do modelo de ação Pedidos de música (Spotify), ou de outro modelo | `streamerz.on`, o tópico `songrequests.queue` ou um array publicado por você |
-| Alerts | Um cartão para cada seguidor, inscrição, presente, cheer, Super Chat, raid e recompensa, na cor da plataforma, com quem fez | `streamerz.alerts`, `streamerz.avatar`, `streamerz.logo` |
-| Alert box | Todos os alertas de todas as plataformas do jeito que você montar: regras com condições (bits, espectadores, meses, moedas), uma imagem, GIF ou vídeo, um som e um texto cada, em fila, no lugar e com as animações que você escolher; pause, pule e repita por uma ação | `streamerz.alerts` com `kind` e `args`, uma `list` de regras, sons e imagens do overlay, um tópico de controle, CSS e HTML seus |
-| TikTok gifts | Cada presente na sua live do TikTok, com uma contagem que cresce ao longo do combo | `streamerz.event("TikTok.Gift")` |
-| Poll | Uma enquete para todas as plataformas: `!poll Question \| One \| Two`, e o público vota digitando um número. Vem com os comandos, as ações e uma doca para controlar | tópicos definidos por uma ação, `streamerz.chat`, `streamerz.say`, uma segunda página |
-| Prize wheel | Uma roleta com fatias suas, cada uma com suas chances. `!spin` a gira e o resultado vai para o chat | um tópico definido por uma ação, uma configuração `list` |
-| Chat dock | O chat com uma caixa para escrever, para uma doca do OBS | `streamerz.chat`, `streamerz.say`, uma página de doca |
-| Goal bar | Uma barra que enche com seguidores, inscrições, cheers ou moedas do TikTok, e mantém a contagem entre reinícios | `streamerz.alerts` com `kind` e `args`, `streamerz.set`, `streamerz.testing` |
-| Starting soon | Uma tela inteira com a sua imagem, uma contagem regressiva e música | configurações `file` (uma imagem e um som) |
-| Buttons dock | Uma doca com um botão para cada ação conectada a ele, e um banner que os botões mostram | `streamerz.actions`, `streamerz.run`, uma configuração `action`, duas páginas |
-| Scene banner | Um título para cada cena do OBS, mostrado quando a cena muda | o evento `Obs.SceneChanged`, uma `list` de cenas, `textStyle`, `gradient`, `position` e duas configurações `animation` |
-| Sound board | Uma doca de botões que tocam os sons do overlay por uma fonte de navegador, para o OBS mixá-los separados | uma página de doca, um tópico, uma segunda página que só toca sons |
-| Read chat aloud | O chat falado na fonte de navegador, uma mensagem depois da outra, com uma legenda de quem está sendo lido | `streamerz.chat`, `streamerz.speak` (`voice.speak`), controles ao vivo Reading e Skip |
-| Studio layers | Chat, alertas de eventos e uma moldura de câmera como fontes separadas do OBS, ou um layout inteiro | Uma configuração Style compartilhada, opções de URL por fonte, controles para limpar o chat e pular alerta |
-| Countdown to | Conta até um dia e hora e então avisa com um som; Try the end mostra agora | configurações `datetime`, `textStyle`, `position`, `animation`, `gradient`, `percent`, `sound` e `button`, `streamerz.css`, `streamerz.place`, `streamerz.animate` |
-| Doodles | Desenhado à mão com um marcador: um gato que acena, segura uma caneca e abraça um coração, janelas, adesivos, letras gordinhas | Seis cenas nas duas orientações, chat, alertas sonoros e nomes de apoiadores guardados; segue o Meu visual |
-| Naturalist | Gravuras recortadas de flores, pássaros e borboletas que batem as asas; a tela de espera é um cartão-postal cujo carimbo faz a contagem | o mesmo |
+| Contador de espectadores (Viewer counter) | Os espectadores de cada plataforma e o total, subindo e descendo | o tópico `viewers`, uma configuração `platforms` |
+| Intervalo comercial (Ad break) | Um selo com o tempo que falta enquanto a Twitch toca um anúncio | o tópico `ad`, contando a partir da hora do fim |
+| Tocando agora (Now playing) | A música do app do Spotify neste computador: capa, título, artista e uma barra que a acompanha. Três layouts, com a cor de destaque tirada da capa | `streamerz.song`, `streamerz.position` (não precisa de login no Spotify) |
+| Overlay de chat (Chat overlay) | O chat de todas as plataformas como a página Chat o desenha: selos, emotes de todos os provedores, respostas, eventos | `streamerz.chat`, `streamerz.alerts`, `streamerz.line` |
+| Chat voador (Flying chat) | As mensagens atravessam a tela, da direita para a esquerda (danmaku) | `streamerz.chat`, `streamerz.line` |
+| Mural de emotes (Emote wall) | Os emotes do chat sobem pela tela, com limite por mensagem e na tela; a moderação os remove | `streamerz.chat`, imagens de emotes já resolvidas, transformações CSS |
+| Maiores presenteadores (Top gifters) | Inscrições de presente da Twitch, contadas por ações com a página fechada; mude Period para começar do zero | valores persistentes do grupo, `streamerz.onSettings`, sem escrita pela página |
+| Créditos da live (Credits roll) | Nomes escolhidos da live rolam uma vez ou em repetição | uma leitura HTTP de `/GetCredits`, uma `list` de seções, uma animação do navegador |
+| Fila de pedidos de música (Song request queue) | Os próximos pedidos do modelo de ação Pedidos de música (Spotify), ou de outro modelo | `streamerz.on`, o tópico `songrequests.queue` ou um array publicado por você |
+| Alertas (Alerts) | Um cartão para cada seguidor, inscrição, presente, cheer, Super Chat, raid e recompensa, na cor da plataforma, com quem fez | `streamerz.alerts`, `streamerz.avatar`, `streamerz.logo` |
+| Caixa de alertas (Alert box) | Todos os alertas de todas as plataformas do jeito que você montar: regras com condições (bits, espectadores, meses, moedas), uma imagem, GIF ou vídeo, um som e um texto cada, em fila, no lugar e com as animações que você escolher; pause, pule e repita por uma ação | `streamerz.alerts` com `kind` e `args`, uma `list` de regras, sons e imagens do overlay, um tópico de controle, CSS e HTML seus |
+| Presentes do TikTok (TikTok gifts) | Cada presente na sua live do TikTok, com uma contagem que cresce ao longo do combo | `streamerz.event("TikTok.Gift")` |
+| Enquete (Poll) | Uma enquete para todas as plataformas: `!poll Question \| One \| Two`, e o público vota digitando um número. Vem com os comandos, as ações e uma doca para controlar | tópicos definidos por uma ação, `streamerz.chat`, `streamerz.say`, uma segunda página |
+| Roleta de prêmios (Prize wheel) | Uma roleta com fatias suas, cada uma com suas chances. `!spin` a gira e o resultado vai para o chat | um tópico definido por uma ação, uma configuração `list` |
+| Painel de chat (Chat dock) | O chat com uma caixa para escrever, para uma doca do OBS | `streamerz.chat`, `streamerz.say`, uma página de doca |
+| Barra de meta (Goal bar) | Uma barra que enche com seguidores, inscrições, cheers ou moedas do TikTok, e mantém a contagem entre reinícios | `streamerz.alerts` com `kind` e `args`, `streamerz.set`, `streamerz.testing` |
+| Começando em breve (Starting soon) | Uma tela inteira com a sua imagem, uma contagem regressiva e música | configurações `file` (uma imagem e um som) |
+| Painel de botões (Buttons dock) | Uma doca com um botão para cada ação conectada a ele, e um banner que os botões mostram | `streamerz.actions`, `streamerz.run`, uma configuração `action`, duas páginas |
+| Faixa de cena (Scene banner) | Um título para cada cena do OBS, mostrado quando a cena muda | o evento `Obs.SceneChanged`, uma `list` de cenas, `textStyle`, `gradient`, `position` e duas configurações `animation` |
+| Botões de som (Sound board) | Uma doca de botões que tocam os sons do overlay por uma fonte de navegador, para o OBS mixá-los separados | uma página de doca, um tópico, uma segunda página que só toca sons |
+| Ler o chat em voz alta (Read chat aloud) | O chat falado na fonte de navegador, uma mensagem depois da outra, com uma legenda de quem está sendo lido | `streamerz.chat`, `streamerz.speak` (`voice.speak`), controles ao vivo Reading e Skip |
+| Camadas de estúdio (Studio layers) | Chat, alertas de eventos e uma moldura de câmera como fontes separadas do OBS, ou um layout inteiro | Uma configuração Style compartilhada, opções de URL por fonte, controles para limpar o chat e pular alerta |
+| Contagem até (Countdown to) | Conta até um dia e hora e então avisa com um som; Try the end mostra agora | configurações `datetime`, `textStyle`, `position`, `animation`, `gradient`, `percent`, `sound` e `button`, `streamerz.css`, `streamerz.place`, `streamerz.animate` |
+| Rabiscos (Doodles) | Desenhado à mão com um marcador: um gato que acena, segura uma caneca e abraça um coração, janelas, adesivos, letras gordinhas | Seis cenas nas duas orientações, chat, alertas sonoros e nomes de apoiadores guardados; segue o Meu visual |
+| Naturalista (Naturalist) | Gravuras recortadas de flores, pássaros e borboletas que batem as asas; a tela de espera é um cartão-postal cujo carimbo faz a contagem | o mesmo |
 | Arcana | Uma mesa de tarô: cartas de 1909 que viram a cada alerta, uma roda celeste, uma vela que queima junto com a contagem, um corvo | o mesmo |
-| Tiny Town | Uma vila em pixel art: seus espectadores andam por ela quando falam no chat, uma raid chega marchando, de dia, ao entardecer ou à noite | o mesmo, e uma página só com os moradores |
-| Front Page | Um jornal impresso enquanto você faz a live: a câmera é a foto dele, o chat escreve cartas ao editor, um alerta é uma edição extra que chega girando | o mesmo, com posições de câmera e sons de alerta próprios |
-| Departures | O saguão de uma estação: um painel de plaquetas anuncia cada alerta, o chat é impresso em bilhetes, um trem passa enquanto esperam | o mesmo |
-| Porthole | Dentro de um submarino: uma câmera redonda, o chat do lado de fora de uma segunda janela, e quem chega é um contato no sonar | o mesmo |
-| Curtain Call | Um teatro: a câmera é o palco inteiro, o chat são as primeiras filas, e a cortina se fecha para um letreiro de lâmpadas | o mesmo |
-| Liner Notes | Uma audição em vinil. Um disco desliza para fora da capa impressa, o chat preenche o encarte e os alertas chegam em fita adesiva. | o mesmo |
-| Mission Control | Uma mesa de controle de voo com um plano de voo em papel, uma tela de rastreamento, chaves e chamadas de rádio do chat. | o mesmo |
-| Night Market | Um balcão de lámen ao anoitecer. Lanternas balançam sobre a cortina da loja, o vapor sobe da sopa e o chat preenche as comandas. | o mesmo |
+| Cidadezinha (Tiny Town) | Uma vila em pixel art: seus espectadores andam por ela quando falam no chat, uma raid chega marchando, de dia, ao entardecer ou à noite | o mesmo, e uma página só com os moradores |
+| Primeira página (Front Page) | Um jornal impresso enquanto você faz a live: a câmera é a foto dele, o chat escreve cartas ao editor, um alerta é uma edição extra que chega girando | o mesmo, com posições de câmera e sons de alerta próprios |
+| Partidas (Departures) | O saguão de uma estação: um painel de plaquetas anuncia cada alerta, o chat é impresso em bilhetes, um trem passa enquanto esperam | o mesmo |
+| Escotilha (Porthole) | Dentro de um submarino: uma câmera redonda, o chat do lado de fora de uma segunda janela, e quem chega é um contato no sonar | o mesmo |
+| Abrem-se as cortinas (Curtain Call) | Um teatro: a câmera é o palco inteiro, o chat são as primeiras filas, e a cortina se fecha para um letreiro de lâmpadas | o mesmo |
+| Encarte (Liner Notes) | Uma audição em vinil. Um disco desliza para fora da capa impressa, o chat preenche o encarte e os alertas chegam em fita adesiva. | o mesmo |
+| Controle de missão (Mission Control) | Uma mesa de controle de voo com um plano de voo em papel, uma tela de rastreamento, chaves e chamadas de rádio do chat. | o mesmo |
+| Feira noturna (Night Market) | Um balcão de lámen ao anoitecer. Lanternas balançam sobre a cortina da loja, o vapor sobe da sopa e o chat preenche as comandas. | o mesmo |
 | Matrix | Chuva de código verde, uma contagem em terminal e uma câmera com as redes se alternando | Seis cenas nas duas orientações, chat, alertas sonoros e nomes de apoiadores guardados |
-| Afterglow | Estrelas cadentes sobre um pôr do sol neon, um sol listrado e molduras azul elétrico | Seis cenas nas duas orientações, chat, alertas sonoros e nomes de apoiadores guardados |
-| Meadow | Uma casinha na encosta, pétalas ao vento e plaquinhas de papel creme | Seis cenas nas duas orientações, chat, alertas sonoros e nomes de apoiadores guardados |
+| Arrebol (Afterglow) | Estrelas cadentes sobre um pôr do sol neon, um sol listrado e molduras azul elétrico | Seis cenas nas duas orientações, chat, alertas sonoros e nomes de apoiadores guardados |
+| Campina (Meadow) | Uma casinha na encosta, pétalas ao vento e plaquinhas de papel creme | Seis cenas nas duas orientações, chat, alertas sonoros e nomes de apoiadores guardados |
+
+A lista de exemplos mostra os nomes em português. O overlay adicionado fica com o nome em inglês, o que está entre parênteses.
 
 Doodles, Naturalist, Arcana, Tiny Town, Front Page, Departures, Porthole, Liner Notes, Mission Control, Night Market e Curtain Call são **conjuntos**: eles compartilham
 `assets/examples/kit` (a contagem, os nomes, a fila de alertas, o chat e as cenas) e cada um traz só o seu desenho em
@@ -544,7 +546,7 @@ Nomes de eventos antigos como `ObsStudio.SceneChanged`, `Inputs.KeyPress`, `Inpu
 
 ## Camadas reutilizáveis do Studio
 
-Em **Overlays**, abra **Exemplos**, adicione **Studio layers** e escolha **Configurações**.
+Em **Overlays**, abra **Exemplos**, adicione **Camadas de estúdio** (o overlay se chama Studio layers) e escolha **Configurações**.
 Defina **Camera name** com o seu canal e **Style** como **League** (moldura dourada entalhada, veludo e moedas
 de ouro) ou **Minecraft** (troncos, flores e placas penduradas).
 Use **Adicionar ao OBS** em cada página e depois mova e redimensione-as separadamente.

@@ -175,7 +175,8 @@ fn installed_table(engine: &Rc<Engine>) -> Value {
                     .unwrap_or_default();
                 json!({"health": "attention", "text": first["name"]})
             };
-            let mut detail = vec![meta.description.trim().to_owned()];
+            let description = crate::examples::description_shown(&meta.template.id, &meta.description);
+            let mut detail = vec![description.trim().to_owned()];
             if !t.author.is_empty() {
                 detail.push(trf("templates.by", &[("author", &t.author)]));
             }

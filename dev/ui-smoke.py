@@ -347,6 +347,27 @@ def main():
                         no_overflow(f"action-open-{width}")
                         shot(f"action-open-{width}")
                     ask("StreamerzCoreAction", domain="actions", action="action_delete", itemId=action)
+                def help_layout(width):
+                    # A help dialog's header in any language: the hotkey trigger has the longest requirements, and
+                    # none of it is cut off.
+                    def ask(request, **values):
+                        reply = ws.ask(dict(values, request=request, id="layout-help"))
+                        assert reply["status"] == "ok", reply
+                        return reply
+                    action = ask("StreamerzEditEntity", kind="act:action_add", changes=[{"field": 0, "value": "Help action"}])["saved"]
+                    form = ask("StreamerzEntityForm", kind="act:trigger_add", actionId=action, code="16001", anchor="")
+                    trigger = ask("StreamerzEditEntity", kind=form["kind"], changes=[])["saved"]
+                    load_page("Actions")
+                    ask("StreamerzCoreAction", domain="actions", action="trigger_help", itemId=trigger, actionId=action)
+                    deadline = time.monotonic() + 10
+                    while not [e for e in json.loads(ui("bounds ")) if "prompt-meta" in e.get("path", "")]:
+                        assert time.monotonic() < deadline, "the help dialog did not open"
+                        time.sleep(.05)
+                    time.sleep(.4)
+                    no_overflow(f"help-{width}")
+                    shot(f"help-{width}")
+                    click("OK")
+                    ask("StreamerzCoreAction", domain="actions", action="action_delete", itemId=action)
                 def layout_pass():
                     for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Faces", "Sounds", "Log", "Settings", "Addons", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                         if args.page and page.casefold() != args.page.casefold():
@@ -420,6 +441,8 @@ def main():
                                 time.sleep(.15)
                             if args.layout_only or args.locale != "en_US" or page == "Accounts":
                                 assert shot(f"{page.lower().replace(' ', '_')}-{width}") == (width, height)
+                            if page == "Actions":
+                                help_layout(width)
                             if page == "Actions" and args.layout_only:
                                 if width == 1100:
                                     added = ws.ask({"request": "StreamerzEditEntity", "kind": "act:action_add", "changes": [{"field": 0, "value": "Kick smoke"}], "id": "kick-add"})
@@ -496,9 +519,10 @@ def main():
                                     search_hint = strings["lists.search"]
                                     click(search_hint, occurrence=-1, role="TextInput")
                                     hands("windowfocus", window)
-                                    hands("type", "--clearmodifiers", "Night Market")
+                                    night_market = strings["overlays.example.theme-night-market.name"]
+                                    hands("type", "--clearmodifiers", night_market)
                                     time.sleep(.5)
-                                    click("Night Market")
+                                    click(night_market)
                                     time.sleep(.4)
                                     no_overflow(f"examples-set-{width}")
                                     shot(f"examples-set-{width}")

@@ -274,15 +274,11 @@ fn read_examples(engine: &Rc<Engine>) -> Result<Value, String> {
         let changed = ["kept", "filesKept"]
             .iter()
             .any(|k| about["plan"][k].as_array().is_some_and(|l| !l.is_empty()));
-        let description = match example.slug {
-            "theme-liner-notes" => tr("overlays.examples.liner_notes"),
-            "theme-mission-control" => tr("overlays.examples.mission_control"),
-            "theme-night-market" => tr("overlays.examples.night_market"),
-            _ => about["about"].as_str().unwrap_or_default(),
-        };
+        let name = crate::examples::shown_name(example.slug).map_or_else(|| about["name"].clone(), Value::from);
+        let description = crate::examples::shown_about(example.slug).unwrap_or_default();
         let mut row = json!({
             "id": example.slug,
-            "name": about["name"],
+            "name": name,
             "enabled": true,
             "can": {
                 "add_example": !["same", "downgrade"].contains(&about["installed"]["state"].as_str().unwrap_or_default()),
@@ -290,9 +286,9 @@ fn read_examples(engine: &Rc<Engine>) -> Result<Value, String> {
                 "example_obs": about["pages"].as_array().is_some_and(|pages| pages.iter().any(|page| page["dock"] != true))
             },
             "detail": description,
-            "detailTitle": about["name"],
+            "detailTitle": name,
             "detailOk": true,
-            "cells": [about["name"], description, state]
+            "cells": [name, description, state]
         });
         if let Some(name) = example.slug.strip_prefix("theme-") {
             row["detailPicture"] = format!("previews/{name}.webp").into();
@@ -583,10 +579,11 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
                 tr("overlays.kind.overlay")
             };
             let address = overlays::url_at(&base, group, file);
-            let detail = if meta.description.is_empty() {
+            let description = crate::examples::description_shown(&meta.template.id, &meta.description);
+            let detail = if description.is_empty() {
                 address.clone()
             } else {
-                format!("{}\n{address}", meta.description)
+                format!("{description}\n{address}")
             };
             rows.push(json!({"id": row_id(group, file), "name": title, "enabled": true,
                 "can": {"connect": !connected, "disconnect": connected, "obs_setup": !page.dock, "add_to_obs": page.dock,

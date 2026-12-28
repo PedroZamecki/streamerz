@@ -1088,20 +1088,24 @@ fn card_frame(index: usize, content: Div, cx: &App) -> Stateful<Div> {
         .child(content)
 }
 
-/// A small rounded tag: a category, a stream tag.
-fn chip(id: ElementId, icon: Option<&str>, text: String, cx: &App) -> Div {
+/// A small rounded tag: a category, a stream tag. Longer than its card, it wraps: it is never cut.
+fn chip(id: ElementId, icon: Option<&str>, text: String, cx: &App) -> impl IntoElement {
     div()
+        .id(id)
+        .test_support()
+        .aria_label(text.clone())
         .flex()
         .items_center()
         .gap(px(SPACE_XS))
-        .h(px(LINE_CAPTION + SPACE_SM))
+        .min_h(px(LINE_CAPTION + SPACE_SM))
+        .min_w_0()
+        .max_w_full()
         .px(px(SPACE_SM))
         .rounded(px((LINE_CAPTION + SPACE_SM) / 2.))
         .bg(cx.theme().muted)
         .text_size(px(FONT_CAPTION))
         .line_height(px(LINE_CAPTION))
         .text_color(cx.theme().foreground)
-        .max_w(px(260.))
         .when_some(icon, |chip, icon| {
             chip.child(
                 Icon::empty()
@@ -1111,19 +1115,7 @@ fn chip(id: ElementId, icon: Option<&str>, text: String, cx: &App) -> Div {
                     .flex_shrink_0(),
             )
         })
-        .child({
-            let tip = text.clone();
-            div()
-                .id(id)
-                .min_w_0()
-                .truncate()
-                .child(text)
-                .when(!tip.is_empty(), |el| {
-                    el.tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                    })
-                })
-        })
+        .child(div().min_w_0().child(text))
 }
 
 impl Sections {
@@ -2374,6 +2366,34 @@ mod tests {
                 window.render_frame(cx);
                 assert!(window.viewport_size().width >= px(1600.));
                 assert_eq!(window.find(("card", 0_usize)).bounds().size.width, px(520.));
+            })
+            .unwrap();
+        }
+
+        /// A tag longer than its card wraps inside it: none of its words are cut off.
+        #[gpui_kit::test]
+        fn a_long_chip_wraps_inside_its_card(cx: &mut TestAppContext) {
+            let (window, host) = cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| DialogHost(None)))
+                    .expect("open test window")
+            });
+            let long = "a very long stream category ".repeat(12).trim().to_owned();
+            cx.update_window(window, |_, window, cx| {
+                let model = json!({"domain": "stream", "sections": [{"card": true, "title": "Twitch",
+                    "chips": [{"text": "short"}, {"icon": "layers", "text": long}]}]});
+                let sections = cx.new(|cx| Sections::new(model, "stream".into(), window, cx));
+                host.update(cx, |host, cx| {
+                    host.0 = Some(sections);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let card = window.find(("card", 0_usize)).bounds();
+                let short = window.find_by_label("short").bounds();
+                let chip = window.find_by_label(&long).bounds();
+                assert!(chip.right() <= card.right(), "{chip:?} leaves {card:?}");
+                assert!(chip.size.height > short.size.height, "{chip:?} stays on one line");
             })
             .unwrap();
         }

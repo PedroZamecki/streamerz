@@ -15,8 +15,14 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use serde_json::{json, Value};
 
-fn meta_pill(text: String, cx: &App) -> Div {
+/// One chip of a notice's header. It wraps its words when they are longer than the row, never cut.
+fn meta_pill(index: usize, text: String, cx: &App) -> impl IntoElement {
     div()
+        .id(("prompt-chip", index))
+        .test_support()
+        .aria_label(text.clone())
+        .max_w_full()
+        .min_w_0()
         .px(px(6.))
         .py(px(2.))
         .rounded(px(4.))
@@ -40,26 +46,26 @@ fn meta_header(meta: &[Value], cx: &App) -> impl IntoElement {
         match key {
             "Kind" => {
                 let label = match value {
-                    "trigger" => "Trigger".to_owned(),
-                    "sub-action" => "Sub-action".to_owned(),
+                    "trigger" => tr("help.kind.trigger").to_owned(),
+                    "sub-action" => tr("help.kind.subaction").to_owned(),
                     other => other.to_owned(),
                 };
                 summary.push(label.clone());
-                pills.push(meta_pill(label, cx));
+                pills.push(meta_pill(pills.len(), label, cx));
             }
             "Category" => {
                 let label = value.replace('/', " > ");
                 summary.push(label.clone());
-                pills.push(meta_pill(label, cx));
+                pills.push(meta_pill(pills.len(), label, cx));
             }
             "Type" => {
                 summary.push(value.to_owned());
-                pills.push(meta_pill(value.to_owned(), cx));
+                pills.push(meta_pill(pills.len(), value.to_owned(), cx));
             }
             "Code" => {
                 let label = format!("#{value}");
                 summary.push(label.clone());
-                pills.push(meta_pill(label, cx));
+                pills.push(meta_pill(pills.len(), label, cx));
             }
             "Needs" => {
                 if !value.eq_ignore_ascii_case("nothing") {
@@ -69,13 +75,12 @@ fn meta_header(meta: &[Value], cx: &App) -> impl IntoElement {
             other => {
                 let label = format!("{other}: {value}");
                 summary.push(label.clone());
-                pills.push(meta_pill(label, cx));
+                pills.push(meta_pill(pills.len(), label, cx));
             }
         }
     }
-    if let Some(needs) = &needs {
-        summary.push(format!("Needs: {needs}"));
-    }
+    let needs = needs.map(|needs| format!("{}: {needs}", tr("help.needs")));
+    summary.extend(needs.clone());
     div()
         .id("prompt-meta")
         .test_support()
@@ -93,9 +98,7 @@ fn meta_header(meta: &[Value], cx: &App) -> impl IntoElement {
         .when(!pills.is_empty(), |header| {
             header.child(div().flex().flex_wrap().gap(px(SPACE_XS)).children(pills))
         })
-        .when_some(needs, |header, needs| {
-            header.child(super::notice::info(&format!("Needs: {needs}"), cx))
-        })
+        .when_some(needs, |header, needs| header.child(super::notice::info(&needs, cx)))
 }
 
 pub struct Prompt {
@@ -708,11 +711,35 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(prompt.read(cx).input.is_none());
-            let meta = window.find_by_label("Trigger, Twitch > Channel, #101, Needs: Twitch login");
+            let meta = window.find_by_label("help.kind.trigger, Twitch > Channel, #101, help.needs: Twitch login");
             assert_eq!(
                 meta.label(),
-                Some("Trigger, Twitch > Channel, #101, Needs: Twitch login")
+                Some("help.kind.trigger, Twitch > Channel, #101, help.needs: Twitch login")
             );
+        })
+        .unwrap();
+    }
+
+    /// A header chip longer than the dialog wraps inside it: none of its words are cut off.
+    #[gpui_kit::test]
+    fn a_long_chip_wraps_inside_the_header(cx: &mut TestAppContext) {
+        let long = "a key nobody words yet ".repeat(30);
+        let notice = json!({
+            "id": 43,
+            "kind": "notice",
+            "title": "Help",
+            "text": "Details.",
+            "markdown": true,
+            "meta": [{"key": "Code", "value": "1"}, {"key": "Other", "value": long}]
+        });
+        let (window, _) = open_prompt(notice, cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let header = window.find_by_label(&format!("#1, Other: {}", long.trim())).bounds();
+            let short = window.find_by_label("#1").bounds();
+            let chip = window.find_by_label(&format!("Other: {}", long.trim())).bounds();
+            assert!(chip.right() <= header.right(), "{chip:?} leaves {header:?}");
+            assert!(chip.size.height > short.size.height, "{chip:?} stays on one line");
         })
         .unwrap();
     }

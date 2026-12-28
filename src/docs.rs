@@ -131,6 +131,26 @@ pub struct HelpDoc {
     pub body: String,
 }
 
+/// A line under a page's title under its English name, which the window knows it by and words itself,
+/// whatever language the page is in.
+fn english_meta(key: &str, value: &str) -> (String, String) {
+    let key = match key {
+        "Classe" => "Kind",
+        "Código" => "Code",
+        "Tipo" => "Type",
+        "Categoria" => "Category",
+        "Requisitos" => "Needs",
+        other => other,
+    };
+    let value = match (key, value) {
+        ("Kind", "gatilho") => "trigger",
+        ("Kind", "subação") => "sub-action",
+        ("Needs", "nada") => "nothing",
+        _ => value,
+    };
+    (key.to_owned(), value.to_owned())
+}
+
 pub fn help(kind: &str, code: u32) -> Option<HelpDoc> {
     let entry = entry(kind, code)?;
     let mut lines = entry.text.lines().peekable();
@@ -145,7 +165,7 @@ pub fn help(kind: &str, code: u32) -> Option<HelpDoc> {
     while let Some(&line) = lines.peek() {
         if let Some(rest) = line.strip_prefix("- ") {
             if let Some((key, value)) = rest.split_once(':') {
-                meta.push((key.trim().to_owned(), value.trim().to_owned()));
+                meta.push(english_meta(key.trim(), value.trim()));
                 lines.next();
                 continue;
             }
@@ -501,6 +521,29 @@ mod tests {
             );
             assert!(!doc.body.trim().is_empty(), "{} {} has empty body", e.kind, e.code);
         }
+    }
+
+    /// The window words a page's metadata itself, by the English names.
+    #[test]
+    fn a_translated_page_gives_its_metadata_under_the_english_names() {
+        crate::i18n::set("pt_BR");
+        for entry in entries() {
+            let meta = help(entry.kind, entry.code).unwrap().meta;
+            for (key, value) in &meta {
+                assert!(
+                    ["Kind", "Code", "Type", "Category", "Needs"].contains(&key.as_str()),
+                    "{}: {key}",
+                    entry.title
+                );
+                assert!(
+                    key != "Kind" || ["trigger", "sub-action"].contains(&value.as_str()),
+                    "{}: {value}",
+                    entry.title
+                );
+                assert!(value != "nada", "{}", entry.title);
+            }
+        }
+        crate::i18n::set("en_US");
     }
 
     #[test]
