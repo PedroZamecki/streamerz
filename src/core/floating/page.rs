@@ -312,13 +312,15 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
     );
     f.slider("width", item, (160, 1600, 10), "px", ANY);
     f.slider("height", item, (80, 1600, 10), "px", ANY);
-    let keys = crate::hotkeys::keys();
-    let codes = std::iter::once(json!(0))
-        .chain(keys.iter().map(|k| json!(k.code)))
+    // The saved one may be a sign only this keyboard has. The order never depends on the layout.
+    let mut codes: Vec<i64> = std::iter::once(0)
+        .chain(crate::hotkeys::keys().iter().map(|k| k.code))
         .collect();
-    let names = std::iter::once(tr("floating.off").to_owned())
-        .chain(keys.iter().map(|k| k.name.clone()))
-        .collect();
+    if !codes.contains(&s.key_code) {
+        codes.push(s.key_code);
+    }
+    let names = codes.iter().map(|code| crate::hotkeys::label(*code, 0)).collect();
+    let codes = codes.into_iter().map(Value::from).collect();
     f.pick("keyCode", item, codes, names, ANY)["widget"]["shortcut"] =
         crate::hotkeys::shortcut::lock(s.key_code, s.modifier_mask, &options::MASKS);
     let code = if s.key_code == 0 { 120 } else { s.key_code };
@@ -417,7 +419,9 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
                 .ok_or_else(bad)?;
             let key = f["key"].as_str().ok_or_else(bad)?;
             let v = &change["value"];
-            patch[key] = if let Some(values) = f["values"].as_array() {
+            patch[key] = if let Some(code) = v.get("code") {
+                code.clone()
+            } else if let Some(values) = f["values"].as_array() {
                 values
                     .get(v.as_u64().ok_or_else(bad)? as usize)
                     .ok_or_else(bad)?
@@ -470,6 +474,38 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use crate::engine::tests::{engine, run};
+    /// The recorder answers with the key's code, so a list that changed with the layout can't save another key.
+    #[test]
+    fn the_form_saves_the_key_and_not_its_place() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            let fields = |kind: &str| {
+                let form = entity(&e, &json!({"request":"StreamerzEntityForm","kind":kind})).unwrap();
+                form["fields"].as_array().unwrap().clone()
+            };
+            let place = |kind: &str| fields(kind).iter().position(|f| f["key"] == "keyCode").unwrap();
+            let at = place("floating:new");
+            // A cedilla: a key of this layout alone.
+            let save = json!({"request":"StreamerzEditEntity","kind":"floating:new","changes":[
+                {"field":0,"value":"Lock"},{"field":at,"value":{"code":4327}}]});
+            let id = entity(&e, &save).unwrap()["saved"].as_str().unwrap().to_owned();
+            assert_eq!(selected(&e, &id).unwrap().key_code, 4327);
+            // It is still there when the form is opened and saved again untouched.
+            let kind = format!("floating:configure:{id}");
+            let at = place(&kind);
+            let field = fields(&kind)[at].clone();
+            assert_eq!(field["widget"]["shortcut"]["code"], 4327);
+            let same =
+                json!({"request":"StreamerzEditEntity","kind":kind,"changes":[{"field":at,"value":field["value"]}]});
+            entity(&e, &same).unwrap();
+            assert_eq!(selected(&e, &id).unwrap().key_code, 4327);
+            let bad = json!({"request":"StreamerzEditEntity","kind":kind,"changes":[{"field":at,"value":{"code":1}}]});
+            assert!(entity(&e, &bad).is_err());
+            act(&e, "remove", &id).unwrap();
+        });
+    }
+
     #[test]
     fn the_form_and_the_list_address_the_same_window() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

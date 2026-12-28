@@ -98,6 +98,7 @@ happens twice?
 | Browser extension | the browser, a tab or Streamerz restarts | connects again and follows the same live |
 | Shortcut recording | Cancel, focus loss, window closes or crashes | Streamerz lets its own shortcuts go while it records. They come back once the recorded key is let go, or when the recording is cancelled, the window loses focus or its process ends, with any change made meanwhile |
 | Hotkeys | Hyprland loads its settings again, the desktop's portal restarts | given to the desktop again |
+| Hotkeys | the keyboard or its layout changes | on X11 the keys that print each sign are taken anew at once. Where the devices are read, the layout is asked again within 10 seconds of a press. A desktop that doesn't answer in half a second leaves what was known |
 | Allow button of Key Press and Mouse Click (Wayland) | the password window is closed, or there is none to ask with | nothing changes, the form says so and the button stays; without polkit it asks in a terminal |
 | MIDI | plugged in later, or unplugged and back | listened to |
 | Sound devices | the sound server restarts | followed again |

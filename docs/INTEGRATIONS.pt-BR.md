@@ -104,7 +104,11 @@ servidor. `kick_follows` no MCP tem `test_relay` e `forget_relay_secret`.
   a tecla. A borracha desativa um atalho salvo. Salve o formulário para aplicar as mudanças.
   Durante a gravação, o Streamerz solta os próprios atalhos. Outro programa ou o ambiente gráfico ainda pode pegar
   uma tecla, mesmo que você a escolha à mão. AltGr não tem um modificador separado neste formato. O Windows trata as duas
-  teclas Enter igualmente nos atalhos globais. No Linux, os símbolos do layout precisam corresponder às teclas disponíveis.
+  teclas Enter igualmente nos atalhos globais. As teclas têm o nome do que o layout do seu teclado imprime nelas,
+  e a lista só traz as que ele digita sem Shift. No Windows, o código de uma pontuação é o lugar da tecla, como no
+  Streamer.bot: 47 é **/** num teclado americano e **;** num brasileiro. No Linux, é o próprio sinal. Sinais sem código
+  no Streamer.bot (**ç**, acentos, outros alfabetos) têm códigos próprios do Streamerz, que o Streamer.bot não conhece.
+  Com vários layouts no Wayland, vale o primeiro que tem o sinal.
   Os gatilhos funcionam com qualquer programa em foco e só ficam escutando enquanto uma ação ativa os usa:
   - Linux no X11: o servidor X entrega os dois (capturas de tecla e cliques do XInput2). Nada a configurar.
   - Linux no Wayland, teclas: o portal Global Shortcuts do ambiente (xdg-desktop-portal), sem root e sem o grupo

@@ -1,20 +1,24 @@
 //! The recorder offers the same keys as the listener. A form keeps its old field
 //! values and indexes, including Keyboard Press's different modifier flags.
-use super::{keys, norm, Key, ALT, CTRL, META, SHIFT};
+use super::{by_name, norm, offered, Key, ALT, CTRL, META, SHIFT};
 use serde_json::{json, Value};
 
+/// The key as the recorder says it, when it is pressed.
+#[cfg(windows)]
 fn native(key: &Key) -> String {
-    if cfg!(windows) {
-        // A punctuation code is another sign on another layout, so the sign has to match too.
-        let sign = if key.vk >= 0xba { key.name.as_str() } else { "" };
-        format!("vk:{}{sign}", key.vk)
-    } else {
-        format!("xkb:{}", key.keysym)
-    }
+    use super::layout::windows::{sign, OEM};
+    // A punctuation code is another sign on another layout: it goes along, to tell a layout changed since.
+    let sign = OEM.contains(&key.vk).then(|| sign(key.vk)).flatten();
+    format!("vk:{}{}", key.vk, sign.map(String::from).unwrap_or_default())
 }
 
-fn model(code: i64, mask: i64) -> Value {
-    let options: Vec<_> = keys()
+#[cfg(not(windows))]
+fn native(key: &Key) -> String {
+    format!("xkb:{}", key.keysym)
+}
+
+fn model(list: &[Key], code: i64, mask: i64) -> Value {
+    let options: Vec<_> = list
         .iter()
         .map(|k| {
             json!({
@@ -26,23 +30,21 @@ fn model(code: i64, mask: i64) -> Value {
 }
 
 pub fn trigger(code: i64, mask: i64) -> Value {
-    model(code, mask)
+    model(&offered(code), code, mask)
 }
 
 pub fn lock(code: i64, mask: i64, masks: &[i64]) -> Value {
-    let mut spec = model(code, mask);
-    // The two original choices are indexes, starting with None in the key list.
-    spec["values"] = json!((1..=keys().len()).collect::<Vec<_>>());
-    spec["off"] = 0.into();
+    let list = offered(code);
+    let mut spec = model(&list, code, mask);
+    // The code and not its place in the list, which the keyboard's layout can change before it is saved.
+    spec["values"] = list.iter().map(|k| json!({"code":k.code})).collect();
+    spec["off"] = json!({"code":0});
     spec["masks"] = json!((0..16).map(|m| masks.iter().position(|&v| v == m)).collect::<Vec<_>>());
     spec
 }
 
 pub fn keyboard(name: &str, flags: i64) -> Value {
-    let code = keys()
-        .iter()
-        .find(|k| k.name.eq_ignore_ascii_case(name) || k.keysym.eq_ignore_ascii_case(name))
-        .map_or(0, |k| k.code);
+    let code = by_name(name).map_or(0, |k| k.code);
     let masks: Vec<_> = (0..16)
         .map(|m| {
             [(ALT, 1), (CTRL, 2), (SHIFT, 4), (META, 8)]
@@ -54,8 +56,9 @@ pub fn keyboard(name: &str, flags: i64) -> Value {
         })
         .collect();
     let mask = masks.iter().position(|m| m == &flags.to_string()).unwrap_or_default();
-    let mut spec = model(code, mask as i64);
-    spec["values"] = json!(keys().iter().map(|k| &k.name).collect::<Vec<_>>());
+    let list = offered(code);
+    let mut spec = model(&list, code, mask as i64);
+    spec["values"] = json!(list.iter().map(|k| &k.name).collect::<Vec<_>>());
     spec["off"] = "".into();
     spec["masks"] = masks.into();
     spec
@@ -63,6 +66,7 @@ pub fn keyboard(name: &str, flags: i64) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::keys;
     use super::*;
 
     #[test]

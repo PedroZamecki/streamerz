@@ -2,7 +2,8 @@
 //! raw events, both given by the X server to any program: no permission and no setup. libX11 is linked
 //! (the renderer uses it too); libXi is opened only when a Mouse Click trigger is used.
 
-use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
+use crate::hotkeys::Layout;
+use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -107,15 +108,32 @@ extern "C" {
         mask: *mut c_uint,
     ) -> c_int;
     fn XGrabKey(d: *mut Display, code: c_int, mods: c_uint, w: Window, owner: c_int, pm: c_int, km: c_int) -> c_int;
-    fn XStringToKeysym(s: *const c_char) -> c_ulong;
-    fn XKeysymToKeycode(d: *mut Display, sym: c_ulong) -> u8;
+    fn XUngrabKey(d: *mut Display, code: c_int, mods: c_uint, w: Window) -> c_int;
+    fn XkbQueryExtension(
+        d: *mut Display,
+        op: *mut c_int,
+        ev: *mut c_int,
+        err: *mut c_int,
+        major: *mut c_int,
+        minor: *mut c_int,
+    ) -> c_int;
+    fn XkbSelectEvents(d: *mut Display, device: c_uint, which: c_ulong, on: c_ulong) -> c_int;
+    fn XkbSelectEventDetails(d: *mut Display, device: c_uint, event: c_uint, which: c_ulong, on: c_ulong) -> c_int;
+    fn XkbKeycodeToKeysym(d: *mut Display, code: u8, group: c_int, level: c_int) -> c_ulong;
+    fn XkbGetState(d: *mut Display, device: c_uint, state: *mut u8) -> c_int;
     fn XSync(d: *mut Display, discard: c_int) -> c_int;
     fn XFlush(d: *mut Display) -> c_int;
     fn XSetErrorHandler(h: Option<ErrorHandler>) -> Option<ErrorHandler>;
 }
 
 const KEY_PRESS: c_int = 2;
+const MAPPING_NOTIFY: c_int = 34;
 const GENERIC_EVENT: c_int = 35;
+const XKB_CORE_KEYBOARD: c_uint = 0x100;
+/// Another keyboard (or its layout), and changes to the keys themselves.
+const XKB_KEYBOARD_AND_MAP: c_ulong = 3;
+const XKB_STATE: c_uint = 2;
+const XKB_GROUP: c_ulong = 1 << 4;
 const XI_RAW_BUTTON_PRESS: c_int = 15;
 const XI_ALL_MASTER_DEVICES: c_int = 1;
 const SHIFT_MASK: c_uint = 1;
@@ -212,6 +230,63 @@ fn xi_select(d: *mut Display, root: Window) -> Result<(), String> {
     Ok(())
 }
 
+/// The layouts of the X keyboard, the one in use first. A connection of its own: Xlib keeps what it read before.
+pub fn layout() -> Option<Layout> {
+    // SAFETY: opens a connection of our own to $DISPLAY, closed when dropped.
+    let d = unsafe { XOpenDisplay(std::ptr::null()) };
+    if d.is_null() {
+        return None;
+    }
+    let _conn = Conn(d);
+    // SAFETY: our open display. The buffer is larger than XkbStateRec, whose first byte is the group in use.
+    // Asking for a group or a level a key lacks answers 0.
+    let mut state = [0u8; 64];
+    let mut layout = unsafe {
+        XkbGetState(d, XKB_CORE_KEYBOARD, state.as_mut_ptr());
+        Layout::read(4, |key, group, level| {
+            XkbKeycodeToKeysym(d, key as u8, group as c_int, level as c_int) as u32
+        })
+    };
+    layout.0[..=usize::from(state[0]).min(3)].rotate_right(1);
+    layout.0.retain(|keys| !keys.is_empty());
+    (!layout.0.is_empty()).then_some(layout)
+}
+
+/// Takes the combinations on every key that prints their sign: (X keycode, X modifiers, code, mask).
+fn grab(d: *mut Display, root: Window, combos: &[(i64, i64)], layout: Option<&Layout>) -> Vec<(u8, c_uint, i64, i64)> {
+    let mut grabs = Vec::new();
+    for &(code, mask) in combos {
+        let Some(key) = crate::hotkeys::by_code(code) else {
+            continue;
+        };
+        let places = layout.map(|layout| layout.places(&key)).unwrap_or_default();
+        if places.is_empty() {
+            crate::warn(format!("Hotkeys: this keyboard has no {}", key.name));
+            continue;
+        }
+        let mods = x_mods(mask);
+        for place in places {
+            let kc = place as u8 + 8;
+            LAST_ERROR.store(0, Ordering::Relaxed);
+            // The combination with CapsLock and NumLock on or off.
+            for extra in [0, LOCK_MASK, MOD2_MASK, LOCK_MASK | MOD2_MASK] {
+                // SAFETY: an open display and its root window.
+                unsafe { XGrabKey(d, c_int::from(kc), mods | extra, root, 0, 1, 1) };
+            }
+            unsafe { XSync(d, 0) };
+            if LAST_ERROR.load(Ordering::Relaxed) == BAD_ACCESS {
+                crate::warn(format!(
+                    "Hotkeys: {} is taken by another program",
+                    crate::hotkeys::label(code, mask)
+                ));
+                break;
+            }
+            grabs.push((kc, mods, code, mask));
+        }
+    }
+    grabs
+}
+
 /// Listen for the combinations and, when `mouse`, the clicks, until dropped.
 pub async fn run(
     combos: &[(i64, i64)],
@@ -228,35 +303,20 @@ pub async fn run(
     // SAFETY: every call below is on our open display.
     let root = unsafe { XDefaultRootWindow(d) };
     unsafe { XSetErrorHandler(Some(on_error)) };
-    // (X keycode, X modifiers) for each combination.
-    let mut grabs: Vec<(u8, c_uint, i64, i64)> = Vec::new();
-    for &(code, mask) in combos {
-        let Some(key) = crate::hotkeys::by_code(code) else {
-            continue;
-        };
-        let Ok(sym) = CString::new(key.keysym.as_str()) else {
-            continue;
-        };
-        let kc = unsafe { XKeysymToKeycode(d, XStringToKeysym(sym.as_ptr())) };
-        if kc == 0 {
-            crate::warn(format!("Hotkeys: this keyboard has no {}", key.name));
-            continue;
+    let mut layout = layout();
+    let mut grabs = grab(d, root, combos, layout.as_ref());
+    // Another layout has the same signs on other keys.
+    let mut xkb = -1;
+    if !combos.is_empty() {
+        let (mut op, mut err, mut major, mut minor) = (0, 0, 1, 0);
+        unsafe {
+            if XkbQueryExtension(d, &mut op, &mut xkb, &mut err, &mut major, &mut minor) != 0 {
+                XkbSelectEvents(d, XKB_CORE_KEYBOARD, XKB_KEYBOARD_AND_MAP, XKB_KEYBOARD_AND_MAP);
+                XkbSelectEventDetails(d, XKB_CORE_KEYBOARD, XKB_STATE, XKB_GROUP, XKB_GROUP);
+            } else {
+                xkb = -1;
+            }
         }
-        let mods = x_mods(mask);
-        LAST_ERROR.store(0, Ordering::Relaxed);
-        // The combination with CapsLock and NumLock on or off.
-        for extra in [0, LOCK_MASK, MOD2_MASK, LOCK_MASK | MOD2_MASK] {
-            unsafe { XGrabKey(d, c_int::from(kc), mods | extra, root, 0, 1, 1) };
-        }
-        unsafe { XSync(d, 0) };
-        if LAST_ERROR.load(Ordering::Relaxed) == BAD_ACCESS {
-            crate::warn(format!(
-                "Hotkeys: {} is taken by another program",
-                crate::hotkeys::label(code, mask)
-            ));
-            continue;
-        }
-        grabs.push((kc, mods, code, mask));
     }
     let mut xi = -1;
     if mouse {
@@ -276,6 +336,7 @@ pub async fn run(
     // SAFETY: Conn owns this display and its fixed socket; only its Drop closes the connection.
     let fd = unsafe { tokio::io::unix::AsyncFd::register(conn) }.map_err(|e| e.to_string())?;
     let mut last = (0i64, 0u64, 0i64);
+    let mut changed = false;
     loop {
         // SAFETY: as above; an event is read only after XPending says one is there.
         while unsafe { XPending(d) } > 0 {
@@ -313,10 +374,24 @@ pub async fn run(
                         unsafe { XFreeEventData(d, &mut c) };
                     }
                 }
+                kind if kind == MAPPING_NOTIFY || (xkb > 0 && kind == xkb) => changed = !combos.is_empty(),
                 _ => {}
             }
         }
         unsafe { XFlush(d) };
+        if std::mem::take(&mut changed) {
+            // One change says it several times.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let now = self::layout();
+            if now.is_some() && now != layout {
+                layout = now;
+                // SAFETY: gives back our own grabs (any key, any modifiers).
+                unsafe { XUngrabKey(d, 0, 1 << 15, root) };
+                grabs = grab(d, root, combos, layout.as_ref());
+            }
+            // What came meanwhile is in Xlib's queue, where the socket no longer tells of it.
+            continue;
+        }
         let mut guard = fd.readable().await.map_err(|e| e.to_string())?;
         guard.clear_ready();
     }
