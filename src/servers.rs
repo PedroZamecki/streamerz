@@ -1545,6 +1545,13 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 error(&id, "Unknown platform")
             } else {
                 e.simulate_chat_connection(platform, req.get("connected").and_then(Value::as_bool));
+                if platform == "tiktok" {
+                    if e.chat_connected(platform) {
+                        crate::tiktok_bridge::recover(e, false);
+                    } else {
+                        e.tiktok_bridge.stop_recovery();
+                    }
+                }
                 ok(&id, json!({}))
             }
         }

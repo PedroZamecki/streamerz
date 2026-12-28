@@ -103,6 +103,9 @@ pub struct TikTokConfig {
     pub manual_connect: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub bridge_token: String,
+    /// Only the name picked in Accounts. The program and enabled profile are checked on each use.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub bridge_browser: String,
     /// The title for the next live, set while offline: TikTok makes each live a new room, so
     /// Streamerz sets it through the browser extension when the live starts.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -142,6 +145,7 @@ struct StoredTikTokConfig {
     channel: String,
     manual_connect: bool,
     bridge_token: String,
+    bridge_browser: String,
     next_title: String,
     extension_feed_off: bool,
     browser_feed: bool,
@@ -166,6 +170,7 @@ impl From<StoredTikTokConfig> for TikTokConfig {
             channel,
             manual_connect: old.manual_connect,
             bridge_token: old.bridge_token,
+            bridge_browser: old.bridge_browser,
             next_title: old.next_title,
             extension_feed_off: old.extension_feed_off,
             browser_feed: old.browser_feed,
@@ -417,6 +422,7 @@ impl Runner {
                     self.engine.chat_polls_clear("tiktok");
                     self.engine.chat_unpinned("tiktok", "");
                     crate::host::polls_changed();
+                    self.engine.tiktok_bridge.stop_recovery();
                     self.shared.set(TikTokStatus::Disconnected);
                     crate::say("TikTok: disconnected".into());
                 }
@@ -480,6 +486,7 @@ impl Runner {
                         } else {
                             format!("@{channel} isn't live, waiting")
                         };
+                        engine.tiktok_bridge.stop_recovery();
                         shared.set(TikTokStatus::Standby(label));
                         if let Some(since) = obs {
                             warn_obs_waiting(&mut warned_for, since, || {
@@ -511,6 +518,7 @@ impl Runner {
                             said.clone_from(&msg);
                             standby_logged = false;
                         }
+                        engine.tiktok_bridge.stop_recovery();
                         shared.set(TikTokStatus::Error(msg));
                         record_failure("tiktok", Failure::NotFound);
                         180
@@ -1082,6 +1090,7 @@ async fn live(
 fn joined(engine: &Rc<Engine>, channel: &str, room: u64, shared: &Shared) {
     engine.chat_welcome("tiktok", Vec::new());
     shared.set(TikTokStatus::Connected(format!("live @{channel}")));
+    crate::tiktok_bridge::recover(engine, false);
     crate::say(format!("TikTok: connected to @{channel}'s live (room {room})"));
     engine.settle_role("tiktok");
     engine.chat_stream("tiktok", true);

@@ -1450,6 +1450,8 @@ fn sending_state(config: &crate::Config, bridge: &crate::tiktok_bridge::Bridge) 
         }
     } else if !connected && !refused.is_empty() {
         ("down", refused)
+    } else if let Some(why) = bridge.sending_warning() {
+        ("attention", why.into())
     } else if !connected {
         ("standby", tr("accounts.tiktok_sending.waiting").to_string())
     } else if bridge.login_required() {
@@ -1698,6 +1700,8 @@ fn tiktok_sending(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
         )
     } else if !bridge.refused().is_empty() {
         ("down", bridge.refused())
+    } else if let Some(why) = bridge.sending_warning() {
+        ("attention", why.into())
     } else if let Some((browser, version)) = old_store_copy.clone() {
         // A store copy older than 1.3.0 has no way to learn where Streamerz is: it waits forever.
         (
@@ -2871,6 +2875,9 @@ fn sending(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
                         &[("browser", b.name), ("error", &error.to_string())],
                     )
                 })?;
+            if !bridge.is_connected() {
+                engine.change(|c| c.tiktok.bridge_browser = b.name.to_owned());
+            }
             if let Ok(mut picked) = PICKED.lock() {
                 *picked = Some(b.name.to_owned());
             }
@@ -2940,6 +2947,9 @@ fn sending(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
                 let page = crate::tiktok_bridge::write_setup_page(b.name, b.extensions_page, &folder, &setup)?;
                 b.open_setup(&page, &crate::tiktok_bridge::pairing(&engine.config()))
                     .map_err(cant_open)?;
+            }
+            if !bridge.is_connected() {
+                engine.change(|c| c.tiktok.bridge_browser = b.name.to_owned());
             }
             if let Ok(mut picked) = PICKED.lock() {
                 *picked = Some(b.name.to_owned());

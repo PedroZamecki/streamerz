@@ -2166,6 +2166,7 @@
   "accounts.tiktok_sending.page_copy_folder": "Copiar pasta",
   "accounts.tiktok_sending.page_copied": "Copiado",
   "accounts.tiktok_sending.why": "O TikTok requer uma extensão segura em seu navegador para enviar mensagens no chat com sua conta. Mantenha o navegador aberto em segundo plano durante a transmissão para o Streamerz enviar suas mensagens.",
+  "accounts.tiktok_sending.reopen": "Não foi possível enviar mensagens no TikTok. Abra o navegador com a extensão do Streamerz e confira Contas > TikTok.",
   "accounts.tiktok_sending.browser_closed": "O navegador está fechado. Mantenha o navegador aberto em segundo plano para enviar no chat do TikTok.",
   "accounts.tiktok_sending.installed_running": "Extensão adicionada (Navegador aberto)",
   "accounts.tiktok_sending.installed_closed": "Extensão adicionada (Navegador fechado)",

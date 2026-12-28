@@ -95,7 +95,8 @@ happens twice?
 | a look of your own | the disk is full or Streamerz closes halfway | it is written whole or not at all. A file that isn't right is refused when it is put on, and stays as it is |
 | a film the OBS module plays | its file is missing, cut short or damaged | the last picture stays, and the file is tried again after 2 seconds, then 4, up to a minute |
 | Own servers (WebSocket, HTTP, UDP, Stream Deck, custom) | another program holds the port | shown as an error, taken as soon as it is free, the error goes away |
-| Browser extension | the browser, a tab or Streamerz restarts | connects again and follows the same live |
+| Browser extension | startup, opening the socket or waiting for hello stalls | the extension drops the attempt after 12 seconds and retries with growing waits. Streamerz logs missing hellos, close codes, timeouts and connection errors |
+| TikTok sending | the extension goes away during a live | after 5 seconds, immediately for a queued message, ask the selected Chromium profile to start without a window once. If the extension is still missing after its alarm, notify once and show what to do in Accounts until it reconnects. Firefox or an ambiguous installation needs the streamer to open the browser |
 | Shortcut recording | Cancel, focus loss, window closes or crashes | Streamerz lets its own shortcuts go while it records. They come back once the recorded key is let go, or when the recording is cancelled, the window loses focus or its process ends, with any change made meanwhile |
 | Hotkeys | Hyprland loads its settings again, the desktop's portal restarts | given to the desktop again |
 | Hotkeys | the keyboard or its layout changes | on X11 the keys that print each sign are taken anew at once. Where the devices are read, the layout is asked again within 10 seconds of a press. A desktop that doesn't answer in half a second leaves what was known |

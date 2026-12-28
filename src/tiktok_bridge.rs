@@ -1,8 +1,11 @@
 //! TikTok through the user's browser. The extension loads one offscreen TikTok frame and makes
 //! requests inside it, so TikTok's own scripts sign them
 //! (msToken, X-Bogus, X-Gnarly, X-Dynosaur, ticket guard, csrf) exactly as when the user types in chat.
-//! Streamerz opens nothing for it: the extension connects to the WebSocket server on [`PATH`] with the
+//! The extension connects to the WebSocket server on [`PATH`] with the
 //! token Streamerz wrote next to it, and its hidden context closes when Streamerz does.
+
+mod recovery;
+pub(crate) use recovery::recover;
 
 use crate::commands::uri_component;
 use crate::engine::Engine;
@@ -642,7 +645,11 @@ pub fn refresh(c: &crate::Config) {
 
 /// Turns sending off: the token goes (the extension is refused from then on) and so does its folder.
 pub fn remove(e: &Rc<Engine>) {
-    e.change(|c| c.tiktok.bridge_token.clear());
+    e.tiktok_bridge.stop_recovery();
+    e.change(|c| {
+        c.tiktok.bridge_token.clear();
+        c.tiktok.bridge_browser.clear();
+    });
     e.tiktok_bridge.disconnect();
     e.tiktok_bridge.refused.borrow_mut().clear();
     e.tiktok_bridge.refusal_kind.borrow_mut().take();
@@ -665,7 +672,7 @@ pub fn status(e: &Engine) -> Value {
         "avatar": b.avatar(),
         "ready": b.ready(),
         "loginRequired": b.login_required(),
-        "error": b.error(),
+        "error": b.sending_warning().map(str::to_owned).unwrap_or_else(|| b.error()),
         "version": b.version(),
         "latestVersion": EXTENSION_VERSION,
         "outdated": b.is_outdated(),
@@ -754,6 +761,7 @@ impl SendError {
 /// The connected extension, if any, and what was learnt from its tab.
 #[derive(Default)]
 pub struct Bridge {
+    recovery: recovery::Recovery,
     link: RefCell<Option<Link>>,
     serial: std::cell::Cell<u64>,
     /// The page's common query, once read.
@@ -1162,7 +1170,7 @@ impl Bridge {
         if self.is_connected() {
             self.disconnect();
             self.parked.borrow_mut().take();
-            crate::say("TikTok: the browser extension disconnected".into());
+            crate::say("TikTok: Streamerz asked the browser extension to reconnect".into());
         }
     }
 
@@ -1922,16 +1930,41 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (mut sink, mut stream) = ws.split();
-    let hello = match tokio::time::timeout(Duration::from_secs(10), stream.next()).await {
+    let hello = match tokio::time::timeout(
+        Duration::from_millis(if cfg!(test) { 250 } else { 10000 }),
+        stream.next(),
+    )
+    .await
+    {
         Ok(Some(Ok(Message::Text(t)))) if t.len() <= MAX_HELLO_BYTES => {
             serde_json::from_str::<Value>(&t).unwrap_or(Value::Null)
         }
         Ok(Some(Ok(Message::Text(_)))) => {
-            let _ = sink.close().await;
+            crate::warn("TikTok extension: hello too large".into());
+            let _ = tokio::time::timeout(PING_GRACE, sink.close()).await;
             return;
         }
-        _ => return,
+        other => {
+            let why = match other {
+                Err(_) => "timed out waiting for hello".to_owned(),
+                Ok(Some(Err(err))) => format!("read failed before hello ({err})"),
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) => "connection closed before hello".to_owned(),
+                _ => "expected a text hello".to_owned(),
+            };
+            crate::warn(format!("TikTok extension: {why}"));
+            return;
+        }
     };
+    // Even on loopback a browser can stop reading while the socket is still open.
+    macro_rules! send {
+        ($message:expr) => {
+            match tokio::time::timeout(PING_GRACE, sink.send($message)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(format!("write failed ({err})")),
+                Err(_) => Err("write timed out".to_owned()),
+            }
+        };
+    }
     let token = e.config().tiktok.bridge_token.clone();
     if token.is_empty() || hello["op"] != "hello" || !same(hello["token"].as_str().unwrap_or(""), &token) {
         e.tiktok_bridge.note_refusal(
@@ -1942,15 +1975,15 @@ where
             "TikTok extension: refused a connection with a wrong token (set it up again in Accounts > TikTok)".into(),
         );
         let refused = json!({"op": "hello_refused", "reason": "pairing"}).to_string();
-        let _ = sink.send(Message::Text(refused.into())).await;
-        let _ = sink.close().await;
+        let _ = send!(Message::Text(refused.into()));
+        let _ = tokio::time::timeout(PING_GRACE, sink.close()).await;
         return;
     }
     // Turned off in Settings: the browser keeps its pairing and opens nothing for it.
     if !e.uses("tiktok") {
         let off = json!({"op": "hello_refused", "reason": "disabled"}).to_string();
-        let _ = sink.send(Message::Text(off.into())).await;
-        let _ = sink.close().await;
+        let _ = send!(Message::Text(off.into()));
+        let _ = tokio::time::timeout(PING_GRACE, sink.close()).await;
         return;
     }
     if let Some(why) = refusal(&hello) {
@@ -1963,11 +1996,12 @@ where
             "maximum": PROTOCOL,
         })
         .to_string();
-        let _ = sink.send(Message::Text(refused.into())).await;
-        let _ = sink.close().await;
+        let _ = send!(Message::Text(refused.into()));
+        let _ = tokio::time::timeout(PING_GRACE, sink.close()).await;
         return;
     }
     let b = &e.tiktok_bridge;
+    b.stop_recovery();
     b.refused.borrow_mut().clear();
     b.refusal_kind.borrow_mut().take();
     let serial = b.serial.get() + 1;
@@ -2020,15 +2054,18 @@ where
     let idle = tokio::time::sleep(IDLE_PING);
     tokio::pin!(idle);
     let mut pinged = false;
-    loop {
+    let reason = loop {
         tokio::select! {
             out = rx.recv() => match out {
-                Some(text) => if sink.send(Message::Text(text.into())).await.is_err() { break },
-                None => break,
+                Some(text) => if let Err(why) = send!(Message::Text(text.into())) { break why },
+                None => break "closed by Streamerz".to_owned(),
             },
             _ = &mut idle => {
-                if pinged || sink.send(Message::Ping(Vec::new().into())).await.is_err() {
-                    break;
+                if pinged {
+                    break "no reply to ping".to_owned();
+                }
+                if let Err(why) = send!(Message::Ping(Vec::new().into())) {
+                    break why;
                 }
                 pinged = true;
                 idle.as_mut().reset(tokio::time::Instant::now() + PING_GRACE);
@@ -2038,7 +2075,7 @@ where
                     pinged = false;
                     idle.as_mut().reset(tokio::time::Instant::now() + IDLE_PING);
                     if !b.link.borrow().as_ref().is_some_and(|l| l.serial == serial) {
-                        break;
+                        break "replaced by another connection".to_owned();
                     }
                     if t.len() > MAX_MSG_BYTES {
                         continue;
@@ -2047,8 +2084,8 @@ where
                     if v["op"] == "ping" {
                         if let Some(seq) = v["seq"].as_u64() {
                             let pong = json!({"op": "pong", "seq": seq}).to_string();
-                            if sink.send(Message::Text(pong.into())).await.is_err() {
-                                break;
+                            if let Err(why) = send!(Message::Text(pong.into())) {
+                                break why;
                             }
                         }
                         continue;
@@ -2073,27 +2110,31 @@ where
                 Some(Ok(Message::Ping(payload))) => {
                     pinged = false;
                     idle.as_mut().reset(tokio::time::Instant::now() + IDLE_PING);
-                    if sink.send(Message::Pong(payload)).await.is_err() {
-                        break;
+                    if let Err(why) = send!(Message::Pong(payload)) {
+                        break why;
                     }
                 }
                 Some(Ok(Message::Pong(_))) => {
                     pinged = false;
                     idle.as_mut().reset(tokio::time::Instant::now() + IDLE_PING);
                 }
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(Message::Close(Some(frame)))) => break format!("browser closed the socket, code {}", u16::from(frame.code)),
+                Some(Ok(Message::Close(None))) => break "browser closed the socket".to_owned(),
+                None => break "end of stream".to_owned(),
+                Some(Err(err)) => break format!("read failed ({err})"),
                 _ => {
                     pinged = false;
                     idle.as_mut().reset(tokio::time::Instant::now() + IDLE_PING);
                 }
             },
         }
-    }
-    let _ = sink.close().await;
+    };
     if b.link.borrow().as_ref().is_some_and(|l| l.serial == serial) {
         b.disconnect();
-        crate::say("TikTok: the browser extension disconnected".into());
+        crate::say(format!("TikTok: the browser extension disconnected ({reason})"));
     }
+    recover(&e, false);
+    let _ = tokio::time::timeout(PING_GRACE, sink.close()).await;
 }
 
 #[cfg(test)]
@@ -2230,7 +2271,7 @@ mod tests {
     type FakeExtension = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
 
     /// An extension connected to the real server side, after its hello.
-    async fn extension(e: &Rc<Engine>, resume: Option<&str>) -> FakeExtension {
+    pub(super) async fn extension(e: &Rc<Engine>, resume: Option<&str>) -> FakeExtension {
         use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         let server = WebSocketStream::from_raw_socket(theirs, Role::Server, None).await;
@@ -2246,7 +2287,7 @@ mod tests {
     }
 
     /// The next thing the extension is asked for within a second, past the pushes that want no answer.
-    async fn asked(ws: &mut FakeExtension) -> Option<Value> {
+    pub(super) async fn asked(ws: &mut FakeExtension) -> Option<Value> {
         loop {
             match tokio::time::timeout(Duration::from_millis(1500), ws.next()).await {
                 Ok(Some(Ok(Message::Text(text)))) => {
@@ -2261,10 +2302,27 @@ mod tests {
         }
     }
 
-    fn paired() -> Rc<Engine> {
+    pub(super) fn paired() -> Rc<Engine> {
         let mut c = crate::Config::default();
         c.tiktok.bridge_token = "ab".repeat(32);
         Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(c).0), |_| {})
+    }
+
+    #[test]
+    fn a_silent_extension_is_released_and_a_later_one_can_connect() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+            let e = paired();
+            let (_silent, theirs) = tokio::io::duplex(256);
+            let server = WebSocketStream::from_raw_socket(theirs, Role::Server, None).await;
+            tokio::time::timeout(Duration::from_secs(2), serve(e.clone(), server))
+                .await
+                .unwrap();
+            assert!(!e.tiktok_bridge.is_connected());
+            let mut next = extension(&e, None).await;
+            assert_eq!(asked(&mut next).await.unwrap()["op"], "page");
+        });
     }
 
     /// The link to the browser drops for a moment: with the same TikTok page still open, the account is
