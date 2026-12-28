@@ -74,7 +74,8 @@ def main():
         env["STREAMERZ_ADDONS"] = folder
 
         def obs(plugins="all"):
-            return subprocess.Popen([sys.executable, "-P", str(ROOT / "dev/fake_obs.py"), "--port", str(obs_port), "--plugins", plugins],
+            return subprocess.Popen([sys.executable, "-P", str(ROOT / "dev/fake_obs.py"), "--port", str(obs_port), "--plugins", plugins,
+                                     "--scene", str(config / "scene.json")],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         fake = obs("all" if args.camera or args.no_install else "source-clone")
@@ -263,13 +264,13 @@ def main():
             camera()
             # A page nobody touches draws nothing (a field's caret may blink for 5 seconds first).
             until("the page rests", resting, 20)
-            # OBS closes with a look on, and comes back without it.
+            # OBS closes with a look on. It keeps it in its scene collection, and comes back with it.
             fake.terminate()
             fake.wait(10)
             until("the page says OBS is gone", lambda: not shown(text["face.try.start"]), 20)
             shot("gone")
             fake = obs()
-            until("the look goes on again", lambda: on() == ["dog"], 40)
+            until("the look is still on", lambda: on() == ["dog"], 40)
 
             def top():
                 make = shown(text["face.make"])

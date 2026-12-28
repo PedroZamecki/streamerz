@@ -277,10 +277,15 @@ class ObsError(Exception):
 class FakeObsState:
     """In-memory OBS Studio state machine used by FakeObsServer."""
 
-    def __init__(self, plugins: Iterable[str] | None = None):
+    def __init__(self, plugins: Iterable[str] | None = None, scene: str = ""):
         self.plugins: set[str] = parse_plugins(plugins)
         self.started_at = time.monotonic()
         self.face_layers: dict[str, list[dict[str, Any]]] = {}
+        # OBS keeps what is on in its scene collection: with a file, the lasting looks outlive this process.
+        self.scene = scene
+        if scene and Path(scene).exists():
+            with open(scene, encoding="utf-8") as kept:
+                self.face_layers = json.load(kept)
         self.face_camera: dict[str, int] = {}
         self.face_quality = "automatic"
 
@@ -1504,6 +1509,10 @@ class FakeObsState:
             on[:] = [old for old in on if old["key"] != data.get("key")]
         elif op == "off":
             on.clear()
+        if self.scene and op in ("set", "add", "remove", "off"):
+            with open(self.scene, "w", encoding="utf-8") as kept:
+                json.dump({camera: [layer for layer in layers if "left" not in layer]
+                           for camera, layers in self.face_layers.items()}, kept)
         sample = {**self.face_camera, "ageKnown": True, "obsFps": 30, "late": 0} if self.face_camera else {}
         return {"state": "ready", "layers": copy.deepcopy(on), "rate": 20 if on else 0, "workerUs": 6000 if on else 0,
                 "faces": len(on[:1]), "quality": self.face_quality, "mic": "on",
@@ -1817,12 +1826,13 @@ class FakeObsServer:
         port: int = 0,
         password: str = "",
         plugins: str | Iterable[str] | None = "all",
+        scene: str = "",
     ):
         self.host = host
         self._requested_port = port
         self.port: int = port
         self.password = password
-        self.state = FakeObsState(plugins=plugins)
+        self.state = FakeObsState(plugins=plugins, scene=scene)
         self.request_log: list[RequestRecord] = []
         self.screenshot_requests: list[RequestRecord] = []
         self._server: asyncio.AbstractServer | None = None
@@ -2270,7 +2280,7 @@ async def _serve_cli(args: argparse.Namespace) -> int:
         except NotImplementedError:
             pass
 
-    async with FakeObsServer(host=args.host, port=args.port, password=args.password, plugins=plugins) as server:
+    async with FakeObsServer(host=args.host, port=args.port, password=args.password, plugins=plugins, scene=args.scene) as server:
         plugin_list = ", ".join(sorted(server.state.plugins)) or "none"
         print(
             f"Fake OBS WebSocket v5 listening on {server.url} "
@@ -2286,6 +2296,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=4455, help="TCP port (default: 4455, 0 for ephemeral)")
     parser.add_argument("--password", default="", help="Optional obs-websocket v5 password")
+    parser.add_argument("--scene", default="", help="Keep the face looks in this file across restarts, as OBS does")
     parser.add_argument(
         "--plugins",
         default="all",
