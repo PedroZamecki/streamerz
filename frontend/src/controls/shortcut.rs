@@ -28,6 +28,11 @@ fn label(mask: i64, key: &str) -> String {
         .join("+")
 }
 
+/// Windows 11 keeps Print Screen on its own for screen capture unless that is turned off.
+fn windows_takes(code: &Value, mask: i64, windows: bool) -> bool {
+    windows && mask == 0 && *code == 154
+}
+
 /// Lasts until the recorded key is let go: its repeats would otherwise reach the form (Esc closing it)
 /// or run the shortcut just saved.
 struct Capture {
@@ -319,7 +324,12 @@ impl Render for Shortcut {
             })
             .when(self.unsupported, |body| {
                 body.child(super::notice::note(tr("shortcut.unsupported"), cx))
-            });
+            })
+            .when(
+                self.selected
+                    .is_some_and(|at| windows_takes(&self.keys()[at]["code"], self.mask, cfg!(windows))),
+                |body| body.child(super::notice::note(tr("shortcut.print_screen"), cx)),
+            );
         if let Some((list, _)) = &self.manual {
             let mut checks = div().flex().flex_wrap().gap(px(SPACE_SM));
             for (name, bit) in MODS {
@@ -369,6 +379,14 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn only_print_screen_alone_on_windows_is_taken_by_windows() {
+        assert!(super::windows_takes(&json!(154), 0, true));
+        assert!(!super::windows_takes(&json!(154), 2, true));
+        assert!(!super::windows_takes(&json!(154), 0, false));
+        assert!(!super::windows_takes(&json!(75), 0, true));
     }
 
     #[gpui_kit::test]

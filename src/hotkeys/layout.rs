@@ -83,6 +83,8 @@ pub fn offered(saved: i64) -> Vec<Key> {
     if !list.iter().any(|k| k.code == saved) {
         list.extend(by_code(saved));
     }
+    // The keypad goes last: searching "/" or "1" must offer the main keyboard's key first.
+    list.sort_by_key(|k| k.name.starts_with("Num "));
     // A keyboard can have one sign twice: "\" on a US layout, beside Enter and beside Shift.
     for at in 1..list.len() {
         if list[..at].iter().any(|k| k.name == list[at].name) {
@@ -453,6 +455,14 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_list_offers_the_main_keyboard_before_the_keypad() {
+        let list = super::offered(0);
+        let first = list.iter().position(|k| k.name.starts_with("Num ")).unwrap();
+        assert!(list[first..].iter().all(|k| k.name.starts_with("Num ")));
+        assert!(list.iter().position(|k| k.name == "/").unwrap() < first);
+    }
+
     use super::*;
 
     /// What Windows' "Portuguese (Brazil ABNT2)" says for each virtual key.

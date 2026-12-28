@@ -114,6 +114,7 @@
   "shortcut.cancel": "Esc cancels. If nothing happens, use the list.",
   "shortcut.pick": "Choose from list",
   "shortcut.unsupported": "That key can't be recorded. Choose from the list or try another key.",
+  "shortcut.print_screen": "Windows may open screen capture instead. Turn that off in Windows Settings, Accessibility, Keyboard, or add Ctrl or Alt.",
   "shortcut.unknown": "Unknown key",
   "floating.keyCode": "Lock shortcut",
   "floating.modifierMask": "Key combination",

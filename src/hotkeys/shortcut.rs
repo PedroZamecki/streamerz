@@ -66,7 +66,6 @@ pub fn keyboard(name: &str, flags: i64) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::super::keys;
     use super::*;
 
     #[test]
@@ -75,12 +74,13 @@ mod tests {
         assert_eq!(spec["code"], -4095);
         assert_eq!(spec["mask"], SHIFT | ALT);
         assert_eq!(spec["masks"][(CTRL | META) as usize], "10");
-        let slash = keys().iter().position(|k| k.name == "/").unwrap();
+        let list = offered(-4095);
+        let slash = list.iter().position(|k| k.name == "/").unwrap();
         assert_eq!(
             spec["keys"][slash]["native"],
             if cfg!(windows) { "vk:191/" } else { "xkb:slash" }
         );
-        let at = keys().iter().position(|k| k.code == -4095).unwrap();
+        let at = list.iter().position(|k| k.code == -4095).unwrap();
         assert_eq!(spec["values"][at], "F14");
         assert_eq!(
             spec["keys"][at]["native"],

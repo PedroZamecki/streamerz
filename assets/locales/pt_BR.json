@@ -114,6 +114,7 @@
   "shortcut.cancel": "Esc cancela. Se nada acontecer, use a lista.",
   "shortcut.pick": "Escolher na lista",
   "shortcut.unsupported": "Não foi possível gravar essa tecla. Use a lista ou tente outra tecla.",
+  "shortcut.print_screen": "O Windows pode abrir a captura de tela no lugar. Desligue isso nas Configurações do Windows, em Acessibilidade, Teclado, ou use junto Ctrl ou Alt.",
   "shortcut.unknown": "Tecla desconhecida",
   "floating.keyCode": "Atalho de bloqueio",
   "floating.modifierMask": "Combinação de teclas",
