@@ -762,6 +762,8 @@ impl SendError {
 #[derive(Default)]
 pub struct Bridge {
     recovery: recovery::Recovery,
+    /// The room and title saved at the start of this live, until the first attempt leaves.
+    pub(crate) pending_title: RefCell<Option<(String, String)>>,
     link: RefCell<Option<Link>>,
     serial: std::cell::Cell<u64>,
     /// The page's common query, once read.
@@ -1790,6 +1792,7 @@ fn warm(e: &Rc<Engine>, serial: u64) {
                 b.error.borrow_mut().clear();
                 b.ready.set(true);
                 b.rewarms.set(0);
+                crate::core::stream::tiktok_title_ready(&e);
                 let _ = crate::tiktok::gifts::refresh(&e).await;
                 if b.serial.get() != serial || !b.is_connected() {
                     return;
@@ -1838,6 +1841,7 @@ fn warm(e: &Rc<Engine>, serial: u64) {
 
 /// The same TikTok page is back: only what the lost connection cleared elsewhere is read again.
 fn resumed(e: &Rc<Engine>, serial: u64) {
+    crate::core::stream::tiktok_title_ready(e);
     push_desktop_state(e);
     let e = e.clone();
     tokio::task::spawn_local(async move {
@@ -2322,6 +2326,58 @@ mod tests {
             assert!(!e.tiktok_bridge.is_connected());
             let mut next = extension(&e, None).await;
             assert_eq!(asked(&mut next).await.unwrap()["op"], "page");
+        });
+    }
+
+    #[test]
+    fn a_saved_title_waits_for_its_owner_and_is_never_replayed_on_a_lost_answer() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            use crate::core::stream::{tiktok_live_started, tiktok_title_ready};
+            let e = paired();
+            e.change(|c| {
+                c.tiktok.channel = "pedrozamecki".into();
+                c.tiktok.next_title = "Friday".into();
+            });
+            let live = crate::tiktok::TikTokHandle::test_live("123");
+            e.set_tiktok(live.clone());
+            let b = &e.tiktok_bridge;
+            tiktok_live_started(&e);
+            assert!(b.pending_title.borrow().is_some());
+            let mut wire = b.test_sender("run-1");
+            b.test_account("someone_else", "8");
+            tiktok_title_ready(&e);
+            tokio::task::yield_now().await;
+            assert!(wire.try_recv().is_err());
+            b.test_account("pedrozamecki", "42");
+            tiktok_title_ready(&e);
+            tiktok_title_ready(&e);
+            let sent = tokio::time::timeout(Duration::from_secs(1), wire.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(sent.contains("/update_room/") && sent.contains("Friday") && sent.contains("room_id=123"));
+            assert!(wire.try_recv().is_err());
+            b.test_disconnect();
+            let mut back = b.test_sender("run-2");
+            tiktok_title_ready(&e);
+            tokio::task::yield_now().await;
+            assert!(back.try_recv().is_err());
+            assert_eq!(e.config().tiktok.next_title, "Friday");
+            live.set_room(Some("456"));
+            tiktok_live_started(&e);
+            let sent = tokio::time::timeout(Duration::from_secs(1), back.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let request: Value = serde_json::from_str(&sent).unwrap();
+            assert!(sent.contains("room_id=456"));
+            assert!(b.test_reply(
+                request["id"].as_u64().unwrap(),
+                json!({"status":200,"body":"{\"status_code\":0}"})
+            ));
+            tokio::task::yield_now().await;
+            assert!(e.config().tiktok.next_title.is_empty());
         });
     }
 

@@ -1822,56 +1822,66 @@ pub fn obs_changed() {
     }
 }
 
-/// A TikTok live started: the title saved for it off air is set now, through the browser extension.
-/// The extension may need a moment after the chat joins, so it's tried a few times, then given up.
+/// Either the live or the signed-in browser can be first. Keep the title on disk until it
+/// succeeds and remember which room was waiting, even across a reconnect to the same live.
 pub fn tiktok_live_started(e: &Rc<Engine>) {
     let title = e.config().tiktok.next_title.trim().to_owned();
-    if title.is_empty() {
+    *e.tiktok_bridge.pending_title.borrow_mut() = e
+        .tiktok()
+        .and_then(|t| t.room_id())
+        .filter(|_| !title.is_empty())
+        .map(|room| (room, title));
+    tiktok_title_ready(e);
+}
+
+pub(crate) fn tiktok_title_ready(e: &Rc<Engine>) {
+    let b = &e.tiktok_bridge;
+    if b.pending_title.borrow().is_none()
+        || !e.tiktok_connected()
+        || b.logged_in() != Some(true)
+        || !access(e).ready[TIKTOK]
+    {
         return;
     }
     let e = e.clone();
-    crate::core::stream_studio::note_tiktok_title_state("applying", None, None);
-    crate::host::changed();
     tokio::task::spawn_local(async move {
-        let mut error = String::new();
-        for attempt in 0..TIKTOK_TITLE_TRIES {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_secs(10)).await;
+        let b = &e.tiktok_bridge;
+        if !e.tiktok_connected() || b.logged_in() != Some(true) || !access(&e).ready[TIKTOK] {
+            return;
+        }
+        // Claim it before sending. An answer lost after this point must never cause another POST.
+        let Some((room, title)) = b.pending_title.borrow_mut().take() else {
+            return;
+        };
+        if e.tiktok().and_then(|t| t.room_id()).as_deref() != Some(room.as_str())
+            || e.config().tiktok.next_title.trim() != title
+        {
+            return;
+        }
+        crate::core::stream_studio::note_tiktok_title_state("applying", None, None);
+        crate::host::changed();
+        match crate::tiktok_bridge::set_stream_title(&e, &title).await {
+            Ok(()) => {
+                crate::webcast::room_titled(&title);
+                e.change(|c| {
+                    if c.tiktok.next_title.trim() == title {
+                        c.tiktok.next_title.clear();
+                    }
+                });
+                crate::core::stream_studio::note_tiktok_title_state("applied", None, Some(title.clone()));
+                crate::say(format!("TikTok: set the live's title to the one saved for it: {title}"));
+                ASKED.set(None);
             }
-            if !e.tiktok_connected() {
-                return;
-            }
-            if !access(&e).ready[TIKTOK] {
-                error = access(&e).why[TIKTOK].clone();
-                continue;
-            }
-            match crate::tiktok_bridge::set_stream_title(&e, &title).await {
-                Ok(()) => {
-                    crate::webcast::room_titled(&title);
-                    e.change(|c| {
-                        if c.tiktok.next_title.trim() == title {
-                            c.tiktok.next_title.clear();
-                        }
-                    });
-                    crate::core::stream_studio::note_tiktok_title_state("applied", None, Some(title.clone()));
-                    crate::say(format!("TikTok: set the live's title to the one saved for it: {title}"));
-                    ASKED.set(None);
-                    crate::host::changed();
-                    return;
-                }
-                Err(why) => error = why,
+            Err(why) => {
+                crate::core::stream_studio::note_tiktok_title_state("failed", Some(why.clone()), None);
+                crate::error(format!(
+                    "TikTok: couldn't confirm the saved title ({why}). It stays saved for the next live."
+                ));
             }
         }
-        crate::core::stream_studio::note_tiktok_title_state("failed", Some(error.clone()), None);
         crate::host::changed();
-        crate::error(format!(
-            "TikTok: couldn't set the title saved for this live ({error}). It stays saved for the next one."
-        ));
     });
 }
-
-/// How many times the title saved for a TikTok live is tried once the live starts, 10 seconds apart.
-const TIKTOK_TITLE_TRIES: u32 = 6;
 
 /// A live started or ended on `platform`: the page says so at once (a read follows, with the rest).
 pub fn live_changed(platform: &str, live: bool) {

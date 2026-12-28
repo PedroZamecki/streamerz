@@ -1121,6 +1121,8 @@ fn joined(engine: &Rc<Engine>, channel: &str, room: u64, shared: &Shared) {
         engine.emit("TikTok", "StreamOnline", || &args);
         engine.reset_first_words(Some("tiktok"));
         crate::core::stream::tiktok_live_started(engine);
+    } else {
+        crate::core::stream::tiktok_title_ready(engine);
     }
     engine.fire(T_TIKTOK_CONNECTED, "TikTokConnected", "TikTok", "tiktok", &args, |_| {
         true
