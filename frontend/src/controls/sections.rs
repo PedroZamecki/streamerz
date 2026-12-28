@@ -1963,6 +1963,8 @@ impl Render for Sections {
                 } else if !label.is_empty() {
                     text = text.child(
                         div()
+                            .id(SharedString::from(format!("label-{key}")))
+                            .test_support()
                             .when(logo, |label| {
                                 label
                                     .font_weight(FontWeight::BOLD)
@@ -2030,6 +2032,12 @@ impl Render for Sections {
                 if beside && has_text && !roomy {
                     line = line.flex_wrap();
                     text = text.min_w(px(200.));
+                }
+                // A shortcut grows under its button (guidance, the manual list): the label stays beside
+                // that button, its short words giving up room before it would go under them.
+                if row["control"]["type"] == "shortcut" && !stacked {
+                    line = line.items_start();
+                    text = text.min_w(px(120.)).min_h(px(CONTROL_HEIGHT)).justify_center();
                 }
                 line = line.child(text);
                 if beside {
@@ -2481,6 +2489,55 @@ mod tests {
                 assert!(window.try_find_by_label(no_matches).is_none());
             })
             .unwrap();
+        }
+
+        /// With its list open the shortcut is three lines tall: the label stays beside the button.
+        #[gpui_kit::test]
+        fn a_shortcut_label_lines_up_with_its_button(cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+            });
+            let model = json!({"domain": "floating_chat", "sections": [{"title": "Window", "rows": [{
+                "key": "keyCode", "label": "Lock shortcut", "control": {"type": "shortcut", "shortcut":
+                    {"keys": [{"name": "K", "native": "xkb:k", "code": 75}], "code": 75, "mask": 2}}}]}]});
+            // A dialog on a wide window, and on the narrowest.
+            for width in [520., 470.] {
+                let model = model.clone();
+                let (window, host) = cx.update(|cx| {
+                    let bounds = Bounds {
+                        origin: gpui_kit::Point::default(),
+                        size: size(px(width), px(400.)),
+                    };
+                    gpui_kit::open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            ..Default::default()
+                        },
+                        cx,
+                        |_, cx| cx.new(|_| SectionsHost(None)),
+                    )
+                    .expect("open test window")
+                });
+                cx.update_window(window, |_, window, cx| {
+                    let sections = cx.new(|cx| Sections::new(model, "floating_chat".into(), window, cx));
+                    host.update(cx, |host, cx| {
+                        host.0 = Some(sections);
+                        cx.notify();
+                    });
+                })
+                .unwrap();
+                cx.run_until_parked();
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.click("pick-shortcut", cx);
+                    window.render_frame(cx);
+                    let label = window.find("label-keyCode").bounds().center().y;
+                    let button = window.find("record-shortcut").bounds().center().y;
+                    assert!((label - button).abs() < px(2.), "{width}: {label} and {button}");
+                })
+                .unwrap();
+            }
         }
 
         #[gpui_kit::test]
