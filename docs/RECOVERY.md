@@ -69,6 +69,7 @@ happens twice?
 | the OBS module, in a development build | a build stops halfway, or is still being written | it is taken once nothing changed for 3 seconds, checked after it is copied, and put in place in one step. The one before stays as a backup |
 | face filters: try it on | the camera disappears, OBS closes or no picture arrives for two seconds | discard the picture and show how to try again. Only the window can start another preview. OBS releases the copy after two seconds if the window crashes |
 | face effects | invalid design, hidden camera, lost reply or OBS restart | A refused change leaves the old look intact. The module clock ends each effect. Never replay on reconnect. |
+| face filters: designs imported in OBS | a file is missing or damaged, OBS crashes in the middle of an import, or its answer is lost | the gallery names the damaged one and what is wrong, and the others work. An import appears whole or not at all, and the next one clears what was left. OBS says when the list changes, and the pickers read it again on the next connection |
 | face filters: what is on | OBS closes, crashes or changes collections | OBS loads lasting looks from its own collection. Streamerz discards its page snapshot and renews action subscriptions only. Timed looks never replay. |
 | | the connection drops, and OBS stays | OBS goes on by itself. Streamerz asks what is on before it says anything, so nothing is put on twice |
 | | an answer is lost | nothing is sent again by itself. The page asks for what is on |

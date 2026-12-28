@@ -651,6 +651,8 @@ const CATALOG_KEYS: &[&str] = &[
     "obs.scenes",
     "obs.sources",
     "obs.outputs",
+    "obs.face_looks",
+    "obs.face_effects",
     "twitch.rewards",
     "kick.rewards",
     "sound.devices",

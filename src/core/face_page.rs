@@ -352,8 +352,11 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             if editable {
                 menu.push(button(&format!("make:edit:{id}"), "btn.edit", "pencil"));
             }
-            menu.push(button(&format!("make:copy:{id}"), "face.make.copy", "copy"));
-            menu.push(button(&format!("make:ask:{id}"), "face.make.ask_change", "sparkles"));
+            // The files of one imported in OBS stay there.
+            if !id.starts_with("obs_") {
+                menu.push(button(&format!("make:copy:{id}"), "face.make.copy", "copy"));
+                menu.push(button(&format!("make:ask:{id}"), "face.make.ask_change", "sparkles"));
+            }
         }
         if id.starts_with("own:") {
             let mut share = button("share", "face.make.share", "share-2");
@@ -377,12 +380,21 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
         out.push(json!({"title": tr("face.group.own"), "tiles": mine}));
     }
     let gallery = state(|s| s.gallery.clone());
+    let imported: Vec<Value> = gallery
+        .iter()
+        .filter(|look| look.id.starts_with("obs_"))
+        .map(|look| tile(look.id.clone(), look_name(&look.id), look.preview.clone(), false))
+        .collect();
+    if !imported.is_empty() {
+        out.push(json!({"title": tr("face.group.obs"), "tiles": imported}));
+    }
     let gallery: Vec<_> = if gallery.is_empty() {
         LOOKS.iter().map(|l| (l.id, l.group)).collect()
     } else {
         gallery
             .iter()
-            .map(|(id, group)| (id.as_str(), group.as_str()))
+            .filter(|look| !look.id.starts_with("obs_"))
+            .map(|look| (look.id.as_str(), look.group.as_str()))
             .collect()
     };
     for group in GROUPS {

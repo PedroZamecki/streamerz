@@ -13,6 +13,7 @@ struct Studio {
     down: Cell<bool>,
     missing: Cell<bool>,
     effects: Cell<bool>,
+    imported: Cell<bool>,
     /// How many more requests fail, as while OBS is starting.
     busy: Cell<u32>,
     on: RefCell<BTreeMap<String, Value>>,
@@ -74,12 +75,20 @@ impl Studio {
         self.seen.borrow_mut().push(data.clone());
         let answer = |out: Value| Ok(json!({"responseData": out}));
         match data["op"].as_str().unwrap() {
+            "save_design" => return answer(json!({"state":"ready","id":"obs_moon","kind":"look"})),
+            "looks" if self.imported.get() => {
+                return answer(json!({"state":"ready","standalone":true,
+                    "looks":[{"id":"cat","group":"animals"},{"id":"obs_moon","name":"Moon rise","group":"","preview":"/obs/moon.png"}],
+                    "effects":[{"id":"bonk","name":"Bonk"},{"id":"obs_cake","name":"Sugar rush"}]}));
+            }
             "looks" if self.effects.get() => {
                 return answer(json!({"state":"ready",
                 "effects":[{"id":"bonk","art":"{\"effect\":{\"duration\":2}}"}], "looks":[{"id":"cat","group":"animals"}]}))
             }
             "check" if data["requireEffect"] == true => return answer(json!({"state":"ready"})),
-            "play" | "stop" if self.effects.get() => return answer(json!({"state":"ready","layers":[]})),
+            "play" | "stop" if self.effects.get() || self.imported.get() => {
+                return answer(json!({"state":"ready","layers":[]}))
+            }
             "looks" if data["look"] == "unicorn" => return answer(json!({"state": "ready", "looks": []})),
             "looks" => {
                 return answer(
@@ -1362,4 +1371,67 @@ fn effects_require_support_and_validate_before_play() {
         request(&engine, &ask("stop")).await.unwrap();
         assert_eq!(studio.asked().last().unwrap()["op"], "stop");
     });
+}
+
+#[test]
+fn obs_gallery_accepts_an_editor_design_and_works_before_listing() {
+    let _guard = guard();
+    let (engine, studio) = studio(&[]);
+    run(async move {
+        assert_eq!(layer(&json!({"look":"obs_moon"})).unwrap()["look"], "obs_moon");
+        assert!(layer(&json!({"look":"obs_../bad"})).is_err());
+        assert!(request(&engine, &json!({"op":"save_design","look":"cat"}))
+            .await
+            .is_err());
+        request(&engine, &json!({"op":"write","name":"Moon","art":{"tone":{"gray":1}}}))
+            .await
+            .unwrap();
+        let result = request(&engine, &json!({"op":"save_design","look":"own:Moon"}))
+            .await
+            .unwrap();
+        assert_eq!(result["id"], "obs_moon");
+        let sent = studio.asked().pop().unwrap();
+        assert_eq!(sent["name"], "Moon");
+        assert_eq!(sent["design"], json!(design::path("Moon").unwrap().unwrap()));
+        design::remove("Moon").unwrap();
+    });
+}
+
+#[test]
+fn what_was_imported_in_obs_is_in_the_pickers_and_on_the_page() {
+    let _guard = guard();
+    let (engine, studio) = studio(&[]);
+    run(async move {
+        studio.imported.set(true);
+        event(&engine, "local", "gallery", &json!({"source": ""}));
+        soon().await;
+        assert_eq!(studio.asked().len(), 1);
+        let named = |key: &str, id: &str| {
+            crate::catalog::choices(key)
+                .into_iter()
+                .find(|c| c.0 == id)
+                .map(|c| c.1)
+        };
+        assert_eq!(named("obs.face_looks", "obs_moon").as_deref(), Some("Moon rise"));
+        assert_eq!(named("obs.face_looks", "cat"), Some(look_name("cat")));
+        assert_eq!(named("obs.face_effects", "obs_cake").as_deref(), Some("Sugar rush"));
+        assert_eq!(find_look("moon RISE").unwrap(), "obs_moon");
+        look_around(&engine, "").await.unwrap();
+        let sections = super::super::face_page::sections(&engine);
+        let tile = sections
+            .iter()
+            .flat_map(|s| s["tiles"].as_array().into_iter().flatten())
+            .find(|t| t["look"] == "obs_moon")
+            .unwrap();
+        assert_eq!(
+            (tile["label"].as_str(), tile["picture"].as_str()),
+            (Some("Moon rise"), Some("/obs/moon.png"))
+        );
+        request(&engine, &json!({"op":"play","effect":"sugar rush","camera":"Lens"}))
+            .await
+            .unwrap();
+        assert_eq!(studio.asked().last().unwrap()["effect"], "obs_cake");
+    });
+    crate::catalog::forget("obs.face_looks");
+    crate::catalog::forget("obs.face_effects");
 }

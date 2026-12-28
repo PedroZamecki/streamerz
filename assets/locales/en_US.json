@@ -452,6 +452,7 @@
   "face.own_only": "Only your own looks can be deleted.",
   "face.delete_own": "Delete your look {name}?",
   "face.group.own": "Your own",
+  "face.group.obs": "Imported in OBS",
   "face.group.animals": "Animals",
   "face.group.hats": "Hats",
   "face.group.glasses": "Glasses",

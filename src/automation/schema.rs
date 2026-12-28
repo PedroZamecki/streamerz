@@ -576,7 +576,7 @@ fn tool_fields(kind: u64) -> Option<&'static [F]> {
         99770 => &[
             ("connectionId", "field.connection_empty_any", ObsConnection),
             ("sourceName", "face.camera_empty", Suggest("obs.sources")),
-            ("look", "face.look", Expression(crate::core::face::IDS)),
+            ("look", "face.look", Suggest("obs.face_looks")),
             ("alone", "face.alone", Bool),
             ("file", "face.file_or", Text),
             ("place", "face.place", Expression(crate::core::face::PLACES)),
@@ -590,7 +590,7 @@ fn tool_fields(kind: u64) -> Option<&'static [F]> {
         99771 => &[
             ("connectionId", "field.connection_empty_any", ObsConnection),
             ("sourceName", "face.camera_empty", Suggest("obs.sources")),
-            ("look", "face.look_empty", Expression(crate::core::face::IDS)),
+            ("look", "face.look_empty", Suggest("obs.face_looks")),
         ],
         99772 => &[
             ("connectionId", "field.connection_empty_any", ObsConnection),
@@ -600,7 +600,7 @@ fn tool_fields(kind: u64) -> Option<&'static [F]> {
         99773 => &[
             ("connectionId", "field.connection_empty_any", ObsConnection),
             ("sourceName", "face.camera_empty", Suggest("obs.sources")),
-            ("look", "face.look", Expression(crate::core::face::IDS)),
+            ("look", "face.look", Suggest("obs.face_looks")),
             ("seconds", "face.seconds_for", Text),
             ("file", "face.file_or", Text),
             ("place", "face.place", Expression(crate::core::face::PLACES)),
@@ -614,11 +614,7 @@ fn tool_fields(kind: u64) -> Option<&'static [F]> {
         99794 => &[
             ("connectionId", "field.connection_empty_any", ObsConnection),
             ("sourceName", "face.camera_empty", Suggest("obs.sources")),
-            (
-                "effect",
-                "face.effect",
-                Expression(&["bonk", "duck", "pie", "abduct", "tomato"]),
-            ),
+            ("effect", "face.effect", Suggest("obs.face_effects")),
             ("size", "face.size", Text),
             ("speed", "face.effect.speed", Text),
         ],

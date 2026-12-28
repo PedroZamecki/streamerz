@@ -452,6 +452,7 @@
   "face.own_only": "Só os seus próprios visuais podem ser excluídos.",
   "face.delete_own": "Excluir seu visual {name}?",
   "face.group.own": "Seus",
+  "face.group.obs": "Importados no OBS",
   "face.group.animals": "Animais",
   "face.group.hats": "Chapéus",
   "face.group.glasses": "Óculos",

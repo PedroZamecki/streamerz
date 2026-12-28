@@ -734,6 +734,7 @@ fn plugin_entries(engine: &Rc<Engine>, trigger: bool) -> Vec<Entry> {
 }
 
 fn picker_model(engine: &Rc<Engine>, which: &str) -> Result<Value, String> {
+    super::face::for_pickers(engine);
     let (title, entries) = match which {
         "trigger" => {
             let mut entries: Vec<Entry> = picker::trigger_pick_items()
@@ -1552,6 +1553,7 @@ fn automation_form(
 
 /// The form for a button of this page, with its current values.
 pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
+    super::face::for_pickers(engine);
     {
         let parts = context(request);
         let form = parts.get(1).map(String::as_str).unwrap_or_default();

@@ -86,6 +86,14 @@ pub(super) enum Install {
     Installing,
 }
 
+/// A look as the add-on lists it. One imported in OBS has a picture there.
+#[derive(Clone, Debug)]
+pub(super) struct Listed {
+    pub id: String,
+    pub group: String,
+    pub preview: String,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub on: BTreeMap<Camera, On>,
@@ -101,7 +109,9 @@ pub(super) struct State {
     pub mics_of: String,
     pub supports_timing: bool,
     pub standalone: bool,
-    pub gallery: Vec<(String, String)>,
+    pub gallery: Vec<Listed>,
+    /// The connection whose looks and effects the pickers have.
+    listed: String,
     /// The camera's pictures are being counted.
     pub checking: bool,
     pub images: Vec<String>,
@@ -162,6 +172,10 @@ pub(super) fn installed() -> bool {
 /// The module said a word about a camera. It goes straight to the actions that wait for it: never to the log of
 /// events, the chat, a plugin or a WebSocket client.
 pub fn event(engine: &Rc<Engine>, connection: &str, name: &str, data: &Value) {
+    if name == "gallery" {
+        relist(engine, connection);
+        return;
+    }
     let Some(&(_, _, code, title)) = TRIGGERS.iter().find(|t| t.0 == name) else {
         return;
     };
@@ -252,6 +266,7 @@ pub fn returned(engine: &Rc<Engine>, connection: &str) {
     state(|state| {
         state.on.retain(|key, _| key.0 != connection);
         state.gallery.clear();
+        state.listed.clear();
         state.standalone = false;
         if state.connection == connection {
             // Looked at again when the page shows.
@@ -260,6 +275,33 @@ pub fn returned(engine: &Rc<Engine>, connection: &str) {
         }
     });
     follow(engine);
+}
+
+/// A picker of actions or a form opened: once for each connection, so what was imported in OBS is there to choose.
+pub fn for_pickers(engine: &Rc<Engine>) {
+    let Ok((_, id)) = local(engine, "") else { return };
+    if installed() && state(|s| std::mem::replace(&mut s.listed, id.clone()) != id) {
+        relist(engine, &id);
+    }
+}
+
+/// Asks the add-on for its looks and effects.
+fn relist(engine: &Rc<Engine>, connection: &str) {
+    let Ok((port, id)) = local(engine, connection) else {
+        return;
+    };
+    tokio::task::spawn_local(async move {
+        // Without an answer the last list stays. The next connection and the page ask again.
+        if let Ok(answer) = vendor(&*port, &id, json!({"op": "looks"})).await {
+            let gallery = listed(&answer);
+            state(|s| {
+                if s.connection == id {
+                    s.gallery = gallery;
+                }
+            });
+            crate::host::changed();
+        }
+    });
 }
 
 /// Brings one camera to what was last asked of it. OBS may still be starting, or the camera come later.
@@ -500,14 +542,24 @@ pub(super) fn find_look(text: &str) -> Result<String, String> {
     let lower = text.to_lowercase();
     if !text.starts_with("own:") {
         let plain = lower.replace([' ', '-'], "_");
-        if let Some(id) = state(|s| s.gallery.iter().find(|(id, _)| *id == plain).map(|(id, _)| id.clone())) {
-            return Ok(id);
+        // A shortcut can run before the first list, or just after an import in OBS.
+        if plain.starts_with("obs_")
+            && (5..=64).contains(&plain.len())
+            && plain.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Ok(plain);
+        }
+        if state(|s| s.gallery.iter().any(|look| look.id == plain)) {
+            return Ok(plain);
         }
         if let Some(id) = IDS.iter().find(|id| **id == plain) {
             return Ok((*id).into());
         }
         if let Some(id) = IDS.iter().find(|id| look_name(id).to_lowercase() == lower) {
             return Ok((*id).into());
+        }
+        if let Some(id) = crate::catalog::id_of("obs.face_looks", text) {
+            return Ok(id);
         }
     }
     let name = lower
@@ -522,7 +574,10 @@ pub(super) fn find_look(text: &str) -> Result<String, String> {
 }
 
 pub(super) fn look_name(id: &str) -> String {
-    lookup(&format!("face.look.{id}")).unwrap_or(id).to_owned()
+    lookup(&format!("face.look.{id}")).map_or_else(
+        || crate::catalog::name_of("obs.face_looks", id).unwrap_or_else(|| id.to_owned()),
+        str::to_owned,
+    )
 }
 
 /// What a layer is called on screen.
@@ -701,18 +756,42 @@ fn over(mut on: Vec<Value>, new: Vec<Value>) -> Vec<Value> {
 // Requests
 
 /// What is in OBS: the cameras, the pictures and the add-on. Only names and kinds are asked for.
-fn gallery_of(answer: &Value) -> Vec<(String, String)> {
-    answer["looks"]
-        .as_array()
-        .into_iter()
-        .flatten()
+/// Keeps the add-on's list for the pickers too, by id and name.
+fn listed(answer: &Value) -> Vec<Listed> {
+    let good = |item: &Value| {
+        let id = item["id"].as_str()?;
+        (!id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+            .then(|| id.to_owned())
+    };
+    let named = |kind: &str| -> Vec<(String, String)> {
+        let items = answer[kind].as_array().into_iter().flatten();
+        items
+            .filter_map(|item| {
+                let id = good(item)?;
+                let name = lookup(&format!("face.look.{id}")).or(item["name"].as_str());
+                let name = name.filter(|name| !name.trim().is_empty()).unwrap_or(&id).to_owned();
+                Some((id, name))
+            })
+            .collect()
+    };
+    crate::catalog::set("obs.face_looks", named("looks"));
+    crate::catalog::set("obs.face_effects", named("effects"));
+    let looks = answer["looks"].as_array().into_iter().flatten();
+    looks
         .filter_map(|look| {
-            let id = look["id"].as_str()?;
-            let group = look["group"].as_str()?;
-            (!id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
-                .then(|| (id.to_owned(), group.to_owned()))
+            Some(Listed {
+                id: good(look)?,
+                group: look["group"].as_str()?.to_owned(),
+                preview: look["preview"].as_str().unwrap_or_default().to_owned(),
+            })
         })
         .collect()
+}
+
+/// Before the add-on said anything, the looks every version of it has.
+pub(crate) fn known_looks() -> Vec<(String, String)> {
+    let named = |id: &&str| lookup(&format!("face.look.{id}")).unwrap_or(id).to_owned();
+    IDS.iter().map(|id| ((*id).to_owned(), named(id))).collect()
 }
 
 pub(super) async fn look_around(engine: &Rc<Engine>, wanted: &str) -> Result<Value, String> {
@@ -748,9 +827,10 @@ pub(super) async fn look_around(engine: &Rc<Engine>, wanted: &str) -> Result<Val
     let addon = match vendor(&*port, &id, json!({"op": "looks"})).await {
         Ok(answer) => {
             supports_timing = answer["cameraTiming"] == true;
+            let gallery = listed(&answer);
             state(|s| {
                 s.standalone = answer["standalone"] == true;
-                s.gallery = gallery_of(&answer);
+                s.gallery = gallery;
                 if s.addon == Addon::Restart && !s.standalone {
                     Addon::Restart
                 } else {
@@ -903,6 +983,7 @@ async fn effect(engine: &Rc<Engine>, port: &dyn ObsPort, id: &str, op: &str, req
     let gallery = vendor(port, id, query).await?;
     let shots = gallery["effects"].as_array().ok_or(tr("face.effect.update"))?;
     if op == "effects" {
+        listed(&gallery);
         return Ok(json!({"effects":shots}));
     }
     let name = req["effect"].as_str().unwrap_or_default().trim();
@@ -926,8 +1007,11 @@ async fn effect(engine: &Rc<Engine>, port: &dyn ObsPort, id: &str, op: &str, req
             data["design"] = json!(design::path(own)?.ok_or(tr("face.effect.which"))?);
         } else if req["art"].is_object() {
             data["art"] = req["art"].to_string().into();
-        } else if shots.iter().any(|entry| entry["id"] == name) {
-            data["effect"] = name.into();
+        } else if let Some(shot) = shots.iter().find(|entry| {
+            let called = entry["name"].as_str().unwrap_or_default();
+            entry["id"] == name || (!name.is_empty() && called.to_lowercase() == name.to_lowercase())
+        }) {
+            data["effect"] = shot["id"].clone();
         } else {
             return Err(tr("face.effect.which").into());
         }
@@ -1020,14 +1104,28 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             found["looks"] = state(|s| {
                 s.gallery
                     .iter()
-                    .map(|(id, group)| json!({"id":id, "group":group}))
-                    .collect()
-            });
+                    .map(|look| (look.id.clone(), look.group.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .into_iter()
+            .map(|(id, group)| json!({"id": id, "name": look_name(&id), "group": group}))
+            .collect();
             found["standalone"] = state(|s| s.standalone).into();
             return Ok(found);
         }
         "effects" | "effect" | "check_effect" | "preview_effect" | "save_effect" | "play" | "stop" => {
             return effect(engine, &*port, &connection, op, req).await;
+        }
+        "save_design" => {
+            // Only pass files already checked in the local editor's folder.
+            let id = find_look(req["look"].as_str().unwrap_or_default())?;
+            let own = id.strip_prefix("own:").ok_or(tr("face.own_only"))?;
+            let mut data = json!({"op":"save_design","name":req["name"].as_str().unwrap_or(own)});
+            match design::layer_path(own)? {
+                Some(path) => data["design"] = json!(path),
+                None => data["art"] = own_art(own)?.into(),
+            }
+            return Ok(vendor(&*port, &connection, data).await?);
         }
         "write" => return design::write(&*port, &connection, req).await,
         "check" => {
