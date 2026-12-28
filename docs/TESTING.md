@@ -300,6 +300,13 @@ request, and the next version starts this section again.
 | streamerz-web: `npm run check` | 99 unit, 5 MCP, 45 browser and 3 account tests passed |
 | Every page of the website's dev server, two sizes, both languages | 246 addresses each. Found and fixed: preview pages 404 in dev, search dead on two guides, three layout faults |
 | Not run | Windows (the laptop didn't answer), a camera and a real person, `shellcheck`, Hyprland itself, release packaging, signing, live accounts, GitHub-only checks |
+| Recording a shortcut: `cargo test` of the program, its crates and the window, and the patched GPUI's own layout test | 2,104, 306 and 1 passed |
+| `dev/journeys.py run shortcuts` on Xvfb, headless Sway and a private Hyprland | Steps passed on all three. Opening the form took over 200 ms on Xvfb, drawn in software |
+| Real key presses on Xvfb: shifted signs, keypad, media, Win, German and French layouts, AltGr, keys held down | Recorded, or refused with a reason. Shortcuts come back after finish, Esc, focus loss and the window's process killed |
+| The same shortcut bound through the real portal in a private Hyprland | Unbound while recording, bound again after. A press from a virtual keyboard doesn't reach Hyprland's binds, so firing it wasn't seen |
+| `Streamerz.exe` under the patched Wine | The same presses, F13 and the live shortcut passed. The German layout didn't load there |
+| `dev/hidden.py`, against the build before it | The same: 5.4 MB alone, 10.7 and 10.8 MB with OBS, 0.00% idle |
+| Recording a shortcut, not run | Real Windows, KDE and GNOME, a physical keyboard |
 
 ## Desktop journeys, 2026-12-26
 
