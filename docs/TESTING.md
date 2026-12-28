@@ -392,3 +392,16 @@ Linux, a private OBS 33.0.3 on the hidden display, the real Aitum and Multi-RTMP
 | `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed |
 | `python3 -P dev/check.py --windows` | 20 of 21 steps passed. The unit tests failed once, as a guide was edited while they ran, and passed when run again |
 | Not run | Windows itself, the crash that was reported (its OBS log is gone), release packaging, `dev/crash.py`, `dev/hidden.py`, public services |
+
+## TikTok recovery and OBS outputs together, 2026-12-28
+
+Linux, on the combined branch after both fixes and the reopen switch.
+
+| Check | Result |
+| --- | --- |
+| `dev/check.py --windows`, with the Windows type check | 21 of 21 steps passed |
+| `dev/ui-smoke.py` in `en_US` and `pt_BR` | Passed |
+| `dev/journeys.py run tiktok-sending outputs outputs-pt` | Passed; the pictures were looked at |
+| `dev/journeys.py run shortcuts command` | `shortcuts` passed. `command` passed its steps, with two marginal slow ones while the load was 4 to 8 |
+| `dev/crash.py` on the release build | Back and connected to OBS in 0.3 s; stays closed after the fourth crash and after quit |
+| `dev/hidden.py`, 1.17.0 then 1.17.1, run twice with the order swapped | 1.17.0: 6.6 to 6.8 MB alone, 13.1 to 13.7 MB with OBS. 1.17.1: 6.4 to 6.6 MB alone, 12.9 to 13.5 MB with OBS. Idle CPU 0.00% in every run |
