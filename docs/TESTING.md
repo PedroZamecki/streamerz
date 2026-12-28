@@ -329,3 +329,15 @@ Linux, hidden display. `cargo fmt --check`, `cargo clippy --all-targets -- -D wa
 sub-action at three widths, and `overflow` reports a button too narrow for its words. With the old
 column rule it failed with six cut buttons, and the new shortcut test failed with the label centred.
 Windows, `dev/check.py`, `dev/crash.py` and the RSS and idle CPU comparison were not run.
+
+## Help chips and Portuguese example texts, 2026-12-28
+
+Linux, hidden display. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test --workspace` (2,018 in the program, 154 in the window), the window's
+`cargo test --features test-support` (312) and `dev/ui-smoke.py` in `en_US` and `pt_BR` passed.
+The smoke now opens a trigger's help at both widths in every language. Before the fix it failed in
+`pt_BR` with a chip 1296 px wide cut at the dialog's edge, and the new chip test failed without the
+wrap. The overlay generator's cards were looked at at 1100 and 540 px in `pt_BR`. The category and
+tag chips of the Stream cards are covered by their test only, as they need an account.
+The test counts are from the shared checkout, with unfinished shortcut work also in it.
+Windows, `dev/check.py`, `dev/crash.py` and the RSS and idle CPU comparison were not run.
