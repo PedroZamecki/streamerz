@@ -431,6 +431,8 @@ impl Seen {
 
 thread_local! {
     static SEEN: RefCell<Seen> = RefCell::default();
+    static OBS_READ: Cell<u64> = const {Cell::new(0)};
+    static OUTPUT_READ_PENDING: Cell<bool> = const {Cell::new(false)};
     static ASKED: Cell<Option<Instant>> = const { Cell::new(None) };
     static OPENED: Cell<bool> = const { Cell::new(false) };
     /// When YouTube was last successfully read (it costs quota).
@@ -1451,7 +1453,15 @@ async fn look(e: &Rc<Engine>, platform: usize, ready: bool) -> Info {
 }
 
 pub(super) async fn refresh_inventory(engine: &Rc<Engine>) {
+    let read = OBS_READ.get().wrapping_add(1);
+    OBS_READ.set(read);
     let (obs, inventories) = look_obs(engine).await;
+    if OBS_READ.get() != read {
+        return;
+    }
+    for (_, inv) in &inventories {
+        super::outputs::seen_outputs(engine, &inv.connection_id, inv);
+    }
     SEEN.with_borrow_mut(|seen| {
         seen.obs = obs;
         seen.obs_inventories = inventories;
@@ -1507,8 +1517,7 @@ async fn look_obs(e: &Rc<Engine>) -> (Vec<ObsState>, Vec<(String, crate::core::o
     .await;
     let mut out = Vec::with_capacity(results.len());
     let mut inventories = Vec::with_capacity(results.len());
-    for (id, name, found, fallback) in results {
-        let conn_id = id.as_deref().unwrap_or("default");
+    for (_, name, found, fallback) in results {
         match found {
             Ok(mut inv) => {
                 if let Some(st) = inv.stream_status {
@@ -1522,7 +1531,7 @@ async fn look_obs(e: &Rc<Engine>) -> (Vec<ObsState>, Vec<(String, crate::core::o
                     });
                 }
                 crate::core::outputs::apply_prefs(&mut inv, &prefs);
-                crate::core::outputs::seen_outputs(e, conn_id, &inv);
+
                 inventories.push((name, inv));
             }
             Err(_) => {
@@ -1644,12 +1653,12 @@ fn ask_inner(engine: &Rc<Engine>, steps: Vec<Step>, force: bool, clear_note: boo
                 }
             }
         };
-        let (i0, i1, i2, i3, (obs, obs_inventories), ()) = tokio::join!(
+        let (i0, i1, i2, i3, (), ()) = tokio::join!(
             read(TWITCH),
             read(KICK),
             read(YOUTUBE),
             read(TIKTOK),
-            look_obs(&e),
+            refresh_inventory(&e),
             async {
                 if super::obs_studio::active() {
                     super::obs_studio::refresh(&e).await;
@@ -1680,8 +1689,7 @@ fn ask_inner(engine: &Rc<Engine>, steps: Vec<Step>, force: bool, clear_note: boo
                     None => seen.info[platform] = Info::default(),
                 }
             }
-            seen.obs = obs;
-            seen.obs_inventories = obs_inventories;
+
             seen.access = access;
             nothing_to_change(&mut seen);
             if !notes.is_empty() {
@@ -1813,6 +1821,22 @@ pub fn tiktok_paused(paused: bool) {
     if changed {
         crate::host::changed();
     }
+}
+
+/// libobs can signal stop before its encoder has drained and cleared the
+/// active bit. Coalesce the plugin and module events into one settled read.
+/// Do not wait for any of the platform requests to finish.
+pub(crate) fn outputs_changed(engine: &Rc<Engine>) {
+    if OUTPUT_READ_PENDING.replace(true) {
+        return;
+    }
+    let e = engine.clone();
+    tokio::task::spawn_local(async move {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        OUTPUT_READ_PENDING.set(false);
+        refresh_inventory(&e).await;
+        crate::host::changed();
+    });
 }
 
 /// OBS connected, disconnected, or changed stream state: refresh OBS status next time the page reads.

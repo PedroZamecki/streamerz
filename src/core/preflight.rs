@@ -934,7 +934,8 @@ pub fn on_obs_connected(engine: &Rc<Engine>, connection_id: &str) {
     let engine = engine.clone();
     let conn_id = connection_id.to_owned();
     tokio::task::spawn_local(async move {
-        let inventories = discover_all(&engine).await;
+        super::stream::refresh_inventory(&engine).await;
+        let inventories = super::stream::cached_obs_inventories();
         let report = evaluate_inventories(&engine, &inventories, None);
         // On initial OBS connection, only toast if there is a hard blocker on a required output.
         if report
@@ -944,7 +945,7 @@ pub fn on_obs_connected(engine: &Rc<Engine>, connection_id: &str) {
         {
             notify_report(&engine, &format!("connect:{conn_id}"), &report, false);
         }
-        super::stream::obs_changed();
+        crate::host::changed();
     });
 }
 
@@ -954,14 +955,15 @@ pub fn on_obs_stream_starting(engine: &Rc<Engine>, connection_id: &str, vendor_o
     let conn_id = connection_id.to_owned();
     let vendor_name = vendor_output.map(str::to_owned);
     tokio::task::spawn_local(async move {
-        let inventories = discover_all(&engine).await;
+        super::stream::refresh_inventory(&engine).await;
+        let inventories = super::stream::cached_obs_inventories();
         let report = evaluate_inventories(&engine, &inventories, None);
         let key = match vendor_name.as_deref() {
             Some(name) if !name.is_empty() => format!("start:{conn_id}:{name}"),
             _ => format!("start:{conn_id}"),
         };
         notify_report(&engine, &key, &report, true);
-        super::stream::obs_changed();
+        crate::host::changed();
     });
 }
 
