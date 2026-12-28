@@ -152,12 +152,35 @@ impl Shortcut {
             _ => capture.done = true,
         }
         cx.notify();
-        let at = self.keys().iter().position(|key| key["native"] == stroke.key);
+        let at = self.find(&stroke.key);
         if at.is_some() && !stroke.modifiers.function {
             self.choose(at, mask(stroke.modifiers), cx);
         } else {
             self.unsupported = true;
         }
+    }
+
+    /// The pressed key's place in the list. On Windows ("vk:191/") the list may be from before the layout
+    /// changed: the key is the same, and takes the name it has now.
+    fn find(&mut self, native: &str) -> Option<usize> {
+        let at = |same: &dyn Fn(&str) -> bool| self.keys().iter().position(|k| k["native"].as_str().is_some_and(same));
+        if let Some(at) = at(&|n| n == native) {
+            return Some(at);
+        }
+        let number = |native: &str| -> Option<(u16, String)> {
+            let rest = native.strip_prefix("vk:")?;
+            // The number has as many digits as it can: a sign is never one.
+            let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            Some((rest[..end].parse().ok()?, rest[end..].to_uppercase()))
+        };
+        let (vk, sign) = number(native).filter(|(_, sign)| !sign.is_empty())?;
+        let at = at(&|n| number(n).is_some_and(|(other, _)| other == vk))?;
+        self.spec["keys"][at]["name"] = sign.as_str().into();
+        self.spec["keys"][at]["native"] = native.into();
+        if self.spec["values"][at].is_string() {
+            self.spec["values"][at] = sign.into();
+        }
+        Some(at)
     }
 
     fn listen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -204,13 +227,15 @@ impl Shortcut {
             .map(|k| k["name"].as_str().unwrap_or_default().to_owned())
             .collect();
         let selected = self.selected.map(IndexPath::new);
-        let list = cx.new(|cx| SelectState::new(SearchableVec::new(names), selected, window, cx));
-        let sub = cx.subscribe(&list, |this, list, _: &SelectEvent<KeyList>, cx| {
+        let list = cx.new(|cx| SelectState::new(SearchableVec::new(names), selected, window, cx).searchable(true));
+        let sub = cx.subscribe_in(&list, window, |this, list, _: &SelectEvent<KeyList>, window, cx| {
             if let Some(name) = list.read(cx).selected_value() {
                 let at = this.keys().iter().position(|k| k["name"] == *name);
                 if at.is_some() {
                     this.finish(cx);
                     this.choose(at, this.mask, cx);
+                    // The list leaves with the keyboard, and the dialog's buttons wouldn't answer.
+                    this.focus.focus(window, cx);
                 }
             }
         });
@@ -432,5 +457,91 @@ mod tests {
         assert_eq!(state(cx), (vec![true], true, now.clone()));
         up(cx);
         assert_eq!(state(cx), (vec![false], false, now));
+    }
+
+    fn open(
+        spec: &serde_json::Value,
+        cx: &mut TestAppContext,
+    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Shortcut>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(true, cx);
+            let mut made = None;
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(500.), px(400.)),
+                })),
+                ..Default::default()
+            };
+            let (window, _) = gpui_kit::open_window(options, cx, |_, cx| {
+                let field = cx.new(|cx| Shortcut::new(spec, cx));
+                made = Some(field.clone());
+                field
+            })
+            .expect("open test window");
+            (window, made.unwrap())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_layout_changed_since_names_the_pressed_key(cx: &mut TestAppContext) {
+        let spec = json!({"keys":[{"name":"/", "native":"vk:191/", "code":47}, {"name":"F13", "native":"vk:124", "code":-4096}],
+            "values":["/", "F13"], "off":"", "masks":["0"], "code":0, "mask":0});
+        let (_, field) = open(&spec, cx);
+        field.update(cx, |f, _| {
+            // Another key whose number starts the same, and one that isn't in the list.
+            assert_eq!(
+                (f.find("vk:19"), f.find("vk:19;"), f.find("xkb:slash")),
+                (None, None, None)
+            );
+            assert_eq!(f.find("vk:124"), Some(1));
+            assert_eq!(f.find("vk:191ç"), Some(0));
+            assert_eq!(
+                (&f.spec["keys"][0]["name"], &f.spec["values"][0]),
+                (&json!("Ç"), &json!("Ç"))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_key_list_can_be_searched(cx: &mut TestAppContext) {
+        let spec = json!({"keys":[{"name":"K", "native":"xkb:k", "code":75}, {"name":"Print Screen", "native":"xkb:Print", "code":154},
+            {"name":"Ç", "native":"xkb:ccedilla", "code":4327}], "code":75, "mask":2});
+        let (window, field) = open(&spec, cx);
+        for (typed, code) in [("print", 154), ("ç", 4327)] {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                field.update(cx, |f, cx| f.toggle_manual(window, cx));
+                window.render_frame(cx);
+                let list = field.read(cx).manual.as_ref().unwrap().0.clone();
+                list.update(cx, |list, cx| list.focus(window, cx));
+                window.render_frame(cx);
+                window.press("enter", cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.input(typed, cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press("enter", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let setting = field.read_with(cx, |f, _| f.setting());
+            assert_eq!(setting, json!({"keyCode":code, "modifierMask":2}), "{typed}");
+            let focused = cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                field.read(cx).focus.is_focused(window)
+            });
+            assert!(focused.unwrap(), "the keyboard went away with the list");
+        }
     }
 }
