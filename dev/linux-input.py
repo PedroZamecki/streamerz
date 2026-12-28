@@ -14,7 +14,7 @@ import base64, json, os, shutil, socket, struct, subprocess, sys, tempfile, time
 BIN = sys.argv[1] if len(sys.argv) > 1 else "target/fast/Streamerz"
 PORT = int(os.environ.get("SZ_INPUT_PORT", "8098"))
 DIR = tempfile.mkdtemp(prefix="szinput-")
-env = dict(os.environ, DISPLAY=":99", XDG_SESSION_TYPE="x11", STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(PORT),
+env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY_SMOKE", ":99"), XDG_SESSION_TYPE="x11", STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(PORT),
            STREAMERZ_CONFIG=os.path.join(DIR, "streamerz.json"))
 env.pop("WAYLAND_DISPLAY", None)
 env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
@@ -92,6 +92,35 @@ def action(ws, name, triggers, msg):
         sys.exit(f"saving {name}: {r}")
 
 
+def layout(model, name):
+    subprocess.run(["setxkbmap", "-model", model, "-layout", name], env=env, check=True)
+    time.sleep(0.6)
+
+
+def brazilian(ws):
+    """Each sign fires from the key that prints it, also when the layout changes while Streamerz listens."""
+    # Name, saved code, X code on ABNT2. The codes from 4096 up are signs SharpHook has no code for.
+    signs = [("c-cedilla", 4327, 47), (";", 59, 61), ("'", 222, 49), ("/", 47, 97), ("acute", 11857, 34),
+             ("]", 92, 51), ("[", 91, 35), ("tilde", 11859, 48), ("backslash", 93, 94), ("keypad comma", 12204, 91)]
+    for _, code, _ in signs:
+        action(ws, f"sign {code}", [{"type": 16001, "keyCode": code, "modifierMask": 2}], f"SIGN {code}.")
+    try:
+        layout("abnt2", "br")
+        for name, code, key in signs:
+            before = log(ws).count("SIGN ")
+            xdo("key", f"ctrl+{key}")
+            ok = wait_log(ws, f"SIGN {code}.", 3)
+            time.sleep(0.2)
+            report(f"ABNT2 {name}: its key fires it, and it alone", ok and log(ws).count("SIGN ") == before + 1)
+        layout("pc105", "us")
+        before = log(ws).count("SIGN 47.")
+        xdo("key", "ctrl+61")
+        time.sleep(0.8)
+        report("back on a US layout / is where it was", log(ws).count("SIGN 47.") == before + 1, log(ws)[-300:])
+    finally:
+        layout("pc105", "us")
+
+
 def main():
     json.dump({"start_hidden": True, "websockets": {"port": PORT}}, open(env["STREAMERZ_CONFIG"], "w"))
     app = subprocess.Popen([BIN], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -142,6 +171,7 @@ def main():
         time.sleep(0.7)
         report("the wheel isn't a click", log(ws).count("CLICK") == before)
         report("RIGHT ONLY ran once", log(ws).count("RIGHT ONLY") == 1)
+        brazilian(ws)
     finally:
         app.terminate()
         try:

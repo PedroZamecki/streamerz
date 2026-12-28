@@ -341,3 +341,14 @@ wrap. The overlay generator's cards were looked at at 1100 and 540 px in `pt_BR`
 tag chips of the Stream cards are covered by their test only, as they need an account.
 The test counts are from the shared checkout, with unfinished shortcut work also in it.
 Windows, `dev/check.py`, `dev/crash.py` and the RSS and idle CPU comparison were not run.
+
+## Shortcuts on a Brazilian keyboard, 2026-12-28
+
+| Check | Result |
+| --- | --- |
+| `dev/linux-input.py` on Xvfb, ABNT2 | Ç ; ' / ´ ] [ ~ \ and the keypad comma each fire from the key that prints them, and alone. The layout was changed while Streamerz listened |
+| `dev/journeys.py run abnt2 shortcuts` | The same keys and Print Screen recorded under their own sign. The list found Ç by typing it. Found and fixed: Cancel did nothing after picking a key from the list |
+| `Streamerz.exe` under a patched Wine 11.23 on an ABNT2 display | The nine keys and Print Screen recorded and fired. Wine gives three of them other codes than Windows, and sends a press for Print Screen, so neither is proof for Windows |
+| `cargo test`: the program and its crates, the window | 2,113 and 312 passed. The shortcut tests also passed as a Windows program under Wine |
+| The layout read from a real Hyprland session | Its own keys were listed. Firing there was not tried |
+| Not run | Real Windows, KDE, GNOME, reading the keyboards on Wayland without the portal |

@@ -65,6 +65,36 @@ def shortcuts(w):
     w.click("Cancel", "The new window is discarded.", lambda: not w.has("Cancel"))
 
 
+def abnt2(w):
+    """A Brazilian keyboard: every key is recorded as the sign printed on it."""
+    if w.desk.wayland:
+        raise RuntimeError("Only X11 lets a test choose the keyboard")
+    w.desk.run("setxkbmap", "-model", "abnt2", "-layout", "br")
+    w.start()
+    w.observe("Start Streamerz", "Floating is in the sidebar.", "Floating")
+    w.click("Floating", "The page offers a new window.", "New window")
+    w.click("New window", "The form asks for a name.", "Name", role="Button")
+    w.click("Screen and size", "One button sets the lock shortcut.", "Record shortcut")
+    shown = "Record shortcut"
+    # The X code of each key's place, and what a Brazilian keyboard prints there.
+    for code, sign in [(47, "Ç"), (61, ";"), (49, "'"), (97, "/"), (34, "´"), (51, "]"), (35, "["), (48, "~"),
+                       (94, "\\"), (107, "Print Screen"), (91, "Num ,"), (129, "Num .")]:
+        w.click(shown, "The recorder waits for a key.", "Press the keys")
+        w.keys("shift+ctrl+" + str(code))
+        shown = "Ctrl+Shift+" + sign
+        w.observe(f"Press Ctrl+Shift and the {sign} key", f"The shortcut is {shown}.", shown)
+    w.click("Choose from list", "The manual picker offers modifiers and a key list.", "Shift")
+    x, y = w.at("Ctrl")
+    w.click((x + 40, y + 30), "The list opens with a search field.", None, action="Open the key list")
+    w.begin("Type ç", "Only Ç is left.")
+    w.respond(lambda: w.keys("47"), typed=True)
+    w.check(None)
+    w.keys("Return")
+    w.observe("Press Enter", "Ç is the shortcut's key.", "Ctrl+Shift+Ç")
+    w.click("Clear", "The shortcut is off.", "Record shortcut")
+    w.click("Cancel", "The new window is discarded.", lambda: not w.has("Cancel"))
+
+
 def windows(w):
     site = w.home / "site"
     site.mkdir()
