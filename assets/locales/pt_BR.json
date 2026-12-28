@@ -3418,6 +3418,7 @@
   "preflight.script_copied_log": "Script companion do OBS copiado para a área de transferência",
   "stream.obs_main_output": "Transmissão principal",
   "stream.obs_start_all": "Iniciar todas as saídas",
+  "stream.stop_unconfirmed": "O OBS não confirmou que esta saída parou.",
   "stream.obs_stop_all": "Parar todas as saídas",
   "requirements.platform_not_set_up": "{platform} não está configurado. Adicione o canal ou entre em Contas.",
   "requirements.app_not_set_up": "Nenhuma conexão com {app} configurada. Adicione uma em Apps de live.",

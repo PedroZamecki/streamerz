@@ -1827,6 +1827,7 @@ pub fn tiktok_paused(paused: bool) {
 /// active bit. Coalesce the plugin and module events into one settled read.
 /// Do not wait for any of the platform requests to finish.
 pub(crate) fn outputs_changed(engine: &Rc<Engine>) {
+    super::outputs::OUTPUT_CHANGED.notify_waiters();
     if OUTPUT_READ_PENDING.replace(true) {
         return;
     }
@@ -2793,18 +2794,19 @@ fn obs_outputs_section(seen: &Seen) -> Option<Value> {
     } else {
         String::new()
     };
+    let stop_why = if seen.busy { tr("stream.working") } else { "" };
     let mut rows = vec![json!({
         "about": tr("preflight.outputs_hint"),
         "control": buttons(vec![
             off_unless(button("obs.start_all", tr("stream.obs_start_all"), "play"), &control_why),
-            off_unless(button("obs.stop_all", tr("stream.obs_stop_all"), "square"), &control_why),
+            off_unless(button("obs.stop_all", tr("stream.obs_stop_all"), "square"), stop_why),
             companion_button(),
         ]),
     })];
     let last = crate::core::preflight::last_report();
     for (conn_name, inv) in &seen.obs_inventories {
         for o in &inv.outputs {
-            let base_name = if o.source == "main" {
+            let base_name = if matches!(o.source.as_str(), "main" | "obs") {
                 tr("stream.obs_main_output").to_owned()
             } else {
                 o.name.clone()
@@ -2815,7 +2817,7 @@ fn obs_outputs_section(seen: &Seen) -> Option<Value> {
                 base_name
             };
             let source_label = match o.source.as_str() {
-                "main" => "OBS Studio",
+                "obs" | "main" => "OBS Studio",
                 "aitum-stream-suite" => "Aitum Stream Suite",
                 "aitum-multistream" => "Aitum Multistream",
                 "aitum-vertical" => "Aitum Vertical",
@@ -2823,16 +2825,12 @@ fn obs_outputs_section(seen: &Seen) -> Option<Value> {
                 other => other,
             };
             let active_label = match (o.active, o.reconnecting) {
-                (_, Some(true)) => tr("stream.state_paused"),
+                (_, Some(true)) => tr("conns.reconnecting"),
                 (Some(true), _) => tr("stream.state_live"),
                 (Some(false), _) => tr("preflight.state_standby"),
-                (None, _) => "",
+                (None, _) => tr("studio.unknown"),
             };
-            let about = if active_label.is_empty() {
-                source_label.to_owned()
-            } else {
-                format!("{source_label} · {active_label}")
-            };
+            let about = format!("{source_label} · {active_label}");
             let matched = last
                 .as_ref()
                 .and_then(|r| r.outputs.iter().find(|item| item.id == o.id));
@@ -2994,6 +2992,9 @@ pub async fn act_async(engine: &Rc<Engine>, req: &Value, private_pipe: bool) -> 
         return super::obs_studio::run(engine, action, item_id, &req["value"], origin).await;
     }
     if super::stream_studio::handles(action) {
+        if matches!(action, "everywhere.review" | "everywhere.confirm") {
+            refresh_inventory(engine).await;
+        }
         let mut now = seen();
         now.viewers = engine.chat_viewers();
         let ctx = stream_context(engine, &now);
@@ -3036,19 +3037,37 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
     if matches!(action, "obs.start_all" | "obs.stop_all") {
         let start = action == "obs.start_all";
         let config = engine.config();
-        let targets: Vec<(String, Vec<String>)> = now
-            .obs_inventories
-            .iter()
-            .filter_map(|(_, inv)| {
-                let ids: Vec<String> = inv
-                    .outputs
-                    .iter()
-                    .filter(|o| o.controllable && o.required_by(&inv.connection_id, &config.obs_output_prefs))
-                    .map(|o| o.id.clone())
-                    .collect();
-                (!ids.is_empty()).then(|| (inv.connection_id.clone(), ids))
-            })
-            .collect();
+        let targets: Vec<(String, Vec<String>)> = if !start {
+            let obs = engine.obs().ok_or_else(|| tr("studio.failed").to_owned())?;
+            let mut connections: Vec<_> = config
+                .obs
+                .connections
+                .iter()
+                .map(crate::obs::ObsConnInfo::from_obj)
+                .filter(|c| obs.is_connected(Some(&c.id)))
+                .map(|c| (c.id, Vec::new()))
+                .collect();
+            if config.obs.connections.is_empty() && obs.is_connected(None) {
+                connections.push(("default".into(), Vec::new()));
+            }
+            if connections.is_empty() {
+                return Err(tr("studio.failed").into());
+            }
+            connections
+        } else {
+            now.obs_inventories
+                .iter()
+                .filter_map(|(_, inv)| {
+                    let ids: Vec<String> = inv
+                        .outputs
+                        .iter()
+                        .filter(|o| o.controllable && o.required_by(&inv.connection_id, &config.obs_output_prefs))
+                        .map(|o| o.id.clone())
+                        .collect();
+                    (!ids.is_empty()).then(|| (inv.connection_id.clone(), ids))
+                })
+                .collect()
+        };
         drop(config);
         if targets.is_empty() {
             return Err(tr("preflight.state_ignored").into());
@@ -3065,7 +3084,7 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
                     Ok(value) => {
                         for item in value["results"].as_array().into_iter().flatten() {
                             if item["state"] == "error" {
-                                let id = item["id"].as_str().unwrap_or("output");
+                                let id = item["name"].as_str().or_else(|| item["id"].as_str()).unwrap_or("OBS");
                                 let err = item["error"].as_str().unwrap_or("failed");
                                 errors.push(format!("{id}: {err}"));
                             }

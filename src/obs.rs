@@ -248,8 +248,10 @@ impl crate::ports::ObsPort for ObsHandle {
                 )
             };
             if retry_read(request_type, &request_data) {
+                // A large collection takes long to load. Give it a minute before telling the caller.
                 let mut retries = 0;
-                while retries < 5 {
+                let started = tokio::time::Instant::now();
+                while started.elapsed() < Duration::from_secs(60) {
                     let result = send(request_data.clone()).await;
                     if !matches!(&result, Err(error) if error == NOT_READY) {
                         return result;

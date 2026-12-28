@@ -1395,6 +1395,12 @@ class FakeObsState:
         if req_type == "GetOutputList":
             return {"outputs": self._output_list()}, events
 
+        if req_type == "GetOutputStatus":
+            row = next((o for o in self._output_list() if o["outputName"] == data.get("outputName")), None)
+            if row:
+                return {"outputActive": row["outputActive"], "outputReconnecting": False}, events
+            raise ObsError(STATUS_RESOURCE_NOT_FOUND, "No output found by that name.")
+
         if req_type == "StartOutput":
             name = data.get("outputName")
             if name == "adv_stream":
@@ -1405,6 +1411,12 @@ class FakeObsState:
             name = data.get("outputName")
             if name == "adv_stream":
                 return self.handle_request("StopStream", {})
+            if "aitum-multistream" in self.plugins:
+                for item in self.multistream_outputs:
+                    prefix = "vertical_canvas_stream_" if item["vertical"] else "aitum_multi_output_"
+                    if item["active"] and name == prefix + item["name"]:
+                        self._vendor_aitum_multistream("stop_output", {"name": item["name"]}, events)
+                        return {}, events
             raise ObsError(STATUS_RESOURCE_NOT_FOUND, f"No output found by name `{name}`.")
 
         # --- Vendor Requests ---

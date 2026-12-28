@@ -95,6 +95,27 @@ fn state<'a>(inventory: &'a Value, id: &Value) -> &'a Value {
         .unwrap()
 }
 
+/// The port each output of `all_outputs` sends to.
+const PORTS: [u16; 5] = [19450, 19451, 19452, 19453, 19454];
+
+fn cached_row(id: &Value) -> Output {
+    let cached = crate::core::stream::cached_obs_inventories();
+    cached[0].1.outputs.iter().find(|o| id == &o.id).unwrap().clone()
+}
+
+/// How long the page's copy takes to say an output is live or stopped, read by nobody.
+async fn shown_as(id: &Value, active: bool) -> Duration {
+    let asked = tokio::time::Instant::now();
+    while cached_row(id).active != Some(active) {
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "Not shown within a second: {id}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    asked.elapsed()
+}
+
 async fn all_outputs(e: &Rc<Engine>, obs: &dyn ObsPort, initial: &Value, module: bool) {
     let version = vendor(obs, "verification", "streamerz", "version", json!({})).await;
     assert_eq!(version.is_ok(), module, "{version:?}");
@@ -134,7 +155,7 @@ async fn all_outputs(e: &Rc<Engine>, obs: &dyn ObsPort, initial: &Value, module:
         })
     });
     crate::core::stream::refresh_inventory(e).await;
-    let mut receivers: Vec<_> = (19450..=19454).map(Receiver::start).collect();
+    let mut receivers: Vec<_> = PORTS.map(Receiver::start).into();
     tokio::time::sleep(Duration::from_millis(500)).await;
     command(e, "start", &ids).await;
     for receiver in &mut receivers {
@@ -149,9 +170,72 @@ async fn all_outputs(e: &Rc<Engine>, obs: &dyn ObsPort, initial: &Value, module:
     let cached = crate::core::stream::cached_obs_inventories();
     let shown = cached[0].1.outputs.iter().filter(|o| o.active == Some(true)).count();
     println!("Live destinations shown before stop: {shown}");
-    crate::core::stream::act(e, "obs.stop_all").unwrap();
-    for receiver in &mut receivers {
-        receiver.closed().await;
+    // Changed in OBS itself, the page's own copy follows without anyone asking for a read. Speak to
+    // OBS and the plugin directly, one output of each kind.
+    for (index, runtime) in [
+        (1, "aitum_multi_output_YouTube horizontal"),
+        (4, "vertical_canvas_stream_YouTube vertical"),
+    ] {
+        ask(obs, "verification", "StopOutput", json!({"outputName":runtime}))
+            .await
+            .unwrap();
+        receivers[index].closed().await;
+        println!(
+            "{} shown stopped {:?} after it closed",
+            names[index],
+            shown_as(&ids[index], false).await
+        );
+        receivers[index] = Receiver::start(PORTS[index]);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        vendor(obs, "verification", MULTI, "start_output", json!({"name":names[index]}))
+            .await
+            .unwrap();
+        receivers[index].frames().await;
+        println!(
+            "{} shown live {:?} after its first frames",
+            names[index],
+            shown_as(&ids[index], true).await
+        );
+    }
+    if module {
+        // Only the module says that an extra output lost its server.
+        receivers[3].child.kill().await.unwrap();
+        let asked = tokio::time::Instant::now();
+        while cached_row(&ids[3]).reconnecting != Some(true) {
+            assert!(
+                asked.elapsed() < Duration::from_secs(12),
+                "The lost connection was never shown"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        println!(
+            "{} shown reconnecting {:?} after its server went",
+            names[3],
+            asked.elapsed()
+        );
+        // Left like this on purpose: stop all has to end one that is reconnecting too.
+    }
+    if module {
+        let review = crate::core::stream::act_async(e, &json!({"action":"everywhere.review"}), true)
+            .await
+            .unwrap();
+        assert_eq!(review["everywhere"]["operation"], "stop", "{review}");
+        assert_eq!(review["everywhere"]["outputs"].as_array().unwrap().len(), 5, "{review}");
+        let confirmed = crate::core::stream::act_async(
+            e,
+            &json!({"action":"everywhere.confirm","reviewId":review["reviewId"]}),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(confirmed["phase"], "done", "{confirmed}");
+    } else {
+        crate::core::stream::act(e, "obs.stop_all").unwrap();
+    }
+    for (index, receiver) in receivers.iter_mut().enumerate() {
+        if !(module && index == 3) {
+            receiver.closed().await;
+        }
     }
     let stopped = list(e).await;
     for id in &ids {

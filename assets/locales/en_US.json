@@ -3418,6 +3418,7 @@
   "preflight.script_copied_log": "Copied OBS companion script to clipboard",
   "stream.obs_main_output": "Main stream",
   "stream.obs_start_all": "Start all outputs",
+  "stream.stop_unconfirmed": "OBS did not confirm that this output stopped.",
   "stream.obs_stop_all": "Stop all outputs",
   "requirements.platform_not_set_up": "{platform} isn't set up. Add its channel or log in in Accounts.",
   "requirements.app_not_set_up": "No {app} connection is set up. Add one in Stream Apps.",
