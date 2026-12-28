@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PLUGINS = Path.home() / ".config/obs-studio/plugins"
 SOURCES = {"suite": "aitum-stream-suite", "vertical": "aitum-vertical-canvas", "multi": "aitum-multistream", "rtmp": "sorayuki.multi_rtmp", "stock": "obs"}
 MODULES = ["aitum-stream-suite", "vertical-canvas", "aitum-multistream", "obs-multi-rtmp"]
-CASES = ["stock", "suite", "suite-vertical", "vertical", "multi", "multi-vertical", "rtmp", "stock-reconnect", "multi-no-main", "suite-browser"]
+CASES = ["stock", "suite", "suite-vertical", "vertical", "multi", "multi-vertical", "rtmp", "stock-reconnect", "multi-no-main", "suite-browser", "multi-all", "multi-module"]
 
 
 def free_port(port):
@@ -37,8 +37,6 @@ def settings(folder, case, port):
     config = folder / "obs-studio"
     profile = config / "basic/profiles/Untitled"
     profile.mkdir(parents=True)
-    if os.name != "nt":
-        (config / "plugins").symlink_to(PLUGINS, target_is_directory=True)
     def write(path, value):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(value, indent=2) + "\n")
@@ -53,7 +51,19 @@ def settings(folder, case, port):
         {"name": "Scene", "uuid": scene_id, "id": "scene", "versioned_id": "scene", "settings": {"id_counter": 1, "items": [{"name": "Test color", "source_uuid": color_id, "visible": True, "id": 1, "pos": {"x": 0, "y": 0}, "scale": {"x": 1, "y": 1}, "align": 5}]}, "mixers": 0, "enabled": True},
     ], "groups": [], "canvases": [], "transitions": [], "modules": {}, "resolution": {"x": 320, "y": 180}, "version": 2})
     enabled = {"stock": [], "suite": ["aitum-stream-suite"], "vertical": ["vertical-canvas"], "multi": ["aitum-multistream", "vertical-canvas"], "rtmp": ["obs-multi-rtmp"]}[base]
-    modules = MODULES
+    if case == "multi-module":
+        enabled.append("streamerz-obs")
+    if os.name != "nt":
+        plugins = config / "plugins"
+        plugins.mkdir()
+        for name in enabled:
+            if name == "streamerz-obs" and os.getenv("STREAMERZ_OBS_MODULE"):
+                binary = plugins / name / "bin/64bit/streamerz-obs.so"
+                binary.parent.mkdir(parents=True)
+                shutil.copyfile(os.environ["STREAMERZ_OBS_MODULE"], binary)
+            else:
+                shutil.copytree(PLUGINS / name, plugins / name)
+    modules = [*MODULES, "streamerz-obs"]
     write(config / "plugin_manager/modules.json", [{"module_name": name, "display_name": name, "id": "", "version": "", "enabled": name in enabled, "sources": [], "outputs": [], "encoders": [], "services": []} for name in modules])
     write(config / "plugin_config/obs-websocket/config.json", {"server_enabled": True, "server_port": port, "auth_required": False, "first_load": False, "alerts_enabled": False})
     write(profile / "aitum.json", {"canvas": [{"name": "Vertical", "width": 180, "height": 320}], "main_stream_output_show": True, "outputs": [
@@ -63,6 +73,21 @@ def settings(folder, case, port):
     ]})
     write(config / "plugin_config/vertical-canvas/config.json", {"canvas": [{"current_scene": "Vertical Scene", "width": 180, "height": 320, "streaming_video_bitrate": 500, "audio_bitrate": 64, "stream_advanced_settings": True, "stream_encoder": "obs_x264", "stream_encoder_settings": {"bitrate": 500, "keyint_sec": 1, "preset": "ultrafast"}, "stream_audio_track": 0, "backtrack": False, "stream_outputs": [{"name": "TikTok test", "stream_server": "rtmp://127.0.0.1:19452/live", "stream_key": "test", "enabled": True}]}]})
     write(config / "plugin_config/aitum-multistream/config.json", {"profiles": [{"name": "Untitled", "outputs": [{"name": "Kick test", "advanced": True, "server": "rtmp://127.0.0.1:19453/live", "key": "test"}]}]})
+
+    if case in ("multi-all", "multi-module"):
+        vertical = config / "plugin_config/vertical-canvas/config.json"
+        data = json.loads(vertical.read_text())
+        for name, number in [("YouTube vertical", 19454), ("Refused", 19455)]:
+            data["canvas"][0]["stream_outputs"].append({
+                "name": name, "stream_server": f"rtmp://127.0.0.1:{number}/live", "stream_key": "test", "enabled": True,
+            })
+        write(vertical, data)
+        multi = config / "plugin_config/aitum-multistream/config.json"
+        data = json.loads(multi.read_text())
+        data["profiles"][0]["outputs"].append({
+            "name": "YouTube horizontal", "advanced": True, "server": "rtmp://127.0.0.1:19451/live", "key": "test",
+        })
+        write(multi, data)
 
 
 def browser_ready(folder, port):
@@ -129,10 +154,10 @@ def main():
         base = case.split("-")[0]
         folder = run / case
         try:
-            for number in [port, 19450, 19451, 19452, 19453, 19454]:
+            for number in [port, 19450, 19451, 19452, 19453, 19454, 19455]:
                 free_port(number)
             settings(folder, case, port)
-            env = dict(os.environ, DISPLAY=":99", QT_QPA_PLATFORM="xcb", XDG_CONFIG_HOME=str(folder), STREAMERZ_TEST_OBS_PORT=str(port), STREAMERZ_TEST_OBS_SOURCE=SOURCES[base])
+            env = dict(os.environ, DISPLAY=":99", QT_QPA_PLATFORM="xcb", XDG_CONFIG_HOME=str(folder), XDG_DATA_HOME=str(folder / "data"), XDG_CACHE_HOME=str(folder / "cache"), STREAMERZ_TEST_OBS_CASE=case, STREAMERZ_TEST_OBS_PORT=str(port), STREAMERZ_TEST_OBS_SOURCE=SOURCES[base])
             for name in ["WAYLAND_DISPLAY", "OBS_PLUGINS_PATH", "OBS_PLUGINS_DATA_PATH", "STREAMERZ_TEST_OBS_OUTPUT_NAME", "STREAMERZ_TEST_OBS_TARGET_PORT", "STREAMERZ_TEST_OBS_RECONNECT", "STREAMERZ_TEST_OBS_NO_MAIN"]:
                 env.pop(name, None)
             if case == "stock-reconnect": env["STREAMERZ_TEST_OBS_RECONNECT"] = "1"
@@ -168,7 +193,7 @@ def main():
                     if base == "suite":
                         browser_ready(folder, port)
                     with (folder / "backend.log").open("w") as output:
-                        result = subprocess.run(["cargo", "test", "--profile", "ci-test", "--locked", "stream_lifecycle_through_backend", "--", "--ignored", "--nocapture"], cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=600)
+                        result = subprocess.run(["cargo", "test", "-p", "streamerz", "--profile", "ci-test", "--locked", "stream_lifecycle_through_backend", "--", "--ignored", "--nocapture"], cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=600)
                     if "[ERROR] OBS CallVendorRequest: No vendor was found" in (folder / "backend.log").read_text():
                         raise RuntimeError("Missing optional vendors were incorrectly logged as errors")
                     if result.returncode:

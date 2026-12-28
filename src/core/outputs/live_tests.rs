@@ -95,6 +95,78 @@ fn state<'a>(inventory: &'a Value, id: &Value) -> &'a Value {
         .unwrap()
 }
 
+async fn all_outputs(e: &Rc<Engine>, obs: &dyn ObsPort, initial: &Value, module: bool) {
+    let version = vendor(obs, "verification", "streamerz", "version", json!({})).await;
+    assert_eq!(version.is_ok(), module, "{version:?}");
+    let outputs = initial["outputs"].as_array().unwrap();
+    let names = [
+        "Main stream",
+        "YouTube horizontal",
+        "TikTok test",
+        "Kick test",
+        "YouTube vertical",
+        "Refused",
+    ];
+    let ids: Vec<_> = names
+        .iter()
+        .map(|name| {
+            outputs
+                .iter()
+                .find(|o| o["name"] == *name)
+                .unwrap_or_else(|| panic!("Missing {name}: {initial}"))["id"]
+                .clone()
+        })
+        .collect();
+    assert_eq!(outputs.len(), ids.len());
+    for (index, id) in ids.iter().enumerate().skip(1) {
+        let row = state(initial, id);
+        assert_eq!(row["source"], MULTI);
+        assert_eq!(row["vertical"], matches!(index, 2 | 4 | 5));
+    }
+    // Ignore a live destination for preflight. Stop all must still close its receiver.
+    e.change(|c| {
+        c.obs_output_prefs.push(ObsOutputPref {
+            connection_id: "verification".into(),
+            source: MULTI.into(),
+            key: "Kick test".into(),
+            required: false,
+            platform: None,
+        })
+    });
+    crate::core::stream::refresh_inventory(e).await;
+    let mut receivers: Vec<_> = (19450..=19454).map(Receiver::start).collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    command(e, "start", &ids).await;
+    for receiver in &mut receivers {
+        receiver.frames().await;
+    }
+    let active = list(e).await;
+    for id in &ids[..5] {
+        assert_eq!(state(&active, id)["active"], true, "{active}");
+    }
+    assert_eq!(state(&active, &ids[5])["active"], false, "{active}");
+    // Inspect the same cache the page reads, without requesting a refresh.
+    let cached = crate::core::stream::cached_obs_inventories();
+    let shown = cached[0].1.outputs.iter().filter(|o| o.active == Some(true)).count();
+    println!("Live destinations shown before stop: {shown}");
+    crate::core::stream::act(e, "obs.stop_all").unwrap();
+    for receiver in &mut receivers {
+        receiver.closed().await;
+    }
+    let stopped = list(e).await;
+    for id in &ids {
+        assert_eq!(state(&stopped, id)["active"], false, "{stopped}");
+    }
+    assert_eq!(shown, 5);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let cached = crate::core::stream::cached_obs_inventories();
+    assert!(
+        cached[0].1.outputs.iter().all(|o| o.active == Some(false)),
+        "{cached:?}"
+    );
+    println!("PASS main, two horizontal, two vertical receivers closed, one refusal, module={module}");
+}
+
 #[test]
 #[ignore = "needs isolated OBS and FFmpeg; dev/test-obs-outputs.py prepares them"]
 fn stream_lifecycle_through_backend() {
@@ -179,6 +251,13 @@ fn stream_lifecycle_through_backend() {
             rtmp_id = Some(id);
         }
         let initial = list(&e).await;
+        if let Ok(case) = std::env::var("STREAMERZ_TEST_OBS_CASE") {
+            if matches!(case.as_str(), "multi-all" | "multi-module") {
+                all_outputs(&e, obs.as_ref(), &initial, case == "multi-module").await;
+                obs.disconnect(Some("verification"));
+                return;
+            }
+        }
         let mut canvas_ids = HashSet::new();
         for canvas in initial["canvases"].as_array().unwrap() {
             let id = canvas["canvasUuid"]
