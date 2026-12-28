@@ -336,6 +336,7 @@ class FakeObsState:
             "backtrack": False,
             "currentScene": "Vertical Live",
         }
+        self.stuck = ""
         self.multistream_outputs = [
             {"name": "Kick", "active": False, "vertical": False},
             {"name": "TikTok", "active": False, "vertical": True},
@@ -1415,6 +1416,9 @@ class FakeObsState:
                 for item in self.multistream_outputs:
                     prefix = "vertical_canvas_stream_" if item["vertical"] else "aitum_multi_output_"
                     if item["active"] and name == prefix + item["name"]:
+                        if self.stuck == item["name"]:
+                            self.stuck = ""  # Answered, and nothing happens. The next one works.
+                            return {}, events
                         self._vendor_aitum_multistream("stop_output", {"name": item["name"]}, events)
                         return {}, events
             raise ObsError(STATUS_RESOURCE_NOT_FOUND, f"No output found by name `{name}`.")
@@ -2293,6 +2297,7 @@ async def _serve_cli(args: argparse.Namespace) -> int:
             pass
 
     async with FakeObsServer(host=args.host, port=args.port, password=args.password, plugins=plugins, scene=args.scene) as server:
+        server.state.stuck = args.stuck
         plugin_list = ", ".join(sorted(server.state.plugins)) or "none"
         print(
             f"Fake OBS WebSocket v5 listening on {server.url} "
@@ -2308,6 +2313,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=4455, help="TCP port (default: 4455, 0 for ephemeral)")
     parser.add_argument("--password", default="", help="Optional obs-websocket v5 password")
+    parser.add_argument("--stuck", default="", help="The Multistream output whose first stop does nothing")
     parser.add_argument("--scene", default="", help="Keep the face looks in this file across restarts, as OBS does")
     parser.add_argument(
         "--plugins",

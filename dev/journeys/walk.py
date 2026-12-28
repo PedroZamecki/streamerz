@@ -253,7 +253,7 @@ class Walk:
 
     def quit(self):
         self.begin("Click Quit", "Streamerz and its windows disappear. No process stays behind.")
-        self.desk.hand("to", *self.at("Quit"))
+        self.desk.hand("to", *self.at(self.words["btn.quit"] if hasattr(self, "words") else "Quit"))
         time.sleep(.1)
         self.respond(self.press)
         if self.app.wait(6):

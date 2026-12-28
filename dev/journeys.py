@@ -14,7 +14,7 @@ sys.path.append(str(ROOT / "dev"))
 from journeys import chat, face, make, report, studio, windows
 from journeys.walk import Walk
 
-JOURNEYS = {"shortcuts": windows.shortcuts, "abnt2": windows.abnt2, "first": studio.first, "overlay": studio.overlay, "command": chat.command, "windows": windows.windows,
+JOURNEYS = {"shortcuts": windows.shortcuts, "abnt2": windows.abnt2, "first": studio.first, "overlay": studio.overlay, "outputs": studio.outputs, "outputs-pt": studio.outputs_pt, "command": chat.command, "windows": windows.windows,
             "windows-kinds": windows.kinds, "windows-recovery": windows.recovery}
 JOURNEYS["tiktok-sending"] = chat.tiktok_sending
 JOURNEYS.update(dict.fromkeys(("face", "face-absent", "face-open", "face-failure", "face-cancel"), face.face))
