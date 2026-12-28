@@ -422,4 +422,12 @@ On a real Windows 11 laptop with a Brazilian keyboard, at 8a313f06 (module 9c768
 | Portable OBS | It does not read `%ProgramData%`, where Streamerz installs the module |
 | Not run | A module install into `%ProgramData%` for a normal OBS 33 |
 
-After this pass the key list got the keypad last and the Print Screen note; both were tested on Linux only.
+The pass found two shortcut problems, fixed and checked again the same day:
+
+| Check | Result |
+| --- | --- |
+| Windows: tests, clippy, fmt | Passed, 2,236 and 311 window tests |
+| Windows: Print Screen note, both languages, narrow and wide | Shows for Print Screen alone, gone with Ctrl or Alt, nothing cut off |
+| Windows: searching "1" and "/" | "1" first. "/" still lost to Play/Pause on the Brazilian keyboard; fixed by putting single signs first (checked there with replayed key messages) |
+| Linux: `cargo fmt --check`, clippy, `cargo test --workspace` | Passed, 2,280 tests |
+| Linux: `dev/journeys.py run abnt2` | "/" is offered first and saved as Ctrl+Shift+/ |
