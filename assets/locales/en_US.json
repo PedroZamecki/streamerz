@@ -2332,6 +2332,7 @@
   "accounts.settings_tooltip": "Settings",
   "accounts.field.tiktok_extension_feed": "Also read the live through the browser extension",
   "accounts.field.tiktok_browser_feed": "Also read the live through a hidden Chromium",
+  "accounts.field.tiktok_browser_reopen": "Reopen the browser in the background to send chat",
   "accounts.tiktok.feeds_help": "Streamerz reads a TikTok live on its own connection, and through the extension when it is set up. Each message counts once, and a connection that keeps missing messages the others got is reconnected. The hidden Chromium adds a real browser's connection, at about 200 MB while you are live.",
   "accounts.tiktok_through": "Connected through: {ways}",
   "accounts.tiktok_mending": "{text}. Reconnecting: {ways}",

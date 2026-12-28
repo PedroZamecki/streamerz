@@ -53,3 +53,9 @@ def tiktok_sending(w):
     w.click("Close", "The browser account still needs attention.", "Set up")
     w.ask("SimulateChatConnection", platform="tiktok", connected=False)
     w.observe("The live ends", "The warning clears and the browser account returns to waiting.")
+    label = "Reopen the browser in the background to send chat"
+    w.click("TikTok settings", "The switch that reopens the browser is on.", label)
+    w.click(label, "The switch is off.", lambda: w.has(label))
+    w.click("OK", "The choice is saved.", lambda: not w.has(label))
+    w.click("TikTok settings", "The switch is still off.", label)
+    w.click("Cancel", "The form closes.", lambda: not w.has(label))

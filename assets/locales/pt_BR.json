@@ -2332,6 +2332,7 @@
   "accounts.settings_tooltip": "Configurações",
   "accounts.field.tiktok_extension_feed": "Ler a live também pela extensão do navegador",
   "accounts.field.tiktok_browser_feed": "Ler a live também por um Chromium oculto",
+  "accounts.field.tiktok_browser_reopen": "Reabrir o navegador em segundo plano para enviar no chat",
   "accounts.tiktok.feeds_help": "O Streamerz lê uma live do TikTok pela própria conexão e, quando a extensão está configurada, por ela também. Cada mensagem conta uma vez, e uma conexão que perde mensagens que as outras receberam é reconectada. O Chromium oculto adiciona a conexão de um navegador de verdade, com cerca de 200 MB enquanto você está ao vivo.",
   "accounts.tiktok_through": "Conectado por: {ways}",
   "accounts.tiktok_mending": "{text}. Reconectando: {ways}",

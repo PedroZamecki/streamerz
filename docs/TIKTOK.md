@@ -140,6 +140,10 @@ Sending goes through the browser extension, so a dropped connection used to lose
   the browser is open: its hello names them (`ledger`), and after a browser restart nothing is asked again.
 - **It always ends.** Each message is sent, refused by TikTok with its reason, or says it wasn't sent. Refusals
   aren't tried again, and moderation is never repeated by itself.
+- **The browser comes back.** If the link stays away for 5 seconds during a live, or a message is waiting,
+  Streamerz starts the browser with the extension in the background, without a window, at most once every
+  10 minutes (Chromium browsers only). If that can't be done or doesn't work, it says so once. The switch in
+  Accounts > TikTok > settings (`tiktok.browserReopenOff`) turns the start off; the warning stays.
 - **Off is off.** With TikTok turned off in Settings, Streamerz refuses the extension (`disabled`). It closes its
   page and only looks again with its slow timer.
 

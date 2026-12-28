@@ -1835,6 +1835,7 @@ const TIKTOK_ADVANCED: &[F] = &[
     ("sendGap", "accounts.field.tiktok_send_gap", Int),
     ("extensionFeed", "accounts.field.tiktok_extension_feed", Bool),
     ("browserFeed", "accounts.field.tiktok_browser_feed", Bool),
+    ("browserReopen", "accounts.field.tiktok_browser_reopen", Bool),
 ];
 const KICK_ADVANCED: &[F] = &[
     ("clientId", "accounts.field.client_id", Text),
@@ -1897,6 +1898,7 @@ fn advanced_item(config: &crate::Config, p: P) -> Value {
             item["sendGap"] = (config.tiktok.send_gap().as_millis() as u64).into();
             item["extensionFeed"] = (!config.tiktok.extension_feed_off).into();
             item["browserFeed"] = config.tiktok.browser_feed.into();
+            item["browserReopen"] = (!config.tiktok.browser_reopen_off).into();
         }
     }
     item
@@ -2160,6 +2162,9 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
             }
             if let Some(on) = on("browserFeed") {
                 config.tiktok.browser_feed = on;
+            }
+            if let Some(on) = on("browserReopen") {
+                config.tiktok.browser_reopen_off = !on;
             }
         }
     });
@@ -3355,10 +3360,11 @@ mod tests {
             assert_eq!(tiktok["fields"][0]["value"], "2000");
             assert_eq!(tiktok["fields"][1]["value"], true);
             assert_eq!(tiktok["fields"][2]["value"], false);
+            assert_eq!(tiktok["fields"][3]["value"], true);
             let save = |item: Value| save_external(&engine, "account_tiktok", item.as_object().unwrap().clone());
-            save(json!({"sendGap": 3500, "extensionFeed": false, "browserFeed": true}));
+            save(json!({"sendGap": 3500, "extensionFeed": false, "browserFeed": true, "browserReopen": false}));
             let config = engine.config().tiktok.clone();
-            assert!(config.extension_feed_off && config.browser_feed);
+            assert!(config.extension_feed_off && config.browser_feed && config.browser_reopen_off);
             assert_eq!(config.send_gap(), std::time::Duration::from_millis(3500));
             // Faster than half a second is too fast; the default is kept as no setting at all.
             save(json!({"sendGap": "10"}));

@@ -83,7 +83,8 @@ pub(crate) fn recover(e: &Rc<Engine>, waiting: bool) {
         }
         if needed(e) && b.refused().is_empty() {
             b.recovery.phase.set(Phase::Starting);
-            if b.recovery.may_start() && !cfg!(test) && !e.dev() {
+            // Off: only the extension's own retries, then the warning.
+            if !e.config().tiktok.browser_reopen_off && b.recovery.may_start() && !cfg!(test) && !e.dev() {
                 wake(e).await;
             }
             // Allow a sleeping worker's half-minute alarm to fire.
@@ -243,6 +244,13 @@ mod tests {
             assert!(b.recovery.may_start() && !b.recovery.may_start());
             b.stop_recovery();
             assert!(b.recovery.task.borrow().is_none());
+            // Switched off: the browser is left alone, and the warning still comes.
+            e.change(|c| c.tiktok.browser_reopen_off = true);
+            b.recovery.woke.set(None);
+            recover(&e, true);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(b.sending_warning().is_some() && b.recovery.woke.get().is_none());
+            b.stop_recovery();
             e.change(|c| c.tiktok.bridge_token.clear());
             recover(&e, true);
             assert!(b.recovery.task.borrow().is_none());

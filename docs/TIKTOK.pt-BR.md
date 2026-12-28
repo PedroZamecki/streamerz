@@ -140,6 +140,10 @@ O envio passa pela extensão do navegador, então uma conexão caída costumava 
   o navegador está aberto: o hello dele as nomeia (`ledger`), e depois de um reinício do navegador nada é perguntado de novo.
 - **Sempre termina.** Cada mensagem é enviada, recusada pelo TikTok com o motivo, ou diz que não foi enviada. Recusas
   não são tentadas de novo, e a moderação nunca é repetida sozinha.
+- **O navegador volta.** Se a conexão ficar fora por 5 segundos durante uma live, ou houver uma mensagem
+  esperando, o Streamerz inicia o navegador com a extensão em segundo plano, sem janela, no máximo uma vez a cada
+  10 minutos (só navegadores Chromium). Se não der ou não funcionar, ele avisa uma vez. A chave em
+  Contas > TikTok > configurações (`tiktok.browserReopenOff`) desliga a abertura; o aviso continua.
 - **Desligado é desligado.** Com o TikTok desligado nas Configurações, o Streamerz recusa a extensão (`disabled`). Ela fecha a
   página e só volta a olhar com o temporizador lento.
 

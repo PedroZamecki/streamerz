@@ -116,6 +116,9 @@ pub struct TikTokConfig {
     /// Read the live through a hidden Chromium too (off: it costs a browser while live).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub browser_feed: bool,
+    /// Don't start the browser in the background when its link is lost during a live.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub browser_reopen_off: bool,
     /// The wait between two messages sent to TikTok, in milliseconds (none: `SEND_GAP_MS`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub send_gap_ms: Option<u64>,
@@ -149,6 +152,7 @@ struct StoredTikTokConfig {
     next_title: String,
     extension_feed_off: bool,
     browser_feed: bool,
+    browser_reopen_off: bool,
     send_gap_ms: Option<u64>,
     broadcaster: Option<LegacyAccount>,
 }
@@ -174,6 +178,7 @@ impl From<StoredTikTokConfig> for TikTokConfig {
             next_title: old.next_title,
             extension_feed_off: old.extension_feed_off,
             browser_feed: old.browser_feed,
+            browser_reopen_off: old.browser_reopen_off,
             send_gap_ms: old.send_gap_ms,
         }
     }
