@@ -208,9 +208,11 @@ Adaptadores compatíveis:
 - OBS padrão: a transmissão principal e o serviço dela; enumeração de telas quando o obs-websocket permite.
 - Aitum Stream Suite: saídas de transmissão configuradas, estado real e as telas dele.
 - Aitum Multistream: saídas horizontais e verticais configuradas; o estado é lido das saídas em execução
-  correspondentes e dos eventos confirmados de início e parada. Um estado parado confirmado sobrevive à
-  remoção do objeto em execução. O estado vindo de eventos é descartado ao desconectar e ao trocar de
-  coleção de perfil ou cenas. Os nomes precisam ser únicos, inclusive entre telas.
+  correspondentes e dos eventos confirmados de início e parada. O plugin descarta a saída quando ela para,
+  então uma que o OBS não lista está parada, a não ser que uma saída ao vivo sem dono possa ser ela. As que
+  estão ao vivo são paradas pelo próprio OBS, não pelo botão do plugin. O estado vindo de eventos é
+  descartado ao desconectar e ao trocar de coleção de perfil ou cenas. Os nomes precisam ser únicos,
+  inclusive entre telas.
 - Aitum Vertical: o grupo de transmissão da primeira tela que corresponde. Iniciá-lo inicia todos os
   destinos ativados naquela tela. A API dele não lista um a um os destinos parados.
   Esse controle agregado é omitido quando o Multistream já lista os destinos verticais dele.

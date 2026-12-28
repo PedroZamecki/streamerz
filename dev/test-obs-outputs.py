@@ -5,6 +5,8 @@ Requires OBS, FFmpeg, Pillow, installed Aitum/Multistream-websocket plugins and 
 Run with env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/test-obs-outputs.py.
 All settings, scenes, results and logs stay in target/obs-outputs-verification. Production settings
 and destinations are never copied or changed. Public streaming services are not used.
+multi-module needs a module that sends output events. STREAMERZ_OBS_MODULE names a build of it;
+without it the installed one is used.
 """
 import argparse
 import base64

@@ -243,7 +243,7 @@ module otherwise. "Display" needs a hidden X display.
 | `stream-cost.py` | What the Stream page costs beside a live OBS | Real graphics card, OBS |
 | `test-lighter.py` | Overlay pages made into films and put back, and what OBS saves | OBS |
 | `test-obs-module.py` | The OBS module inside a private OBS | Display, OBS |
-| `test-obs-outputs.py` | Streaming outputs and their plugins, to receivers on this computer | Display, OBS, the plugins |
+| `test-obs-outputs.py` | Streaming outputs and their plugins, to receivers on this computer: horizontal, vertical, one refused, enhanced broadcasting, changed in OBS, and stop all, with and without the OBS module | Display, OBS, the plugins, for `multi-module` a streamerz-obs build |
 | `check-overlay-obs.py` | One overlay page inside a private OBS, pixel by pixel; the website's tests use it | Display, OBS |
 | `fake_obs.py` | A pretend OBS with its plugins, for the tests and by hand | |
 | `ui-smoke.py` | Every page, narrow and wide, in any language | Display, a `dev-ui` build |
@@ -374,3 +374,21 @@ Chromium 159 and Brave 1.101.68, against a stand-in for Streamerz's socket:
 Firefox headless holds the profile and keeps the normal window from opening, so it is only told about.
 Not tested: the background start and the notification on real Windows, a real TikTok live,
 `dev/check.py`, `dev/crash.py`, and the RSS and idle CPU comparison.
+
+## OBS outputs: what is live, and stop all, 2026-12-28
+
+Linux, a private OBS 33.0.3 on the hidden display, the real Aitum and Multi-RTMP plugins, and FFmpeg receivers on
+127.0.0.1. No public service.
+
+| Check | Result |
+|---|---|
+| `dev/test-obs-outputs.py`, all 13 cases | 12 passed. `multi-module` failed with the installed 1.17.0 module, which sends no output events, and passed three times with the new build |
+| `multi-all` and `multi-module`: main, two horizontal, two vertical, one refused | All five shown live, the refused one not. Stop all closed every receiver, one set to be ignored too, and with the module one that was reconnecting |
+| The same, changed in OBS itself | A stop shows 0.22 s after its receiver closed, a start by its first frames, a lost server in 0.25 to 0.28 s (with the module only) |
+| `stock-multitrack`: enhanced broadcasting with two sizes | The main stream shows live, and stop all closed it |
+| Connecting while OBS still loads | Requests refused with "not ready" are asked again, and the page fills in |
+| Three private OBS at once, 35 s of starts, stops and about 22,000 reads of each kind, then closed idle and in the middle of stops | No crash, no hang, the slowest answer 0.07 s |
+| `dev/journeys.py run outputs outputs-pt`, 1100 and 640 px, English and Portuguese | Passed, looked at |
+| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed |
+| `python3 -P dev/check.py --windows` | 20 of 21 steps passed. The unit tests failed once, as a guide was edited while they ran, and passed when run again |
+| Not run | Windows itself, the crash that was reported (its OBS log is gone), release packaging, `dev/crash.py`, `dev/hidden.py`, public services |

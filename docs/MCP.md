@@ -218,10 +218,11 @@ Supported adapters:
 
 - Stock OBS: main stream and its service; canvas enumeration when supported by obs-websocket.
 - Aitum Stream Suite: configured stream outputs, actual state and its canvases.
-- Aitum Multistream: configured horizontal and vertical outputs; state is read from matching runtime
-  outputs and confirmed start/stop events. A confirmed stopped state survives removal of its runtime
-  object. Event state is discarded on disconnect and profile/scene collection changes. Names must be
-  unique, including across canvases.
+- Aitum Multistream: configured horizontal and vertical outputs; state is read from matching runtime outputs
+  and confirmed start/stop events. The plugin frees an output when it stops, so one OBS doesn't list is
+  stopped, unless a live output nobody claims may be it. Live ones are stopped by OBS itself, not by the
+  plugin's button. Event state is discarded on disconnect and profile/scene collection changes. Names must
+  be unique, including across canvases.
 - Aitum Vertical: the first matching canvas's stream group. Starting it starts all enabled destinations
   on that canvas. Its API does not enumerate individual dormant destinations.
   This aggregate control is omitted when Multistream already lists its vertical destinations.

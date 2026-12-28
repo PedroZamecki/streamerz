@@ -53,6 +53,10 @@ happens twice?
 | Streamerz account | no network at start | tried again until there is one |
 | OBS add-ons | replacement fails or OBS is still running | Keep the old binary outside plugins. Restore a moved DLL if publication fails. OBS uses the old build until restart. |
 | OBS, Streamlabs Desktop | closed, restarted, its computer off or asleep | connects again when it is back; a computer gone without a word is noticed within about a minute |
+| | OBS answers "not ready", because it is still loading | what is on is read again until OBS answers, with growing waits, for as long as it stays connected |
+| OBS outputs (Aitum, Vertical, any plugin) | one starts, stops or loses its server while the page is open, by Streamerz or in OBS | OBS's own event brings one new read, so the page follows in under a second. Without the OBS module, an extra output that is reconnecting has no event and shows at the next read |
+| | OBS doesn't say what is on | the page says unknown, never stopped |
+| | one doesn't stop, or its answer is lost | Stop all goes on with the others, the main stream last, and waits up to 10 seconds for what OBS says, not for the answer. The ones that didn't stop are named, with Retry. The stop is sent once |
 | OBS during a stream | it falls behind while the Stream page or the overlay editor shows a picture | the picture slows down in steps, then pauses, and the page says so. It speeds up again once OBS kept up, waiting longer each time that was too soon |
 | OBS's picture on the Stream page | OBS closes, or crashes with a view open | the view ends within seconds and another opens when OBS is back. The shared memory has no name once opened, so nothing is left behind |
 | | the graphics card can't show OBS's textures | the view goes through memory instead, and if that can't be read either, screenshots |
