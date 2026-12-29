@@ -267,11 +267,16 @@
   };
   // A badge: its picture, or the platform's own label, with its words on its colour.
   const medal = b => {
+    const el = badge(b);
+    if (b.after) el.style.marginLeft = ".3em";
+    return el;
+  };
+  const badge = b => {
     const src = b.url || (b.art ? asset("badges/" + b.art + ".svg") : streamerz.icon(b.icon || "award"));
     if (!b.text && !b.back) {
-      const badge = picture("sz-badge", src, b.label);
-      badge.title = b.label || "";
-      return badge;
+      const img = picture("sz-badge", src, b.label);
+      img.title = b.label || "";
+      return img;
     }
     const pill = make("span", "sz-badge sz-pill");
     pill.title = b.label || "";
@@ -284,7 +289,7 @@
     }
     if (b.text) pill.append(b.text);
     pill.style.cssText = "display:inline-flex;align-items:center;justify-content:center;gap:.2em;box-sizing:border-box;" +
-      "height:1.5em;width:auto;padding:0 .55em;border-radius:1em;color:#fff;font-size:.72em;font-weight:700;line-height:1;white-space:nowrap;vertical-align:.1em";
+      "height:1.5em;width:auto;padding:0 .55em;border-radius:1em;color:#fff;font-size:.72em;font-weight:700;line-height:1;white-space:nowrap;vertical-align:middle;position:relative;top:-.1em";
     if (!b.text) pill.style.padding = "0 .1em 0 .55em";
     pill.style.background = b.back || "#3f3f46";
     if (b.edge) pill.style.border = "1px solid " + b.edge;
