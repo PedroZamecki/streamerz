@@ -495,6 +495,7 @@ impl YouTubeHandle {
     /// between words, in order, stopping at the first that fails.
     pub async fn send_message(&self, broadcast: &str, text: &str, use_bot: bool, fallback: bool) -> Result<(), String> {
         for part in crate::twitch::split_chat_message_at(text, MAX_CHAT_CHARS) {
+            crate::engine::chatlog::sending("youtube", &part);
             ask(&self.tx, REPLY_ERRORS, |resp| YouTubeCmd::SendMessage {
                 broadcast: broadcast.to_string(),
                 text: part,

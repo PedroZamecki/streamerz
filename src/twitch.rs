@@ -505,6 +505,7 @@ impl TwitchHandle {
         use_bot: bool,
         fallback: bool,
     ) -> Result<(), String> {
+        crate::engine::chatlog::sending("twitch", &text);
         ask(&self.tx, REPLY_ERRORS, |resp| TwitchCmd::SendMessage {
             text,
             reply_id,

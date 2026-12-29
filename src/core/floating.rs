@@ -621,13 +621,13 @@ impl Recent {
     }
     /// A message, all of a person's or all of a platform's, as the removal says.
     fn remove(&mut self, gone: &Value) {
-        let ids = ["msgId", "userId"].map(|key| (key, gone[key].as_str().unwrap_or_default()));
-        let all = ids.iter().all(|(_, id)| id.is_empty());
-        self.0.retain(|(_, line)| {
-            line["platform"] != gone["platform"]
-                || !(all || ids.iter().any(|(key, id)| !id.is_empty() && line[*key] == *id))
-        });
+        self.0.retain(|(_, line)| !is_gone(line, gone));
     }
+}
+pub(super) fn is_gone(line: &Value, gone: &Value) -> bool {
+    let ids = ["msgId", "userId"].map(|key| (key, gone[key].as_str().unwrap_or_default()));
+    let all = ids.iter().all(|(_, id)| id.is_empty());
+    line["platform"] == gone["platform"] && (all || ids.iter().any(|(key, id)| !id.is_empty() && line[*key] == *id))
 }
 
 type Failure = Box<dyn std::error::Error>;
@@ -644,7 +644,8 @@ pub static LINKS: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// The desktop has other colours. Told like [`IMAGES`].
 pub static LOOK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-fn bot(e: &Engine, line: &Value) -> bool {
+/// Whether the bot account said it.
+pub(super) fn bot(e: &Engine, line: &Value) -> bool {
     let c = e.config();
     let name = line["user"].as_str().unwrap_or_default().trim_start_matches('@');
     let is = |s: &str| !s.is_empty() && name.eq_ignore_ascii_case(s.trim_start_matches('@'));

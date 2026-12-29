@@ -73,6 +73,8 @@ declare namespace Streamerz {
     cost?: number;
     costIcon?: string;
     pending?: boolean;
+    /** Sent from Streamerz: by the Chat page, an action or an assistant. */
+    own?: boolean;
     deleted?: boolean;
     /** Original text of a deleted message, when kept. */
     original?: string;

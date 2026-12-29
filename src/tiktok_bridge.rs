@@ -1497,6 +1497,7 @@ pub(crate) fn validate_message(text: &str) -> Result<(), String> {
 /// message: a second try with the same key can't post it twice (`Bridge::ledger`).
 pub async fn send_message(e: &Rc<Engine>, text: &str, key: &str) -> Result<(), SendError> {
     validate_message(text).map_err(SendError::Refused)?;
+    crate::engine::chatlog::sending("tiktok", text);
     let no_live = || SendError::NotSent("TikTok isn't connected to a live".into());
     if !e.tiktok_connected() {
         return Err(no_live());

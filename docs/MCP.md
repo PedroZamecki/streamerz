@@ -322,6 +322,38 @@ form on the current sections page, allowing offline layout checks without connec
   on domain `integrations` exposes `streamlabs.test_alert`, `streamlabs.test_result`,
   `streamlabs.recent_activity` and `streamelements.loyalty_lookup`.
 
+## Follow chat and answer it
+
+`wait_for` (request `StreamerzWait`) sleeps until something happens, so an assistant never has to ask again and again. It
+answers as soon as there is something, or empty with `timedOut` after `seconds` (50 at most by default, 55 the longest).
+Call it in a loop with the `cursor` of the last answer: what was said in between is there too, once.
+
+```json
+{"words": ["botty"], "questions": true, "mentions": true, "gather": 8, "most": 20, "cursor": "..."}
+```
+
+The filters run in Streamerz, so what they leave out costs no tokens. `platforms`, `roles`, `users` and `skipUsers` must
+all agree. Of `words` (whole words), `questions` and `mentions` (of the streamer's accounts) any one is enough. Commands
+and what was sent from Streamerz are left out unless `skipCommands` or `skipOwn` is false. `gather` waits some seconds more
+after the first match, to answer several people in one turn, and `least` waits for that many. `others` counts what was left
+out.
+
+Answer with `chat`: `{"op": "send", "platform": "twitch", "msgId": "...", "text": "..."}` is a reply to that message.
+
+`events` waits for anything else, as `Subscribe` takes them: `{"Obs": ["SceneChanged"], "Twitch": ["Raid"]}`. A wrong name is
+refused. The first call starts listening and nothing is lost for 10 minutes after the last one. `missed` counts what no
+longer fit (500 are kept) and `restarted` says that a cursor was too old. The prompt `answer-chat` has the whole job.
+
+To have chat answered with no assistant open, use a template instead: see [Ask an AI](ASK-AI.md).
+
+## Fewer tools for a small model
+
+Every tool's description is read by the model with each question, about 25,000 tokens for all of them. Many clients load
+them only when needed. For one that doesn't, start the server with `--mcp --few-tools`: twelve tools, `find_tools`, which
+finds the others by what you want to do, and `use_tool`, which calls them. That is about 4,000 tokens.
+
+Every tool says whether it only looks (`readOnlyHint`) and whether it deletes (`destructiveHint`).
+
 ## Floating chat
 
 Call `floating_chat` (request `StreamerzFloatingChat`) with no arguments to read the settings.

@@ -117,6 +117,7 @@ happens twice?
 | Chat on Twitch and Kick | "slow down" | sent again after the wait they ask for, up to 5 seconds |
 | Chat on TikTok | the browser or its page is gone for a moment | waits its turn for up to 90 seconds; one whose answer was lost is looked for in the chat first |
 | Song requests | Streamerz or the player closes | the queue is on disk and goes on within 6 hours |
+| An assistant that waits for chat (`wait_for`) | it takes long to come back, chat floods, Streamerz restarts | what was said is kept for 10 minutes and 500 messages. It is told how many it missed, or that it starts again from now. Nothing listens once nobody comes back |
 | Countdowns | Streamerz closes or crashes | go on with the time that was left |
 | Downloads | cut halfway | go on from where they stopped, and are checked before use |
 | Settings | a crash while saving, a damaged file, a full disk | the last good copy is used and the damaged one kept aside; saving is tried again until it works |

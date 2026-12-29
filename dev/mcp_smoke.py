@@ -22,7 +22,7 @@ import wave
 def check_setup(rpc, call):
     prompts = rpc('prompts/list')['prompts']
     assert {p['name'] for p in prompts} == {
-        'setup-streamerz', 'create-command', 'create-automation', 'create-overlay', 'diagnose-setup'}
+        'setup-streamerz', 'create-command', 'create-automation', 'create-overlay', 'answer-chat', 'diagnose-setup'}
     for prompt in prompts:
         args = {arg['name']: 'smoke fixture' for arg in prompt['arguments']}
         message, = rpc('prompts/get', {'name': prompt['name'], 'arguments': args})['messages']
@@ -157,7 +157,11 @@ def check_core(call, active_config):
     persisted = json.loads(active_config.read_text())['window']['chat']
     assert persisted['saveHistory'] is True and persisted['perPlatform'] == persisted['total'] == 10, persisted
 
+    cursor = call('wait_for', seconds=0)['cursor']
     call('inject_chat', platform='twitch', user='mcp-tester', text='MCP incoming')
+    heard = call('wait_for', cursor=cursor, words=['incoming'], seconds=10)
+    assert [item['text'] for item in heard['items']] == ['MCP incoming'] and heard['items'][0]['msgId'], heard
+    call('wait_for', expected_error='has no "Lines"', events={'Chat': ['Lines']})
     chat = call('chat', op='read')['chat']
     assert any(line['user'] == 'mcp-tester' and line['platform'] == 'twitch'
                and ''.join(part['t'] for part in line['parts']) == 'MCP incoming'
@@ -634,6 +638,17 @@ def main():
             call('get', expected_error=True, what='action', id=saved)
             call('manage_action_group', operation='rename', group='MCP test', name='MCP renamed')
             call('manage_action_group', operation='delete', group='MCP renamed')
+            few = subprocess.run([binary, '--mcp', '--few-tools'], env=env, text=True, encoding='utf-8', capture_output=True, timeout=30,
+                                 input='\n'.join(json.dumps({'jsonrpc': '2.0', 'id': n, **ask}) for n, ask in enumerate([
+                                     {'method': 'tools/list'},
+                                     {'method': 'tools/call', 'params': {'name': 'find_tools', 'arguments': {'words': 'running version status'}}},
+                                     {'method': 'tools/call', 'params': {'name': 'use_tool', 'arguments': {'name': 'status', 'arguments': {}}}},
+                                     {'method': 'tools/call', 'params': {'name': 'use_tool', 'arguments': {'name': 'nothing'}}},
+                                 ])) + '\n')
+            listed, found, used, none = sorted(map(json.loads, few.stdout.splitlines()), key=lambda reply: reply['id'])
+            assert len(listed['result']['tools']) == 14 and 'status' in found['result']['content'][0]['text'], listed
+            assert json.loads(used['result']['content'][0]['text'])['info']['name'] == instance, used
+            assert 'no tool nothing' in none['error']['message'], none
             assert seen == names, f'uncovered tools: {names - seen}; unexpected: {seen - names}'
             assert app.poll() is None, 'app crashed'
             print(f'Passed: {len(seen)} MCP tools, stdio protocol, authoring round trips and integration errors')

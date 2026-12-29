@@ -322,6 +322,39 @@ offline sem conectar uma conta.
   `core_action` no domínio `integrations` expõe `streamlabs.test_alert`, `streamlabs.test_result`,
   `streamlabs.recent_activity` e `streamelements.loyalty_lookup`.
 
+## Acompanhar o chat e responder
+
+`wait_for` (pedido `StreamerzWait`) dorme até algo acontecer, então um assistente nunca precisa perguntar de novo e de
+novo. Responde assim que há algo, ou vazio com `timedOut` depois de `seconds` (50 por padrão, 55 no máximo). Chame em
+sequência com o `cursor` da última resposta: o que foi dito no meio também vem, uma vez.
+
+```json
+{"words": ["botty"], "questions": true, "mentions": true, "gather": 8, "most": 20, "cursor": "..."}
+```
+
+Os filtros rodam no Streamerz, então o que eles deixam de fora não gasta tokens. `platforms`, `roles`, `users` e
+`skipUsers` precisam todos concordar. De `words` (palavras inteiras), `questions` e `mentions` (das contas do streamer)
+basta um. Comandos e o que foi enviado pelo Streamerz ficam de fora, a não ser que `skipCommands` ou `skipOwn` seja falso.
+`gather` espera mais alguns segundos depois do primeiro, para responder várias pessoas de uma vez, e `least` espera por
+essa quantidade. `others` conta o que ficou de fora.
+
+Responda com `chat`: `{"op": "send", "platform": "twitch", "msgId": "...", "text": "..."}` responde àquela mensagem.
+
+`events` espera por qualquer outra coisa, como `Subscribe` recebe: `{"Obs": ["SceneChanged"], "Twitch": ["Raid"]}`. Um nome
+errado é recusado. A primeira chamada começa a ouvir e nada se perde por 10 minutos depois da última. `missed` conta o
+que não coube mais (500 ficam guardados) e `restarted` diz que um cursor era velho demais. O prompt `answer-chat` tem o
+trabalho inteiro.
+
+Para o chat ser respondido sem nenhum assistente aberto, use um modelo: veja [Perguntar a uma IA](ASK-AI.pt-BR.md).
+
+## Menos ferramentas para um modelo pequeno
+
+A descrição de cada ferramenta é lida pelo modelo a cada pergunta, cerca de 25.000 tokens por todas. Muitos clientes só
+carregam quando precisam. Para um que não faz isso, inicie o servidor com `--mcp --few-tools`: doze ferramentas,
+`find_tools`, que acha as outras pelo que você quer fazer, e `use_tool`, que as chama. São cerca de 4.000 tokens.
+
+Cada ferramenta diz se só olha (`readOnlyHint`) e se apaga (`destructiveHint`).
+
 ## Chat flutuante
 
 Chame `floating_chat` (pedido `StreamerzFloatingChat`) sem argumentos para ler as configurações.

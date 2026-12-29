@@ -332,6 +332,36 @@ fn event_of(kind: u32, a: &Obj) -> Option<Ev> {
     })
 }
 
+/// How many of the messages sent from here are known, and for how long: their copy comes back within seconds.
+const SENT: usize = 32;
+const SENT_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+thread_local! {
+    static SENT_HERE: std::cell::RefCell<std::collections::VecDeque<(&'static str, String, std::time::Instant)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Streamerz sends this: by the Chat page, an action or an assistant, whichever the account.
+pub fn sending(platform: &'static str, text: &str) {
+    SENT_HERE.with_borrow_mut(|sent| {
+        if sent.len() == SENT {
+            sent.pop_front();
+        }
+        sent.push_back((platform, text.trim().to_owned(), std::time::Instant::now()));
+    });
+}
+
+/// Whether this message is the platform's copy of one of those. Each has one copy.
+fn sent_from_here(platform: &str, text: &str) -> bool {
+    SENT_HERE.with_borrow_mut(|sent| {
+        sent.retain(|(_, _, at)| at.elapsed() < SENT_FOR);
+        let at = sent
+            .iter()
+            .position(|(on, said, _)| *on == platform && said == text.trim());
+        at.is_some_and(|at| sent.remove(at).is_some())
+    })
+}
+
 /// A live message, shared by the chat log and the overlay feed.
 fn live_line(c: &Chat) -> Line {
     let was_action = c.args.get("isAction").and_then(Value::as_bool).unwrap_or(false);
@@ -1153,7 +1183,7 @@ impl Engine {
     pub(super) fn log_chat(self: &Rc<Self>, c: &Chat) {
         if self.memory_saver {
             if index(&c.platform).is_some() && self.listening("Chat", "Line") {
-                self.chat_to_overlays(&live_line(c), &avatar_of(&c.args));
+                self.chat_line_told(c, &live_line(c));
             }
             return;
         }
@@ -1201,7 +1231,7 @@ impl Engine {
             log.record_seen(i, &c.user_id, line.handle.as_deref().unwrap_or(&c.user), &c.args);
             if only_seen {
                 drop(guard);
-                self.chat_to_overlays(&line, &avatar_of(&c.args));
+                self.chat_line_told(c, &line);
                 crate::host::chat();
                 return;
             }
@@ -1266,7 +1296,7 @@ impl Engine {
                 log.reset_gen += 1;
                 drop(guard);
                 if let Some(line) = told {
-                    self.chat_to_overlays(&line, &avatar_of(&c.args));
+                    self.chat_line_told(c, &line);
                 }
                 crate::host::chat();
                 return;
@@ -1288,7 +1318,7 @@ impl Engine {
             log.push(line);
         }
         if let Some(line) = told {
-            self.chat_to_overlays(&line, &avatar_of(&c.args));
+            self.chat_line_told(c, &line);
         }
         self.chat_sweep_soon();
         crate::host::chat();
@@ -1426,6 +1456,15 @@ impl Engine {
         true
     }
 
+    /// The line of this message, if it is still in the log.
+    pub fn chat_line_of(&self, platform: &str, msg_id: &str) -> Option<Line> {
+        let st = self.st.borrow();
+        let mut lines = st.chat_log.lines.iter().rev();
+        lines
+            .find(|line| line.msg_id == msg_id && line.platform == platform)
+            .cloned()
+    }
+
     /// The line with this `seq`, if it is still in the log.
     pub fn chat_line(&self, seq: u64) -> Option<Line> {
         let st = self.st.borrow();
@@ -1440,12 +1479,18 @@ impl Engine {
     /// an event shown in the chat (a sub, a gift, a raid), as the Chat page draws it (see
     /// `core::chat::overlay_line`). Nothing is built when none listens. Never called while the chat
     /// log is borrowed.
-    fn chat_to_overlays(self: &Rc<Self>, line: &Line, avatar: &str) {
+    fn chat_line_told(self: &Rc<Self>, c: &Chat, line: &Line) {
         if line.note {
             return;
         }
         let kind = if line.event.is_empty() { "Line" } else { "Alert" };
-        self.emit("Chat", kind, || crate::core::chat::overlay_line(self, line, avatar));
+        self.emit("Chat", kind, || {
+            let mut value = crate::core::chat::overlay_line(self, line, &avatar_of(&c.args));
+            if sent_from_here(&c.platform, &c.text) {
+                value["own"] = true.into();
+            }
+            value
+        });
     }
 
     /// A message as an overlay gets it, without it being said anywhere.
@@ -2731,7 +2776,7 @@ impl Engine {
             let to = reply_id.map(|l| format!(", reply to @{}", l.user)).unwrap_or_default();
             let reply_id = reply_id.map(|l| l.msg_id.clone());
             queued.push(p);
-            if self.dev_out(p, &text, bot) {
+            if self.dev_reply(p, &text, bot, reply_id.as_deref()) {
                 self.chat_note(p, format!("(dev, not sent{to}) {text}"));
                 continue;
             }
@@ -3096,6 +3141,20 @@ mod tests {
         assert!(pin_poll_due(true, true));
         assert!(!pin_poll_due(true, false));
         assert!(!pin_poll_due(false, true));
+    }
+
+    #[test]
+    fn a_copy_of_what_was_sent_from_here_is_known_once_and_on_its_platform() {
+        sending("twitch", "hello all ");
+        assert!(!sent_from_here("kick", "hello all"));
+        assert!(!sent_from_here("twitch", "hello"));
+        assert!(sent_from_here("twitch", "hello all"));
+        // Someone who says the same afterwards said it themselves.
+        assert!(!sent_from_here("twitch", "hello all"));
+        for n in 0..SENT + 1 {
+            sending("twitch", &n.to_string());
+        }
+        assert!(!sent_from_here("twitch", "0") && sent_from_here("twitch", "1"));
     }
 
     #[test]

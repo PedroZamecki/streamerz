@@ -2312,7 +2312,7 @@ fn count_use(list: &mut Vec<crate::EmoteUse>, platform: &str, parts: &[Value]) {
     }
 }
 
-/// Send a message to one platform or to every connected one. `replySeq` answers a line.
+/// Send a message to one platform or to every connected one. `replySeq` answers a line, or `msgId` one of `platform`.
 fn send(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let text = request["text"].as_str().unwrap_or_default().trim().to_owned();
     if text.is_empty() {
@@ -2326,9 +2326,17 @@ fn send(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         return Err(tr("chat.sending_disabled").to_owned());
     }
     let target = request["platform"].as_str().unwrap_or("all");
-    let reply_seq = request["replySeq"].as_u64();
-    let (reply, stale_reply_notice) = match reply_seq {
-        Some(seq) => match engine.chat_line(seq) {
+    let msg_id = request["msgId"].as_str().filter(|id| !id.is_empty());
+    if msg_id.is_some() && !PLATFORMS.contains(&target) {
+        return Err("platform: the platform of the message answered".into());
+    }
+    let answered = match (request["replySeq"].as_u64(), msg_id) {
+        (Some(seq), _) => Some(engine.chat_line(seq)),
+        (None, Some(id)) => Some(engine.chat_line_of(target, id)),
+        (None, None) => None,
+    };
+    let (reply, stale_reply_notice) = match answered {
+        Some(line) => match line {
             Some(line) if !line.deleted && !line.note && !line.welcome => (Some(line), None),
             Some(line) if line.deleted => (None, Some(tr("chat.reply_deleted").to_owned())),
             _ => (None, Some(tr("chat.reply_left_log").to_owned())),
@@ -4736,6 +4744,20 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|l| l["note"] == true && l["text"] == tr("chat.reply_deleted")));
+
+            // 3. By the platform's own id, as an assistant that waited for the message has it.
+            engine
+                .inject_chat("twitch", "Ana", "ana", "viewer", "still here", &json!({}))
+                .unwrap();
+            let line = engine.chat_line(engine.chat_last_seq()).unwrap();
+            let reply = |platform: &str| {
+                let asked = json!({"op": "send", "platform": platform, "text": "hi Ana", "msgId": line.msg_id});
+                request_sync(&engine, asked)
+            };
+            assert_eq!(reply("twitch").unwrap(), json!({"sent": ["twitch"]}));
+            let out = engine.dev_take().unwrap();
+            assert!(out.iter().any(|m| m["replyTo"] == json!(line.msg_id)), "{out:?}");
+            assert!(reply("all").is_err());
         });
     }
 

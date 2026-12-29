@@ -418,6 +418,11 @@ impl Engine {
 
     /// Dev mode: keep a chat line instead of sending it. Whether it was kept.
     pub fn dev_out(&self, platform: &str, text: &str, bot: bool) -> bool {
+        self.dev_reply(platform, text, bot, None)
+    }
+
+    /// The same for an answer to the message `reply`.
+    pub fn dev_reply(&self, platform: &str, text: &str, bot: bool, reply: Option<&str>) -> bool {
         let mut st = self.st.borrow_mut();
         let Some(out) = st.dev_out.as_mut() else {
             return false;
@@ -425,7 +430,11 @@ impl Engine {
         if out.len() >= 500 {
             out.remove(0); // ponytail: dev only, a VecDeque if this ever matters
         }
-        out.push(json!({"platform": platform, "text": text, "bot": bot}));
+        let mut kept = json!({"platform": platform, "text": text, "bot": bot});
+        if let Some(reply) = reply {
+            kept["replyTo"] = reply.into();
+        }
+        out.push(kept);
         true
     }
 

@@ -76,6 +76,7 @@ mod twitch_settings;
 pub mod undo;
 pub mod view;
 pub mod voices;
+pub mod wait;
 
 /// Submit an engine operation to its existing single-thread runtime.
 pub fn submit(

@@ -404,6 +404,7 @@ impl KickHandle {
         use_bot: bool,
         fallback: bool,
     ) -> Result<(), String> {
+        crate::engine::chatlog::sending("kick", &text);
         ask(&self.tx, REPLY_ERRORS, |resp| match parent {
             Some(id) => KickCmd::ReplyToMessage {
                 text,

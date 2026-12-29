@@ -95,6 +95,7 @@ const READ: &[&str] = &[
     "ai_context",
     "catalog",
     "chat_out",
+    "wait_for",
     "preview_gift_trigger",
     "obs_inventory",
     "obs_outputs",
@@ -272,6 +273,7 @@ pub fn category(name: &str) -> &'static str {
         "chat"
             | "floating_chat"
             | "chat_out"
+            | "wait_for"
             | "inject_chat"
             | "search_channels"
             | "platform_api"

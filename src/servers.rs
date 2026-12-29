@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// The Streamer.bot API level copied (GetInfo/Hello report it, so version-checking clients work).
 pub const API_VERSION: &str = "1.0.7";
-const EVENTS: &str = include_str!("events.json");
+pub const EVENTS: &str = include_str!("events.json");
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -2533,6 +2533,10 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
                 Err(err) => error(&id, &err),
             }
         }
+        "StreamerzWait" => match crate::core::wait::request(e, req).await {
+            Ok(v) => ok(&id, v),
+            Err(err) => error(&id, &err),
+        },
         "StreamerzChat" => match crate::core::chat::request(e, req).await {
             Ok(v) => ok(&id, v),
             Err(err) => error(&id, &err),
