@@ -109,6 +109,9 @@ impl Settings {
                 return Err(problem(key, &range(min, max)));
             }
         }
+        if let Err(why) = streamerz_common::design::check(&self.design) {
+            return Err(problem("design", &why));
+        }
         if !look(&self.look) {
             return Err(problem("look", tr("windows.choose_look")));
         }
@@ -380,7 +383,7 @@ pub(super) fn apply(e: &Rc<Engine>, before: &Settings, patch: &Value, notify: bo
 pub fn control(e: &Rc<Engine>, window: &str, op: &str, value: &str) -> Result<(), String> {
     if !matches!(
         op,
-        "show" | "hide" | "toggle" | "lock" | "unlock" | "toggleLock" | "center" | "set" | "load" | "reload"
+        "show" | "hide" | "toggle" | "lock" | "unlock" | "toggleLock" | "center" | "set" | "load" | "reload" | "look"
     ) {
         return Err(tr("windows.operation").into());
     }
@@ -478,6 +481,18 @@ fn dispatch(e: &Rc<Engine>, req: &Value, notify: bool) -> Result<Value, String> 
             sync(e);
             return Ok(report(e, &s));
         }
+        "look" => {
+            // In the window itself, which has to be there and unlocked to be touched.
+            if s.web() {
+                return Err(tr("windows.look_page").into());
+            }
+            let shown = apply(e, &s, &json!({"enabled":true,"locked":false}), notify)?;
+            if let Some(live) = e.floating.borrow().get(&s.id) {
+                // Full: it was asked already and the window is on its way.
+                let _ = live.ask.try_send(Ask::Look);
+            }
+            return Ok(shown);
+        }
         "load" => json!({"content":"web","url":req["url"],"enabled":true}),
         "rename" => json!({"name":req["name"]}),
         "show" | "hide" => json!({"enabled":op=="show"}),
@@ -513,6 +528,8 @@ mod tests {
             ("width", json!(0)),
             ("foreground", json!("red")),
             ("look", json!("no")),
+            ("design", json!({"name":{"size":900}})),
+            ("design", json!({"nome":{}})),
             ("spacing", json!(65)),
             ("hidden", json!("a".repeat(4097))),
             ("rules", json!({"sub":{"seconds":0}})),

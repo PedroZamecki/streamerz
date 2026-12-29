@@ -1,7 +1,104 @@
 //! Uses the same setting rows and saves as Chat options.
 use super::*;
 use crate::core::sections::{button, choice, row, section, switch};
-pub(super) const LOOKS: [&str; 3] = ["default", "compact", "bubble"];
+pub(super) use streamerz_common::design::LOOKS;
+/// The settings a window changes by itself, with its own tools.
+pub(super) const LOOK_KEYS: [&str; 12] = [
+    "look",
+    "design",
+    "textSize",
+    "font",
+    "foreground",
+    "background",
+    "opacity",
+    "spacing",
+    "timestamps",
+    "badges",
+    "avatars",
+    "links",
+];
+/// What the tools in a window say.
+const WORDS: [&str; 72] = [
+    "all",
+    "name",
+    "message",
+    "event",
+    "reply",
+    "time",
+    "platform",
+    "avatar",
+    "badges",
+    "emotes",
+    "title",
+    "row",
+    "part",
+    "look",
+    "undo",
+    "redo",
+    "reset",
+    "font",
+    "mono",
+    "size",
+    "bold",
+    "italic",
+    "underline",
+    "caps",
+    "color",
+    "back",
+    "left",
+    "centered",
+    "right",
+    "outline",
+    "outline_color",
+    "after",
+    "none",
+    "hide",
+    "show",
+    "earlier",
+    "later",
+    "pull",
+    "arrange",
+    "inline",
+    "columns",
+    "stacked",
+    "name_width",
+    "fill",
+    "opacity",
+    "gap",
+    "links",
+    "square",
+    "aside",
+    "frame",
+    "no_frame",
+    "retro_frame",
+    "desk_frame",
+    "border",
+    "border_color",
+    "corners",
+    "pad_x",
+    "pad_y",
+    "fit",
+    "auto",
+    "person",
+    "tools",
+    "look.default",
+    "look.compact",
+    "look.bubble",
+    "look.columns",
+    "look.stacked",
+    "look.cards",
+    "look.retro",
+    "look.desk",
+    "look.terminal",
+    "look.outline",
+];
+pub(super) fn words() -> Value {
+    let word = |key: &&str| Some(((*key).to_owned(), crate::i18n::lookup(&format!("style.{key}"))?.into()));
+    WORDS.iter().filter_map(word).collect::<serde_json::Map<_, _>>().into()
+}
+pub(super) fn look_name(look: &str) -> &'static str {
+    crate::i18n::lookup(&format!("style.look.{look}")).unwrap_or_default()
+}
 pub(super) const MASKS: [i64; 16] = [3, 10, 9, 11, 2, 8, 1, 0, 4, 5, 6, 7, 12, 13, 14, 15];
 
 /// The screens a window can go on, with the system's pick (empty) first and the one it wants kept.
@@ -82,13 +179,21 @@ pub fn sections(e: &Engine) -> Vec<Value> {
         place.push(option(key, ""))
     }
     groups.push(section(tr("floating.place"), "crosshair", place));
-    let looks = LOOKS.map(|k| label(k).to_owned());
-    let mut style = vec![row(
-        "look",
-        tr("floating.look"),
-        "",
-        choice(LOOKS.iter().position(|k| *k == s.look).unwrap_or(0), looks.into()),
-    )];
+    let looks = LOOKS.map(|k| look_name(k).to_owned());
+    let mut style = vec![
+        row(
+            "restyle",
+            tr("windows.look_here"),
+            tr("floating.in_place"),
+            button("restyle", tr("floating.open_tools"), "palette"),
+        ),
+        row(
+            "look",
+            tr("floating.look"),
+            "",
+            choice(LOOKS.iter().position(|k| *k == s.look).unwrap_or(0), looks.into()),
+        ),
+    ];
     for key in [
         "opacity",
         "textSize",
@@ -97,6 +202,7 @@ pub fn sections(e: &Engine) -> Vec<Value> {
         "timestamps",
         "badges",
         "avatars",
+        "links",
     ] {
         style.push(option(key, ""))
     }
@@ -151,9 +257,6 @@ fn label(key: &str) -> &'static str {
         "excludeCapture" => tr("floating.excludeCapture"),
         "width" => tr("floating.width"),
         "height" => tr("floating.height"),
-        "default" => tr("floating.default"),
-        "compact" => tr("floating.compact"),
-        "bubble" => tr("floating.bubble"),
         "opacity" => tr("floating.opacity"),
         "textSize" => tr("floating.textSize"),
         "seconds" => tr("floating.seconds"),
@@ -161,6 +264,7 @@ fn label(key: &str) -> &'static str {
         "timestamps" => tr("floating.timestamps"),
         "badges" => tr("floating.badges"),
         "avatars" => tr("floating.avatars"),
+        "links" => tr("floating.links"),
         "events" => tr("floating.events"),
         "hideCommands" => tr("floating.hideCommands"),
         "hideBots" => tr("floating.hideBots"),

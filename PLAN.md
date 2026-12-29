@@ -399,6 +399,14 @@ For every item:
 - [x] More overlay sets (Liner Notes, Mission Control, Night Market).
 - [x] Every set draws the platform icons in its own style.
 - [x] Overlays show only once everything in them is loaded.
+- [x] The floating window is styled in itself, like a page in Word: press a name, a message or a box and change its font,
+  size, colour, side, outline and box; columns with a dragged edge; ten looks to start from, a window of the nineties
+  among them; undo. Only the changes are saved (`design`), and MCP sets the same.
+- [x] Cards for links of known sites (Twitch, YouTube, Spotify, Kick, TikTok, SoundCloud) in Chat, user cards and floating
+  windows, each site with its switch.
+- [x] Each platform's own badges, up to 3 for each person (or as many as wanted) and all of them on the user card.
+- [x] Pictures keep their place while they load, in Chat, floating windows and overlays.
+- [x] TikTok's own smileys in the emote picker. A fan club's stickers can't be offered: TikTok tells no page which a person has.
 - [x] Website: new sample streamers (none reused from Departures), widgets that really work (music, camera, hype
   train), the sound button on the overlay preview, previews shown when loaded, smooth on phones.
 

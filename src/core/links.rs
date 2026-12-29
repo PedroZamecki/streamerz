@@ -462,6 +462,7 @@ async fn work(engine: Rc<Engine>) {
         });
         REV.set(revision().wrapping_add(1));
         crate::host::chat();
+        super::floating::LINKS.notify_waiters();
     }
 }
 

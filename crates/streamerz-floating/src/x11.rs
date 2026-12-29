@@ -73,8 +73,10 @@ fn cursor(chat: &Chat, at: (i32, i32)) -> &'static str {
         .as_ref()
         .map_or_else(|| chat.hold(at.0, at.1), |drag| drag.hold)
     {
-        Hold::Button(_) => "hand2",
-        Hold::Move => "fleur",
+        Hold::Button(_) | Hold::Tool(false) => "hand2",
+        Hold::Move(true) if chat.drag.is_none() => "hand2",
+        Hold::Tool(true) | Hold::Split(..) => "sb_h_double_arrow",
+        Hold::Move(_) => "fleur",
         Hold::Pull(0, end) => ["top_side", "bottom_side"][usize::from(end > 0)],
         Hold::Pull(side, 0) => ["left_side", "right_side"][usize::from(side > 0)],
         Hold::Pull(side, end) => [
@@ -386,6 +388,11 @@ pub(crate) fn run(chat: &mut Chat) -> Result {
                 Event::ButtonPress(e) if e.detail == 1 => {
                     press(e.event_x, e.event_y, e.root_x, e.root_y, Some(true));
                 }
+                // The wheel, a press for each step.
+                Event::ButtonPress(e) if matches!(e.detail, 4 | 5) => {
+                    let at = |n: i16| (f32::from(n) / chat.scale) as i32;
+                    chat.wheel((at(e.event_x), at(e.event_y)), if e.detail == 4 { -1 } else { 1 });
+                }
                 Event::ButtonRelease(e) if e.detail == 1 => {
                     press(e.event_x, e.event_y, e.root_x, e.root_y, Some(false));
                 }
@@ -405,7 +412,7 @@ pub(crate) fn run(chat: &mut Chat) -> Result {
                         c.change_window_attributes(id, &shape)?;
                     }
                 }
-                Event::LeaveNotify(_) => chat.hover(None),
+                Event::LeaveNotify(_) => chat.left(),
                 Event::Expose(e) if e.count == 0 => chat.again(),
                 Event::VisibilityNotify(e) => raise |= e.state != Visibility::UNOBSCURED,
                 Event::PropertyNotify(e) => raise |= stacking.contains(&e.atom),

@@ -15,7 +15,7 @@ from journeys import chat, face, make, report, studio, windows
 from journeys.walk import Walk
 
 JOURNEYS = {"shortcuts": windows.shortcuts, "abnt2": windows.abnt2, "first": studio.first, "overlay": studio.overlay, "outputs": studio.outputs, "outputs-pt": studio.outputs_pt, "command": chat.command, "windows": windows.windows,
-            "windows-kinds": windows.kinds, "windows-recovery": windows.recovery}
+            "windows-kinds": windows.kinds, "windows-recovery": windows.recovery, "styling": windows.styling, "styling-pt": windows.styling_pt}
 JOURNEYS["chat-links"] = chat.links
 JOURNEYS["chat-links-pt"] = chat.links_pt
 JOURNEYS["tiktok-sending"] = chat.tiktok_sending

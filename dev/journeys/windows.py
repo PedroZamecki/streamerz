@@ -4,11 +4,14 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from pathlib import Path
+import json
 import os
 import re
 import signal
 import subprocess as sp
 import time
+
+from PIL import ImageChops, ImageOps
 
 from floating import stop
 
@@ -174,6 +177,79 @@ def windows(w):
     assert (0, 115, 68) not in set(middle.getdata()) and (0, 116, 68) not in set(middle.getdata()), "it covers the question"
     sound(w)
     w.click("Delete", "Nothing is left.", lambda: not w.ask("StreamerzFloatingChat", op="list")["windows"], role="Button")
+
+
+def styling(w, locale="en_US"):
+    """The floating chat is styled in itself. What it looks like is read from the screen, and what was kept from Streamerz."""
+    from journeys.chat import message
+    w.words = words = json.loads((Path(__file__).resolve().parents[2] / f"assets/locales/{locale}.json").read_text())
+    left, top, wide, high = 780, 20, 460, 640
+    w.start(locale=locale, window=dict(w=760, h=700, tab="Chat", floatingWindows=[dict(
+        id="chat", enabled=True, locked=False, x=left, y=top, width=wide, height=high, seconds=300)]))
+
+    def kept(key="design"):
+        return w.ask("StreamerzFloatingChat", op="read")["settings"][key]
+
+    def word(text, below=0):
+        """Where some words are in the window, as a person finds them: by reading."""
+        shot = w.home / "window.png"
+        for n in range(6):
+            # Black on white, whatever colour the words have.
+            r, g, b = w.desk.look().crop((left, top, left + wide, top + high)).split()
+            light = ImageChops.lighter(ImageChops.lighter(r, g), b).resize((wide * 3, high * 3))
+            ImageOps.invert(light).save(shot)
+            # As scattered words, then as lines: each reads some the other misses.
+            said = w.desk.run("tesseract", shot, "stdout", "--dpi", "300", "--psm", ("11", "6")[n % 2], "tsv", "quiet").decode().splitlines()[1:]
+            rows = [row.split("\t") for row in said]
+            first = text.split()[0]
+            for row in rows:
+                if row[-1].strip(":|-+").startswith(first) and int(row[7]) / 3 >= below:
+                    x, y, width, height = (int(v) / 3 for v in row[6:10])
+                    return left + x + width / 2, top + y + height / 2
+            time.sleep(.1)
+        raise RuntimeError(f"{text!r} can't be read in the window")
+
+    if not w.desk.wayland:
+        # No window manager here to put them side by side.
+        w.desk.run("xdotool", "search", "--name", "Streamerz .dev", "windowmove", 0, 60)
+    for text in ("Good luck today", "This is a longer message, so it needs a second line", "Hello"):
+        message(w, text)
+    w.observe("Sam writes", "The chat is over the desktop, with its bar on top.")
+    tools = words["style.tools"]
+    w.click(word(tools), "The tools open under the bar and the whole box can be pressed.", None, action=f"Press {tools}")
+    plain, columns = words["style.look.default"], words["style.look.columns"]
+    w.click(word(plain), "Every look is drawn as it is.", None, action="Open the looks")
+    w.click(word(columns, 60), "The names go to a column of their own, on the right of it.",
+            lambda: kept("look") == "columns", action=f"Pick {columns}")
+    w.click((left + 40, top + 330), "The list closes and the tools stay.", None, action="Press beside the list")
+    edge = left + 10 + (wide - 20) * .3 + 6
+    w.drag((edge, top + high - 30), (edge + 88, top + high - 30), "The names' column is wider. The words use the rest.",
+           lambda: 47 <= kept()["nameWidth"] <= 53, action="Drag the dashed line between the columns")
+    # Beside its message: the outline of the name would trouble the reading.
+    w.click((edge + 60, word("Hello", 250)[1]), "The tools of a name are there, and every name has an outline.", None, action="Press a name")
+    w.desk.hand("to", *word(words["style.size"], 60))
+    time.sleep(.25)
+    w.begin("Turn the wheel over the size", "Every name is smaller.")
+    w.respond(lambda: w.desk.hand("wheel", 0))
+    w.check(lambda: 0 < kept().get("name", {}).get("size", 0) < 16)
+    w.click(word(columns), "The looks open again.", None, action="Open the looks")
+    x, y = word(columns, 60)
+    w.desk.hand("to", x, y)
+    w.begin("Turn the wheel", "The list goes on to the framed looks.")
+    w.respond(lambda: w.desk.hand("wheel", 0))
+    for _ in range(5):
+        w.desk.hand("wheel", 0)
+    w.check(None)
+    retro = words["style.look.retro"]
+    w.click(word(retro.split()[-1 if locale == "pt_BR" else 0], 60), "Each message is a window of the nineties, with the name as its title.",
+            lambda: kept("look") == "retro", action=f"Pick {retro}")
+    w.click((left + 40, top + 330), "The list closes and the tools stay.", None, action="Press beside the list")
+    lock = words["floating.lock"]
+    w.click((left + 385, top + 17), "The tools and the bar go away. The chat stays as it was made.", lambda: kept("locked"), action=f"Press {lock}")
+
+
+def styling_pt(w):
+    styling(w, "pt_BR")
 
 
 def recovery(w):

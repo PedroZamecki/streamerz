@@ -342,12 +342,30 @@ intactas.
 | screen, x, y | nome da tela e distâncias a partir do canto superior esquerdo. As duas em 65535 centralizam a janela |
 | width, height | 160 a 1600 e 80 a 1600 |
 | opacity, textSize, seconds | 0 a 100, 10 a 40 e 1 a 300 |
-| look | default, compact ou bubble |
+| look | default, compact, bubble, columns, stacked, cards, retro, desk, terminal ou outline |
+| links | booleano, cartões para links de sites conhecidos |
+| design | o que muda no estilo, veja abaixo |
 | keyCode, modifierMask | os mesmos códigos de Atalhos. A tecla é 120 (F9) se não for definida. Zero desliga o atalho de travar |
 | content, url, overlay, text | o que uma janela sua mostra (chat, eventos, texto, web ou overlay), e qual |
 | transparent, onlyMessages, channelChat, muted | booleanos para uma página: sem fundo, só as mensagens de um chat conhecido enquanto travada, o chat do endereço de um canal, sem som |
 | zoom, reloadSeconds, css, script | 25 a 400, 0 a 86400 (0 é nunca), sua própria aparência e código para uma página |
 | excludeCapture | booleano, disponível quando `canExcludeCapture` é verdadeiro no Windows |
+
+A operação `look` mostra e destrava a janela e abre as ferramentas de estilo dela. `design` tem só as mudanças:
+`{}` é o estilo como ele é. Para nomes à direita em 30% da largura e mensagens à esquerda no resto, envie
+`{"op":"set","settings":{"look":"columns","design":{"nameWidth":30,"name":{"align":"right"},"message":{"align":"left"}}}}`.
+
+| Chaves de `design` | Valores |
+| --- | --- |
+| arrange, nameWidth | line, columns ou stacked, e 10 a 80 (% da coluna dos nomes) |
+| order | time, platform, avatar, badges e name, uma vez cada |
+| hang, tight | booleanos: as linhas depois da primeira começam sob as palavras, e nenhum espaço entre mensagens |
+| time, name, message, event, reply | hide, font (uma família, ou mono), size (6 a 96, 0 acompanha textSize), bold, italic, underline, caps, color, back, align (left, center, right), outline, outlineColor, after (o que vem depois do nome) |
+| platform, avatar, badges, emotes | hide, size (8 a 160, 0 acompanha textSize), square, aside |
+| row | fill, border, borderColor, round, padX, padY, gap, fit, align, frame (none, retro ou desk) |
+| title | back, atrás do nome quando ele fica em cima da mensagem |
+
+As cores são `#rrggbb`, `user` para a da própria pessoa, ou vazio para a do estilo.
 
 ## Filtros de rosto
 

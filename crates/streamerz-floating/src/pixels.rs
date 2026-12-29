@@ -110,7 +110,11 @@ impl Canvas {
     }
     /// `area` filled with `ink`, its corners `round`. With `line` only that wide an edge of it.
     pub fn fill(&mut self, area: Area, round: f32, ink: Ink, alpha: u32, line: Option<f32>) {
-        let seen = area.meet(self.area());
+        self.fill_in(area, round, ink, alpha, line, area);
+    }
+    /// The same, and only what of it is in `part`: the top of a box in another colour.
+    pub fn fill_in(&mut self, area: Area, round: f32, ink: Ink, alpha: u32, line: Option<f32>, part: Area) {
+        let seen = area.meet(part).meet(self.area());
         if alpha == 0 || seen.is_empty() {
             return;
         }

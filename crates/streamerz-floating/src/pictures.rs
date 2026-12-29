@@ -48,6 +48,8 @@ impl Picture {
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
 pub struct Fit {
     pub h: i32,
+    /// Exactly this wide, what doesn't fit left out. 0: as its shape asks.
+    pub w: i32,
     pub square: bool,
     pub round: bool,
     pub mods: Mods,
@@ -193,6 +195,8 @@ fn decode(data: &[u8], fit: Fit) -> Option<Picture> {
     let tall = fit.h.max(1) as u32;
     let wide = if fit.square {
         tall
+    } else if fit.w > 0 {
+        fit.w as u32
     } else {
         // A strip as wide as twelve lines is a banner, not an emote.
         ((tall * w + h / 2) / h).clamp(1, tall * 12) * if fit.mods.is_wide() { 2 } else { 1 }
@@ -202,6 +206,10 @@ fn decode(data: &[u8], fit: Fit) -> Option<Picture> {
         let scale = tall as f32 / w.max(h) as f32;
         let side = |n: u32| ((n as f32 * scale).round() as u32).max(1);
         (side(w), side(h))
+    } else if fit.w > 0 {
+        let scale = (wide as f32 / w as f32).max(tall as f32 / h as f32);
+        let side = |n: u32, least: u32| ((n as f32 * scale).round() as u32).clamp(least, MOST_SIDE);
+        (side(w, wide), side(h, tall))
     } else {
         (wide, tall)
     };
@@ -213,8 +221,8 @@ fn decode(data: &[u8], fit: Fit) -> Option<Picture> {
         square.put(
             &canvas,
             canvas.area(),
-            (wide - dw) as i32 / 2,
-            (tall - dh) as i32 / 2,
+            (wide as i32 - dw as i32) / 2,
+            (tall as i32 - dh as i32) / 2,
             255,
         );
         square

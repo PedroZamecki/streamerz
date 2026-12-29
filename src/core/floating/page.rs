@@ -41,7 +41,7 @@ pub fn model(e: &Engine) -> Value {
             let silent=live.get(&s.id).filter(|_|web::plays(s)).and_then(|w|w.no_media);
             let state=silent.map_or(label(state).to_owned(),|package|trf("windows.no_sound",&[("state",label(state)),("package",package)]));
             json!({"id":s.id,"name":s.title(),"enabled":true,"previewWindow":s.enabled.then_some(&s.id),"cells":[s.title(),label(&s.content),state,
-            format!("{} x {}",s.width,s.height),if s.screen.is_empty(){tr("floating.auto")}else{&s.screen}],"can":{"reload":s.enabled && s.web()}})
+            format!("{} x {}",s.width,s.height),if s.screen.is_empty(){tr("floating.auto")}else{&s.screen}],"can":{"reload":s.enabled && s.web(),"look":!s.web()}})
         })
         .collect();
     let mut actions = vec![
@@ -65,6 +65,7 @@ pub fn model(e: &Engine) -> Value {
         a["form"] = format!("floating:{id}:").into();
         actions.push(a);
     }
+    actions.push(button("look", "windows.look_here", "palette", true));
     actions.push(button("toggle", "windows.toggle", "eye", true));
     actions.push(button("toggleLock", "windows.toggle_lock", "lock", true));
     actions.push(button("reload", "windows.reload", "refresh-cw", true));
@@ -95,7 +96,7 @@ pub fn model(e: &Engine) -> Value {
 pub fn act(e: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String> {
     let op = match action {
         "remove" => "delete",
-        "toggle" | "toggleLock" | "reload" | "center" | "lockAll" | "hideAll" | "centerAll" => action,
+        "look" | "toggle" | "toggleLock" | "reload" | "center" | "lockAll" | "hideAll" | "centerAll" => action,
         _ => return Err(tr("windows.operation").into()),
     };
     request(e, &json!({"op":op,"window":id}))?;
@@ -270,7 +271,10 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
     f.part(from, tr("windows.filters"));
 
     let from = f.fields.len();
-    let names = options::LOOKS.iter().map(|k| label(k).to_owned()).collect();
+    let names = options::LOOKS
+        .iter()
+        .map(|k| options::look_name(k).to_owned())
+        .collect();
     f.pick(
         "look",
         item,
@@ -289,6 +293,10 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
     f.slider("seconds", item, (1, 300, 1), "s", LINES);
     for key in ["fade", "newestFirst", "timestamps", "badges", "avatars"] {
         f.toggle(key, item, LINES);
+    }
+    f.toggle("links", item, CHAT_ONLY);
+    if let Some(field) = f.fields.get_mut(from) {
+        field["tip"] = tr("floating.in_place").into();
     }
     f.part(from, tr("floating.style"));
 
@@ -565,7 +573,7 @@ mod tests {
                 listener: 0,
                 _task: crate::emote_events::Abort(tokio::task::spawn_local(async {})),
                 settings: watch::channel(window).0,
-                shot: mpsc::channel(1).0,
+                ask: mpsc::channel(1).0,
                 info: Value::Null,
                 no_media: None,
             };

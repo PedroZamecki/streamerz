@@ -5,7 +5,7 @@
 //! its place once it is there. A web page is another part, under the bar and the edges, and gets the clicks and the
 //! keys while unlocked. With nothing to show there is no surface at all, so a fullscreen game goes back to the screen
 //! by itself.
-use crate::paint::{pixels, Button, Frame, BAR};
+use crate::paint::{pixels, Frame, BAR};
 use crate::pixels::{Area, Canvas};
 use crate::{say, wait, web::Web, Chat, Hold, Result, EDGE};
 use serde_json::json;
@@ -75,6 +75,8 @@ impl Output {
 enum Move {
     At((i32, i32), Option<bool>),
     Left,
+    /// The wheel, or two fingers: down is more than nothing.
+    Wheel(f32),
 }
 #[derive(Default)]
 struct State {
@@ -270,6 +272,11 @@ dispatch!(WlPointer, (), |state, _proxy, event, _data, _q| {
             state: WEnum::Value(press),
             ..
         } => Some(press == wl_pointer::ButtonState::Pressed),
+        wl_pointer::Event::Axis {
+            axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+            value,
+            ..
+        } => return state.moves.push(Move::Wheel(value as f32)),
         wl_pointer::Event::Leave { .. } => {
             state.inside = false;
             return state.moves.push(Move::Left);
@@ -447,8 +454,10 @@ fn shape(chat: &Chat, at: (i32, i32)) -> Shape {
         .as_ref()
         .map_or_else(|| chat.hold(at.0, at.1), |drag| drag.hold)
     {
-        Hold::Button(Button::Lock | Button::Hide) => Shape::Pointer,
-        Hold::Move => Shape::Move,
+        Hold::Button(_) | Hold::Tool(false) => Shape::Pointer,
+        Hold::Tool(true) | Hold::Split(..) => Shape::EwResize,
+        Hold::Move(true) if chat.drag.is_none() => Shape::Pointer,
+        Hold::Move(_) => Shape::Move,
         Hold::Pull(0, _) => Shape::NsResize,
         Hold::Pull(_, 0) => Shape::EwResize,
         Hold::Pull(a, b) if a == b => Shape::NwseResize,
@@ -510,6 +519,7 @@ pub(crate) fn run(chat: &mut Chat) -> Result<bool> {
     let mut on: Option<(u32, (i32, i32))> = None;
     let mut wanted = None;
     let mut pointer = None;
+    let mut turned = 0.;
     loop {
         queue.dispatch_pending(&mut state)?;
         if std::mem::take(&mut state.screens_changed) {
@@ -540,7 +550,16 @@ pub(crate) fn run(chat: &mut Chat) -> Result<bool> {
             match moved {
                 Move::Left => {
                     pointer = None;
-                    chat.hover(None);
+                    chat.left();
+                }
+                Move::Wheel(far) => {
+                    // A step of a wheel is this long; a touchpad says many short ones.
+                    turned += far / 15.;
+                    let steps = turned.trunc();
+                    if steps != 0. {
+                        turned -= steps;
+                        chat.wheel(state.at, steps as i32);
+                    }
                 }
                 Move::At(at, press) => {
                     let global = if state.relatives.is_some() {

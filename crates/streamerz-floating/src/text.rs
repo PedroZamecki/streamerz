@@ -13,15 +13,19 @@ pub struct Text {
     cache: SwashCache,
     buffer: Buffer,
     system: bool,
+    /// The window's own font: the app's when empty.
     pub family: String,
+    /// The other ones a message is written in, as asked and as found.
+    named: Vec<(String, String)>,
 }
 /// A word, shaped.
 #[derive(Clone)]
 pub struct Word {
     glyphs: Vec<LayoutGlyph>,
     /// Of the letters, from the top of the line.
-    base: f32,
+    pub base: f32,
     pub w: f32,
+    pub line: f32,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub struct Font {
@@ -29,6 +33,50 @@ pub struct Font {
     pub line: f32,
     pub bold: bool,
     pub italic: bool,
+    /// Which one: see [`Text::family`].
+    pub family: u8,
+}
+/// What is drawn around the letters: its colour, how much of it, and how wide in pixels.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Edge {
+    pub ink: Ink,
+    pub much: u32,
+    pub wide: i32,
+}
+/// Fonts of even letters, the nicest first.
+const EVEN: [&str; 9] = [
+    "Cascadia Mono",
+    "JetBrains Mono",
+    "JetBrainsMono Nerd Font",
+    "Consolas",
+    "Menlo",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Courier New",
+];
+
+/// One of the many fonts Noto has for a single way of writing. The words in it find it by themselves, and picked for
+/// everything it would change nothing else.
+fn for_a_script(name: &str) -> bool {
+    let of = [
+        "Noto Sans ",
+        "Noto Serif ",
+        "Noto Kufi ",
+        "Noto Naskh ",
+        "Noto Nastaliq ",
+        "Noto Rashi ",
+        "Noto Fangsong ",
+    ];
+    let only = of.iter().find_map(|kind| name.strip_prefix(kind));
+    only.is_some_and(|script| !["Mono", "Display"].contains(&script) && !script.starts_with("CJK"))
+        || [
+            "Noto Color Emoji",
+            "Noto Emoji",
+            "Noto Music",
+            "Noto Znamenny Musical Notation",
+        ]
+        .contains(&name)
 }
 
 impl Text {
@@ -46,7 +94,52 @@ impl Text {
             buffer: Buffer::new_empty(Metrics::new(16., 22.)),
             system: false,
             family: String::new(),
+            named: Vec::new(),
         }
+    }
+
+    fn load_system(&mut self) {
+        if !std::mem::replace(&mut self.system, true) {
+            self.fonts.db_mut().load_system_fonts();
+        }
+    }
+    /// The number a font goes by in [`Font`]. None said is the window's own.
+    pub fn family(&mut self, name: &str) -> u8 {
+        if name.is_empty() {
+            return 0;
+        }
+        if let Some(at) = self.named.iter().position(|(asked, _)| asked == name) {
+            return at as u8 + 1;
+        }
+        if self.named.len() >= 32 {
+            self.named.clear();
+        }
+        self.load_system();
+        let found = if name == streamerz_common::design::EVEN {
+            let has = |name: &&&str| {
+                let faces = &mut self.fonts.db().faces();
+                faces.any(|face| face.families.iter().any(|(had, _)| had == **name))
+            };
+            EVEN.iter().find(has).copied().unwrap_or(EVEN[0])
+        } else {
+            name
+        };
+        self.named.push((name.to_owned(), found.to_owned()));
+        self.named.len() as u8
+    }
+    /// Every font there is, by name.
+    pub fn families(&mut self) -> Vec<String> {
+        self.load_system();
+        let faces = self.fonts.db().faces();
+        let mut all: Vec<String> = faces
+            .filter_map(|face| Some(face.families.first()?.0.clone()))
+            .collect();
+        // The system's own hidden ones start with a dot.
+        all.retain(|name| !name.starts_with('.') && name != "Streamerz Sans");
+        all.sort_by_cached_key(|name| name.to_lowercase());
+        all.dedup();
+        all.retain(|name| !for_a_script(name));
+        all
     }
 
     fn needs_system(&mut self, text: &str) -> bool {
@@ -67,14 +160,13 @@ impl Text {
 
     pub fn word(&mut self, text: &str, font: Font) -> Word {
         if (!self.system && !self.family.is_empty()) || self.needs_system(text) {
-            self.fonts.db_mut().load_system_fonts();
-            self.system = true;
+            self.load_system();
         }
-        let mut attrs = Attrs::new().family(Family::Name(if self.family.is_empty() {
-            "Streamerz Sans"
-        } else {
-            &self.family
-        }));
+        let family = match font.family {
+            0 => &self.family,
+            n => self.named.get(n as usize - 1).map_or(&self.family, |(_, found)| found),
+        };
+        let mut attrs = Attrs::new().family(Family::Name(if family.is_empty() { "Streamerz Sans" } else { family }));
         if font.bold {
             attrs = attrs.weight(Weight::BOLD);
         }
@@ -88,6 +180,7 @@ impl Text {
             glyphs: Vec::new(),
             base: 0.,
             w: 0.,
+            line: font.line,
         };
         if let Some(run) = buffer.layout_runs().next() {
             word.glyphs = run.glyphs.to_vec();
@@ -126,45 +219,50 @@ impl Text {
         words
     }
 
-    /// Draws a word with its line's top left at `x`, `y`. `halo`: how much of a dark (or light) edge the letters get,
-    /// for when little is behind them.
-    pub fn draw(&mut self, canvas: &mut Canvas, word: &Word, x: f32, y: f32, ink: Ink, halo: Option<(Ink, u32)>) {
+    /// The edge around a word's letters. It goes under all of them, so before any is drawn.
+    pub fn edge(&mut self, canvas: &mut Canvas, word: &Word, x: f32, y: f32, edge: Edge) {
+        let far = edge.wide.max(1);
+        let near = |x: i32, y: i32| (x, y) != (0, 0) && x * x + y * y <= far * far + far / 2;
+        let around: Vec<(i32, i32)> = (-far..=far)
+            .flat_map(|y| (-far..=far).map(move |x| (x, y)))
+            .filter(|(x, y)| near(*x, *y))
+            .collect();
+        self.each(word, x, y, |px, py, alpha, _| {
+            for (ox, oy) in &around {
+                canvas.dot(px + ox, py + oy, edge.ink, alpha * edge.much / 255);
+            }
+        });
+    }
+    /// Draws a word with its line's top left at `x`, `y`.
+    pub fn draw(&mut self, canvas: &mut Canvas, word: &Word, x: f32, y: f32, ink: Ink) {
+        self.each(word, x, y, |px, py, alpha, own| {
+            canvas.dot(px, py, own.unwrap_or(ink), alpha)
+        });
+    }
+    /// Every pixel of a word's letters: where, how much of it, and its own colour when it has one.
+    fn each(&mut self, word: &Word, x: f32, y: f32, mut dot: impl FnMut(i32, i32, u32, Option<Ink>)) {
         if self.cache.image_cache.len() > GLYPHS {
             self.cache = SwashCache::new();
         }
-        let rounds = if halo.is_some() { 2 } else { 1 };
-        for round in 0..rounds {
-            let back = halo.filter(|_| round == 0);
-            for glyph in &word.glyphs {
-                let spot = glyph.physical((x, y + word.base), 1.);
-                let Some(image) = self.cache.get_image(&mut self.fonts, spot.cache_key) else {
-                    continue;
-                };
-                let place = image.placement;
-                let (left, top) = (spot.x + place.left, spot.y - place.top);
-                let color = matches!(image.content, SwashContent::Color);
-                let step = if color { 4 } else { 1 };
-                let row_bytes = place.width as usize * step;
-                if row_bytes == 0 {
-                    continue;
-                }
-                for (dy, row) in image.data.chunks_exact(row_bytes).enumerate() {
-                    let py = top + dy as i32;
-                    for (dx, dot) in row.chunks_exact(step).enumerate() {
-                        let alpha = u32::from(dot[step - 1]);
-                        if alpha == 0 {
-                            continue;
-                        }
-                        let px = left + dx as i32;
-                        if let Some((edge, much)) = back {
-                            for (ox, oy) in [(0, 1), (1, 0), (-1, 0), (0, -1)] {
-                                canvas.dot(px + ox, py + oy, edge, alpha * much / 255);
-                            }
-                        } else if color {
-                            canvas.dot(px, py, [dot[2], dot[1], dot[0]], alpha);
-                        } else {
-                            canvas.dot(px, py, ink, alpha);
-                        }
+        for glyph in &word.glyphs {
+            let spot = glyph.physical((x, y + word.base), 1.);
+            let Some(image) = self.cache.get_image(&mut self.fonts, spot.cache_key) else {
+                continue;
+            };
+            let place = image.placement;
+            let (left, top) = (spot.x + place.left, spot.y - place.top);
+            let color = matches!(image.content, SwashContent::Color);
+            let step = if color { 4 } else { 1 };
+            let row_bytes = place.width as usize * step;
+            if row_bytes == 0 {
+                continue;
+            }
+            for (dy, row) in image.data.chunks_exact(row_bytes).enumerate() {
+                for (dx, bits) in row.chunks_exact(step).enumerate() {
+                    let alpha = u32::from(bits[step - 1]);
+                    if alpha != 0 {
+                        let own = color.then(|| [bits[2], bits[1], bits[0]]);
+                        dot(left + dx as i32, top + dy as i32, alpha, own);
                     }
                 }
             }
@@ -195,6 +293,7 @@ mod tests {
         line: 22.,
         bold: false,
         italic: false,
+        family: 0,
     };
 
     #[test]
@@ -220,5 +319,21 @@ mod tests {
             "the app's font has these"
         );
         assert!(text.needs_system("こんにちは"));
+    }
+
+    #[test]
+    fn a_font_keeps_its_number_and_the_window_s_own_has_none() {
+        let mut text = Text::new();
+        assert_eq!(text.family(""), 0);
+        assert!(!text.system, "the app's own font needs none of the system's");
+        let (one, even) = (text.family("No Such Font"), text.family("mono"));
+        assert_eq!((one, even, text.family("No Such Font")), (1, 2, 1));
+        // One that isn't there is written in another.
+        assert!(text.word("wide", Font { family: one, ..FONT }).w > 10.);
+        let all = text.families();
+        assert!(!all.iter().any(|name| name == "Streamerz Sans"));
+        assert!(all
+            .windows(2)
+            .all(|two| two[0].to_lowercase() <= two[1].to_lowercase() && two[0] != two[1]));
     }
 }

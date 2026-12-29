@@ -2,6 +2,7 @@
 //! own, resolves every line (names, badges, emotes) and writes it here as JSON, one object a line. This side connects
 //! to nothing. It says back only where the user put it and what they pressed, and ends with the pipe.
 mod backdrop;
+mod edit;
 mod paint;
 mod pictures;
 mod pixels;
@@ -32,6 +33,8 @@ const LEAST: (i32, i32) = (160, 80);
 const MOST: i32 = 1600;
 /// Put here by "Center" until the size of the screen is known.
 const CENTER: i32 = 65535;
+/// A hand isn't still: a press that went no further than this moved nothing.
+const SLIP: i32 = 3;
 /// How near an edge of the screen the window goes to it by itself.
 const NEAR: i32 = 10;
 /// How wide the app's form is, which a preview stays clear of, and how long one that dodged the mouse stays put.
@@ -62,10 +65,15 @@ impl Place {
 }
 
 /// What a point of the unlocked window does.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Hold {
     Button(Button),
-    Move,
+    /// The tools that change how the messages look. True: what is there is pulled sideways.
+    Tool(bool),
+    /// The edge between the names' column and the words: where the box begins and how wide it is.
+    Split(f32, f32),
+    /// Moves the window. True: a press without moving picks the part of a message that is there.
+    Move(bool),
     /// Which sides are pulled: -1 left or top, 1 right or bottom.
     Pull(i32, i32),
 }
@@ -74,6 +82,12 @@ struct Drag {
     hold: Hold,
     place: Place,
     from: (f32, f32),
+    /// It went far enough to be meant.
+    moved: bool,
+    /// The names' column was already pulled, so this isn't another change to undo.
+    split: bool,
+    /// The press closed a list of the tools.
+    closed: bool,
 }
 
 struct Chat {
@@ -82,6 +96,8 @@ struct Chat {
     #[cfg(target_os = "linux")]
     expiry: Option<std::os::fd::OwnedFd>,
     place: Place,
+    /// Where it goes back to when it was lent room for the tools.
+    rest: Option<Place>,
     /// Of the screen it is on, in points.
     bounds: (i32, i32),
     scale: f32,
@@ -107,6 +123,8 @@ struct Chat {
     last: Option<Instant>,
     until: Option<Instant>,
     drag: Option<Drag>,
+    /// The look the core has.
+    told: Value,
     #[cfg(feature = "test-support")]
     frames: u64,
 }
@@ -128,6 +146,7 @@ impl Chat {
                 w: 400,
                 h: 480,
             },
+            rest: None,
             bounds: (1920, 1080),
             scale: 1.,
             locked: true,
@@ -144,6 +163,7 @@ impl Chat {
             last: None,
             until: None,
             drag: None,
+            told: Value::Null,
             #[cfg(feature = "test-support")]
             frames: 0,
         })
@@ -159,6 +179,13 @@ impl Chat {
                 return unsafe { web.shot() };
             }
             return say(json!({"shot": self.paint.shot()}));
+        }
+        if v["style"] == true {
+            self.paint.edit.show(None);
+            self.urgent = true;
+        }
+        if v["links"].is_object() {
+            self.paint.links(&v["links"]);
         }
         if let Some(files) = v.get("files") {
             self.paint.files(files);
@@ -180,7 +207,11 @@ impl Chat {
                 w: number("width", had.w),
                 h: number("height", had.h),
             };
-            self.drag = None;
+            self.rest = None;
+            // Its own answer to a change made in the window doesn't take the tool from the hand.
+            if !matches!(&self.drag, Some(drag) if matches!(drag.hold, Hold::Tool(_) | Hold::Split(..))) {
+                self.drag = None;
+            }
             if (self.editing, self.aside) != (editing, aside) {
                 // The one the form is about is on the left, the others on the right.
                 (self.editing, self.aside, self.side) = (editing, aside, (aside, Some(Instant::now())));
@@ -193,7 +224,8 @@ impl Chat {
                 // Lines of a preview show without anyone writing.
                 v["settings"]["locked"] = false.into();
             }
-            self.paint.configure(&v);
+            self.paint.told(&mut v);
+            self.told = self.paint.looks();
             self.page = v["page"].take();
             if self.page.is_object() {
                 self.page["locked"] = self.locked.into();
@@ -243,6 +275,16 @@ impl Chat {
     fn frame(&mut self) -> Frame {
         (self.dirty, self.urgent) = (false, false);
         self.place.fit(self.bounds);
+        if self.paint.edit.open && !self.editing {
+            if self.rest.is_none() {
+                self.rest = Some(self.place);
+            }
+            self.place.w = self.place.w.max(edit::LEAST.0);
+            self.place.h = self.place.h.max(edit::LEAST.1);
+            self.place.fit(self.bounds);
+        } else if let Some(rest) = self.rest.take() {
+            self.place = rest;
+        }
         if self.editing {
             // Beside a form in the middle of the screen. Where the form really is no system tells every program, so
             // it also goes to the other side when the mouse comes to it.
@@ -304,6 +346,9 @@ impl Chat {
         if let Some(button) = self.paint.button(x, y) {
             return Hold::Button(button);
         }
+        if self.paint.tools_have((x, y)) {
+            return Hold::Tool(self.paint.slides((x, y)));
+        }
         let (w, h) = (self.place.w, self.place.h);
         let side = |at: i32, long: i32, near: i32| i32::from(at >= long - near) - i32::from(at < near);
         let (mut left, mut top) = (side(x, w, 7), side(y, h, 5));
@@ -314,7 +359,10 @@ impl Chat {
         if left != 0 || top != 0 {
             return Hold::Pull(left, top);
         }
-        Hold::Move
+        if let Some((left, wide)) = self.paint.splits((x, y)) {
+            return Hold::Split(left, wide);
+        }
+        Hold::Move(self.paint.picks((x, y)))
     }
 
     /// The pointer at `at` in the window, and at `on` anywhere that doesn't move with it. `press`: the button went
@@ -335,40 +383,119 @@ impl Chat {
         }
         match press {
             Some(true) => {
+                let hold = self.hold(at.0, at.1);
+                let mut closed = false;
+                if matches!(hold, Hold::Tool(_)) {
+                    self.paint.press(at);
+                } else if self.paint.edit.close() {
+                    closed = true;
+                    self.paint.redraw();
+                }
                 self.drag = Some(Drag {
-                    hold: self.hold(at.0, at.1),
+                    hold,
                     place: self.place,
                     from: on,
+                    moved: false,
+                    split: false,
+                    closed,
                 });
+                (self.dirty, self.urgent) = (true, true);
             }
             Some(false) => {
                 let Some(drag) = self.drag.take() else { return };
-                if let Hold::Button(button) = drag.hold {
+                match drag.hold {
                     // Let go of somewhere else, it wasn't meant.
-                    if self.paint.button(at.0, at.1) == Some(button) {
-                        say(match button {
-                            Button::Lock => json!({"lock": true}),
-                            Button::Hide => json!({"hide": true}),
-                        });
+                    Hold::Button(button) if self.paint.button(at.0, at.1) == Some(button) => match button {
+                        Button::Lock => say(json!({"lock": true})),
+                        Button::Hide => say(json!({"hide": true})),
+                        Button::Look => {
+                            if self.paint.edit.open {
+                                self.paint.edit.hide();
+                            } else {
+                                self.paint.edit.show(None);
+                            }
+                            self.paint.redraw_bar();
+                        }
+                    },
+                    Hold::Button(_) => {}
+                    Hold::Tool(_) => {
+                        self.paint.edit.release();
+                        self.tell_look();
                     }
-                } else if drag.place != self.place {
-                    let p = self.place;
-                    say(json!({"move": {"x": p.x, "y": p.y, "width": p.w, "height": p.h}}));
+                    Hold::Split(..) => self.tell_look(),
+                    Hold::Move(_) if !drag.moved => {
+                        self.paint.pick(at, drag.closed);
+                        self.paint.redraw_bar();
+                    }
+                    hold if drag.place != self.place => {
+                        let mut p = self.place;
+                        if let Some(rest) = &mut self.rest {
+                            // Lent room isn't its own, unless it was pulled to that.
+                            if !matches!(hold, Hold::Pull(..)) {
+                                (p.w, p.h) = (rest.w, rest.h);
+                            }
+                            *rest = p;
+                        }
+                        say(json!({"move": {"x": p.x, "y": p.y, "width": p.w, "height": p.h}}));
+                    }
+                    _ => {}
                 }
+                (self.dirty, self.urgent) = (true, true);
             }
             None => {
-                if let Some(drag) = self.drag.as_ref().filter(|drag| !matches!(drag.hold, Hold::Button(_))) {
-                    let by = ((on.0 - drag.from.0).round() as i32, (on.1 - drag.from.1).round() as i32);
-                    let place = dragged(drag.place, drag.hold, by, self.bounds);
-                    if place != self.place {
-                        self.place = place;
-                        (self.dirty, self.urgent) = (true, true);
-                    }
-                } else {
+                let Some(drag) = &mut self.drag else {
                     let over = self.paint.button(at.0, at.1);
                     self.hover(over);
+                    if self.paint.point(Some(at)) {
+                        (self.dirty, self.urgent) = (true, true);
+                    }
+                    return;
+                };
+                let by = ((on.0 - drag.from.0).round() as i32, (on.1 - drag.from.1).round() as i32);
+                drag.moved |= by.0.abs().max(by.1.abs()) > SLIP;
+                let changed = match drag.hold {
+                    Hold::Button(_) => false,
+                    Hold::Tool(_) => self.paint.pull(at),
+                    // A press that only trembled changes nothing.
+                    Hold::Split(..) if !drag.moved => false,
+                    Hold::Split(left, wide) => {
+                        let first = !std::mem::replace(&mut drag.split, true);
+                        self.paint.split(at, (left, wide), first);
+                        true
+                    }
+                    Hold::Move(_) if !drag.moved => false,
+                    hold => {
+                        let place = dragged(drag.place, hold, by, self.bounds);
+                        std::mem::replace(&mut self.place, place) != place
+                    }
+                };
+                if changed {
+                    (self.dirty, self.urgent) = (true, true);
                 }
             }
+        }
+    }
+    /// The wheel turned over the window: up is -1.
+    fn wheel(&mut self, at: (i32, i32), by: i32) {
+        if !self.locked && !self.editing && self.paint.wheel(at, by) {
+            (self.dirty, self.urgent) = (true, true);
+            self.tell_look();
+        }
+    }
+    /// The look was changed here: the core keeps it.
+    fn tell_look(&mut self) {
+        let looks = self.paint.looks();
+        if looks != self.told {
+            self.paint.edit.turn += 1;
+            say(json!({"look": looks, "turn": self.paint.edit.turn}));
+            self.told = looks;
+        }
+    }
+    /// The pointer left.
+    fn left(&mut self) {
+        self.hover(None);
+        if self.paint.point(None) {
+            (self.dirty, self.urgent) = (true, true);
         }
     }
     fn hover(&mut self, over: Option<Button>) {

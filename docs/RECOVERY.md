@@ -133,7 +133,8 @@ happens twice?
 | Floating chat | the screen goes away or gets smaller | fit on the available screen. Keep the saved choice so it can return. On X11 switch to shaped rows while the compositor is down |
 | | another window that is always on top covers it | it goes back above when the system says so (X11, Windows). Wayland's overlay layer is above anyway |
 | | the computer sleeps or the clock changes | expire old lines by wall time on wake. On Linux the expiry alarm includes time asleep. Windows sends a power event |
-| | a picture is late, missing, damaged or too large | draw the emote name immediately. Refresh visible rows when Chat's shared cache has the picture |
+| | a picture is late, missing, damaged or too large | keep its place, as wide as the picture will be, and draw it when Chat's shared cache has it. Its name takes the place once Chat gave the picture up |
+| | the renderer ends while its look is being changed | every change is saved when the button is let go, so it opens again with all of them. Only the undo steps are lost |
 | The window | it crashes | opens again by itself, twice a minute at most; everything else keeps running |
 | | on Windows, the graphics driver restarts while nothing is drawn | noticed within a second, and every window is drawn again with the new one |
 | Streamerz | it crashes, or a driver or library faults inside it | starts itself again at once and says so, hidden if its window was; after 3 crashes in 10 minutes it stays closed |
