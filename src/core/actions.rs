@@ -1180,6 +1180,9 @@ fn form_fields(config: &crate::Config, fields: &[F], item: &Obj) -> Vec<Value> {
             let (label, placeholder) = label_hint(shown(label));
             let mut value = json!({"key": key, "label": label, "widget": widget, "holds": widget.about(),
                 "value": edits::shown(widget, item.get(*key))});
+            if matches!(widget, W::Bool) && edits::follows(item.get(*key)) {
+                value["widget"] = json!({"kind": "text"});
+            }
             if let Some(placeholder) = placeholder {
                 // A box of check boxes has no empty box to show what blank means: it goes in the tip.
                 if matches!(widget, W::Checks(_)) {

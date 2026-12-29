@@ -32,11 +32,11 @@ Gives what was said in chat, on every platform or the ones you pick, since the s
 - `chatLog`: the messages in the order they came, as `name: message`.
 - `chatCount`: how many messages.
 - `chatViewerCount`: how many viewers.
-- `chatViewers`: the viewers as a list for For Each, each with `viewer` (the number), `user`, `userName`, `userId`, `userType` and `said`.
+- `chatViewers`: the viewers as a list for For Each, each with `viewer` (the number), `user`, `userName`, `userId`, `userType`, `msgId` (their newest message, to reply to) and `said`.
 
 ### Notes
 
-- Whispers are never read.
+- Whispers are never read, nor is a message that a moderator deleted.
 - When Ask AI gets no answer, the messages are new again for the next time.
 
 ## Ask AI
@@ -45,9 +45,9 @@ Gives what was said in chat, on every platform or the ones you pick, since the s
 - Code: 99341
 - Type: AskAi
 - Category: Core/AI
-- Needs: an AI agent that can work with no tools (see [Ask AI](../../ASK-AI.md#in-your-actions)), installed and signed in
+- Needs: an [AI service](../../ASK-AI.md#ai-services) set up, or an AI agent that can work with no tools (see [Ask AI](../../ASK-AI.md#in-your-actions)), installed and signed in
 
-Asks the AI agent on this computer one question and puts the answer in variables: a text, yes or no, a number, several values, or a list for For Each. The agent has no tools and can change nothing. It uses your own account with it, so each question counts towards its limits.
+Asks an AI service or the AI agent on this computer one question and puts the answer in variables: a text, yes or no, a number, several values, or a list for For Each. The agent has no tools and can change nothing. It uses your own account with it, so each question counts towards its limits.
 
 ### Fields
 
@@ -61,8 +61,8 @@ Asks the AI agent on this computer one question and puts the answer in variables
 | Highest number | `most` | Numbers in the answer are never over it. |
 | Longest text | `maxLength` | In characters. Up to 500 a text is one line that can't be a command, fit for chat. Empty: 400. |
 | Answer goes in | `variableName` | The name of the variable. Empty: `aiAnswer`. |
-| Agent | `agent` | One of the agents on this computer that can work with no tools. Empty: the one Ask AI uses. |
-| Model | `model` | Empty: the agent's quick one, which is enough for most questions. |
+| Agent | `agent` | An AI service (`service:<id>`, or its name), or one of the agents on this computer that can work with no tools. Empty: the default AI service, else the agent Ask AI uses. |
+| Model | `model` | Empty: the one set in the service, or the agent's quick one, which is enough for most questions. |
 | Wait at most | `timeout` | In seconds, 5 to 600. Empty: a minute. |
 | Stop the action when there is no answer | `stopWithout` | On (the default): the steps after it don't run. |
 

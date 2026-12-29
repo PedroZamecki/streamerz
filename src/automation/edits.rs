@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 
 pub fn shown(widget: &W, value: Option<&Value>) -> Value {
     match widget {
+        // A switch may follow a setting of its group ("%group.questions%").
+        W::Bool if follows(value) => text(value).into(),
         W::Bool => Value::Bool(value.and_then(Value::as_bool).unwrap_or(false)),
         W::Bit(bit) => Value::Bool(value.and_then(Value::as_u64).unwrap_or(0) & bit != 0),
         W::Pick(_) => value.cloned().unwrap_or(json!(0)),
@@ -39,6 +41,11 @@ pub fn shown(widget: &W, value: Option<&Value>) -> Value {
         W::Checks(_) => value.filter(|v| v.is_array()).cloned().unwrap_or_else(|| json!([])),
         _ => text(value).replace("\r\n", "\n").into(),
     }
+}
+
+/// Whether a switch holds a variable and not on or off.
+pub fn follows(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_str).is_some_and(|text| text.contains('%'))
 }
 
 fn text(value: Option<&Value>) -> String {
@@ -95,7 +102,12 @@ pub fn apply(fields: &[F], original: &Obj, changes: &[Value]) -> Result<Obj, Str
         let invalid = || crate::i18n::trf("forms.invalid_value", &[("label", field_label(label))]);
         let input = || value.as_str().ok_or_else(invalid);
         let parsed = match widget {
-            W::Bool => value.as_bool().ok_or_else(invalid)?.into(),
+            W::Bool => match value.as_str().map(str::trim) {
+                Some(typed) if typed.contains('%') => typed.into(),
+                Some("true" | "True") => true.into(),
+                Some("" | "false" | "False") => false.into(),
+                _ => value.as_bool().ok_or_else(invalid)?.into(),
+            },
             W::Bit(bit) => {
                 let enabled = value.as_bool().ok_or_else(invalid)?;
                 let flags = draft.get(*key).and_then(Value::as_u64).unwrap_or(0) & !bit;

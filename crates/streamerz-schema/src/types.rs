@@ -1142,6 +1142,7 @@ pub const TRIGGERS: &[(u32, &str)] = &[
     (99302, "SoundDeviceChanged"),
     (99320, "SpeechStarted"),
     (99321, "SpeechEnded"),
+    (99343, "ChatGathered"),
     (99700, "CrossPlatformModerationApplied"),
     (99701, "CrossPlatformLinkedUserBanned"),
     (99702, "CrossPlatformLinkedUserTimedOut"),

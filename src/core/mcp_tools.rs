@@ -183,6 +183,7 @@ const EXTERNAL: &[&str] = &[
 ];
 
 const MIXED: &[&str] = &[
+    "ai_services",
     "floating_chat",
     "chat",
     "sounds",
@@ -264,7 +265,7 @@ pub fn category(name: &str) -> &'static str {
     }
     if matches!(
         name,
-        "ai_context" | "catalog" | "agents" | "agent_setup" | "ask_streamer"
+        "ai_context" | "ai_services" | "catalog" | "agents" | "agent_setup" | "ask_streamer"
     ) {
         return "assistant";
     }
@@ -316,6 +317,7 @@ pub fn classify(name: &str, args: &Value) -> Class {
         "floating_chat" if matches!(op(args), "" | "read" | "list" | "options" | "fonts" | "shot") => {
             return Class::Allow
         }
+        "ai_services" if matches!(op(args), "" | "list" | "models") => return Class::Allow,
         // Its own look and made-up messages in that window alone: seen at once, and taken back with undo.
         "floating_chat"
             if matches!(

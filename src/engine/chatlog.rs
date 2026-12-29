@@ -362,6 +362,14 @@ fn sent_from_here(platform: &str, text: &str) -> bool {
     })
 }
 
+/// The same, only looked at: its copy is still to be told.
+pub(super) fn is_ours(platform: &str, text: &str) -> bool {
+    SENT_HERE.with_borrow(|sent| {
+        let mut sent = sent.iter();
+        sent.any(|(on, said, at)| *on == platform && said == text.trim() && at.elapsed() < SENT_FOR)
+    })
+}
+
 /// A live message, shared by the chat log and the overlay feed.
 fn live_line(c: &Chat) -> Line {
     let was_action = c.args.get("isAction").and_then(Value::as_bool).unwrap_or(false);
@@ -1998,6 +2006,7 @@ impl Engine {
     }
 
     fn remove_chat_lines(&self, platform: &str, msg_id: &str, user_id: &str, clear: bool) {
+        self.unheard_chat(platform, msg_id, user_id, clear);
         self.emit(
             "Chat",
             "Removed",

@@ -188,6 +188,7 @@ pub(crate) const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("guide", "Streamerz's guides: with no name, their list (README, CHAT, docs/CHAT, plugins, commands, integrations, reference/README...); with one, its text.", r#"{"name": {"type": "string"}}"#, &[]),
     ("run_scenario", "Test actions with no running app: a scenario (actions, optional config with commands or globals, steps that fire triggers, send chat or run actions, and what must come of it: chat sent, log lines, globals) runs on a fresh engine here, nothing sent anywhere. Returns what failed. Format: guide scenarios, or tests/scenarios in the repo.", r#"{"scenario": {"type": "object", "description": "{name, actions: [...], config: {...}, steps: [{fire: 101, args: {...}, ran: 1}, {chat: {platform, user, text, role}}, {run: \"name\", args: {...}}, {wait: ms}], expect: {chat: [...], log: [...], notLog: [...], globals: {...}}}"}}"#, &["scenario"]),
     ("agents", "The AI agents installed on this computer (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity, Cursor...): id, name, whether Streamerz's MCP server is in its config (ready, added, outdated), its config file and whether it has a terminal command.", "{}", &[]),
+    ("ai_services", "The AI services the Ask AI step can use, asked with the streamer's own key (Anthropic, OpenAI, Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI, any OpenAI compatible one) or running on this computer (Ollama, LM Studio). list (the default) says each one's model, limits, state and what it used today and this month, and the providers there are; models what one has; new and set take settings; test reads its models and asks one short question; delete. hour is the most questions an hour and day the most tokens a day (0: no limit), priceIn and priceOut US$ per million tokens, usual makes it the one asked when a step names no agent. In a step, agent takes the agent value of the list (service:<id>). A key is never read or set here: the streamer types it in AI & MCP, AI Services. Changing provider or url drops the key.", r#"{"op":{"type":"string","enum":["list","models","new","set","test","delete"]},"service":{"type":"string","description":"Its id or name"},"settings":{"type":"object","properties":{"provider":{"type":"string"},"url":{"type":"string"},"model":{"type":"string","description":"Empty: the newest small one"},"name":{"type":"string"},"enabled":{"type":"boolean"},"usual":{"type":"boolean"},"hour":{"type":"integer","minimum":0},"day":{"type":"integer","minimum":0},"priceIn":{"type":"number","minimum":0},"priceOut":{"type":"number","minimum":0}}}}"#, &[]),
     ("agent_setup", "Add Streamerz's MCP server to an installed agent's config (or remove it with on: false), as the MCP page does, and its setup guide (a skill telling it how to use these tools safely) where the agent reads one. Ask the user first: it changes another program's files. Everything else in the file is kept. installGuide (default false) adds or updates the guide; removing takes out only a guide Streamerz wrote. Returns every file touched: path, op (create, update, unchanged, remove) and what (mcp or guide).", r#"{"agent": {"type": "string", "description": "Its id, from agents"}, "on": {"type": "boolean", "description": "Default true"}, "installGuide": {"type": "boolean", "description": "Default false"}}"#, &["agent"]),
     ("request", "Any Streamer.bot WebSocket request, as JSON (e.g. {\"request\": \"GetGlobals\"}).", r#"{"json": {"type": "object"}}"#, &["json"]),
 ];
@@ -932,6 +933,11 @@ impl Client {
                     })
                     .collect();
                 Ok(json!({ "found": found }))
+            }
+            "ai_services" => {
+                let mut request = a.clone();
+                request["request"] = "StreamerzAiServices".into();
+                self.ask(request).await
             }
             "agents" => {
                 let list: Vec<Value> = crate::agents::found(&crate::agents::Places::here(), &server())
@@ -2106,6 +2112,7 @@ mod tests {
         for (words, wanted) in [
             ("send a message to chat", "chat"),
             ("style the floating window", "floating_chat"),
+            ("connect an AI service", "ai_services"),
             ("play a sound", "sound_play"),
             ("overlay picture", "overlay_shot"),
             ("export an action", "export_actions"),

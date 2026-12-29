@@ -428,3 +428,201 @@ fn nice_or_naughty_gives_and_takes_points_and_says_so() {
         assert_eq!(b.points("ana"), json!(7));
     });
 }
+
+/// An action on Chat Gathered that notes what it got.
+fn gathering(trigger: Value) -> Bench {
+    let b = Bench::new(json!([{"type": 123, "variableName": "ran", "value": "%chatLog%"}]));
+    let mut on = json!({"type": 99343, "id": "g", "enabled": true});
+    on.as_object_mut().unwrap().extend(trigger.as_object().unwrap().clone());
+    b.e.change(|c| c.actions.actions[0].triggers = vec![on.as_object().unwrap().clone()]);
+    b.e.recent_chat_sync();
+    b
+}
+
+fn held(b: &Bench) -> usize {
+    b.e.st
+        .borrow()
+        .recent_chat
+        .gathers
+        .iter()
+        .map(|gather| gather.held.len())
+        .sum()
+}
+
+/// The runs so far, by what they were given.
+fn runs(b: &Bench) -> Vec<Obj> {
+    let history = b.e.history();
+    let mut runs: Vec<Obj> = history.iter().map(|run| run.args.read()).collect();
+    runs.sort_by_key(|args| args["chatText"].as_str().unwrap_or_default().to_owned());
+    runs
+}
+
+async fn later(ms: u64) {
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
+#[test]
+fn what_fits_is_gathered_and_goes_at_once() {
+    test(async {
+        let b = gathering(json!({"words": ["!ask"], "questions": true, "wait": 0.1, "most": 3}));
+        b.says("ana", "nice stream");
+        assert_eq!(held(&b), 0);
+        assert!(
+            b.e.st.borrow().recent_chat.gathers[0].idle(),
+            "nothing waits for nothing"
+        );
+        b.says("ana", "what game is this?");
+        b.says("bo", "!ask how old is it");
+        b.says("bo", "!points?");
+        assert_eq!(held(&b), 2);
+        later(180).await;
+        let got = runs(&b);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["chatLog"], "ana: what game is this?\nbo: !ask how old is it");
+        assert_eq!(got[0]["triggerName"], "Chat Gathered");
+        let viewers: Vec<Value> = serde_json::from_str(got[0]["chatViewers"].as_str().unwrap()).unwrap();
+        assert!(viewers
+            .iter()
+            .all(|viewer| viewer["msgId"].as_str().is_some_and(|id| !id.is_empty())));
+        // Enough of them don't wait.
+        for name in ["c", "d", "e"] {
+            b.says(name, "why?");
+        }
+        later(40).await;
+        assert_eq!(runs(&b).len(), 2);
+    });
+}
+
+#[test]
+fn it_rests_between_runs_and_leaves_a_viewer_alone() {
+    test(async {
+        let b = gathering(json!({"wait": 0.02, "most": 2, "pause": 0.3, "viewerPause": 0.2}));
+        b.says("ana", "one");
+        later(60).await;
+        assert_eq!(runs(&b).len(), 1);
+        b.says("ana", "two");
+        assert_eq!(held(&b), 0, "just answered");
+        for text in ["old", "newer", "newest"] {
+            b.says("bo", text);
+        }
+        later(60).await;
+        assert_eq!(runs(&b).len(), 1, "it rests");
+        later(300).await;
+        let got = runs(&b);
+        assert_eq!(got.len(), 2);
+        assert!(
+            got.iter().any(|args| args["chatLog"] == "bo: newer\nbo: newest"),
+            "{got:?}"
+        );
+        b.says("ana", "three");
+        assert_eq!(held(&b), 1);
+    });
+}
+
+#[test]
+fn what_a_moderator_removed_is_never_read() {
+    test(async {
+        let b = gathering(json!({"wait": 0.05}));
+        b.e.change(|c| c.actions.actions[0].sub_actions = serde_json::from_value(json!([{"type": 99340}])).unwrap());
+        b.e.recent_chat_sync();
+        b.says("ana", "something bad");
+        let id = b.e.st.borrow().recent_chat.said[0].msg_id.clone();
+        b.e.chat_remove("twitch", &id, "");
+        assert!(b.e.st.borrow().recent_chat.said.is_empty() && held(&b) == 0);
+        later(90).await;
+        assert!(runs(&b).is_empty());
+    });
+}
+
+#[test]
+fn a_group_setting_changes_what_is_gathered() {
+    test(async {
+        let b = gathering(json!({"words": "%group.words%", "questions": "%group.questions%", "wait": "%group.wait%"}));
+        let set = |words: &str, questions: bool| {
+            b.e.change(|c| {
+                c.actions.actions[0].group = "Answers".into();
+                let values = json!({"words": words, "questions": questions, "wait": 60});
+                c.action_group_variables.insert("Answers".into(), values);
+            });
+            b.e.recent_chat_sync();
+        };
+        set("robot\nhelper", false);
+        b.says("ana", "hey ROBOT, hi");
+        b.says("ana", "robots are fun?");
+        assert_eq!(held(&b), 1);
+        // Another change that isn't about it keeps what is held.
+        b.e.change(|c| c.window.chat_links = !c.window.chat_links);
+        b.e.recent_chat_sync();
+        assert_eq!(held(&b), 1);
+        set("robot", true);
+        b.says("ana", "robots are fun?");
+        assert_eq!(held(&b), 1);
+        b.e.change(|c| c.actions.actions[0].enabled = false);
+        b.e.recent_chat_sync();
+        assert!(b.e.st.borrow().recent_chat.gathers.is_empty());
+    });
+}
+
+/// The streamer's own account may be the one an action answers with.
+#[test]
+fn an_own_answer_is_not_answered() {
+    test(async {
+        let b = gathering(json!({"streamer": true, "wait": 60}));
+        crate::engine::chatlog::sending("twitch", "I am the answer");
+        for text in ["I am the answer", "I said this"] {
+            b.e.inject_chat("twitch", "me", "", "broadcaster", text, &json!({}))
+                .unwrap();
+        }
+        assert_eq!(held(&b), 1);
+    });
+}
+
+/// The ready-made one, whole: called by name it answers each as a reply, once, and nobody else.
+#[test]
+fn the_ai_answers_chat_in_one_question() {
+    test(async {
+        let b = Bench::new(json!([]));
+        b.e.dev_mode();
+        b.e.change(|c| crate::templates::answers::made().add_to(c).unwrap());
+        let set = |key: &str, value: Value| {
+            b.e.change(|c| {
+                let group = crate::templates::answers::GROUP;
+                let mut values = crate::groups::values(c, group);
+                values.insert(key.into(), value);
+                crate::groups::set_values(c, group, values).unwrap();
+            });
+            b.e.recent_chat_sync();
+        };
+        set("wait", json!(0));
+        set("pause", json!(0));
+        set("most", json!(1));
+        set("about", json!("The stream starts at eight."));
+        b.says("ana", "hello all");
+        b.says("nightbot", "!ask me");
+        assert!(b.asked.borrow().is_empty());
+        b.answers.borrow_mut().push_back(Ok(
+            r#"[{"viewer":1,"answer":"At eight!"},{"viewer":3,"answer":"nobody"}]"#,
+        ));
+        b.says("tom", "!ask when do you start");
+        later(80).await;
+        let said = b.e.dev_take().unwrap_or_default();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["text"], "At eight!");
+        assert!(said[0]["replyTo"].as_str().is_some_and(|id| !id.is_empty()), "{said:?}");
+        let prompt = b.asked.borrow()[0].1.clone();
+        assert!(
+            prompt.contains("starts at eight") && prompt.contains("when do you start"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("tom") && !prompt.contains("%group"), "{prompt}");
+        // Tried out: nothing is said.
+        set("live", json!(false));
+        b.answers
+            .borrow_mut()
+            .push_back(Ok(r#"[{"viewer":1,"answer":"Soon"}]"#));
+        b.says("bo", "!ask when");
+        later(80).await;
+        assert_eq!(b.asked.borrow().len(), 2);
+        assert!(b.e.dev_take().unwrap_or_default().is_empty());
+    });
+}

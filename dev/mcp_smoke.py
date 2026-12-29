@@ -77,6 +77,12 @@ def check_core(call, active_config):
     assert 'cat' in [look['id'] for look in call('obs_face', op='gallery')['looks']]
     call('obs_face', op='list', expected_error='Connect to OBS on this computer first')
     call('floating_chat', op='list')
+    made = call('ai_services', op='new', settings={'provider': 'other', 'url': 'http://127.0.0.1:9/v1', 'model': 'm', 'hour': 5})
+    assert made['service']['usual'] is True and made['service']['hour'] == 5, made
+    call('ai_services', expected_error='typed by a person', op='set', service=made['service']['id'], settings={'key': 'made-up'})
+    call('ai_services', expected_error='https', op='set', service=made['service']['id'], settings={'url': 'http://example.com/v1'})
+    call('ai_services', op='delete', service=made['service']['id'])
+    assert call('ai_services')['services'] == []
     call('obs_layout', expected_error='OBS is not connected')
     call('obs_stage_shot', expected_error='OBS is not connected', pattern='dark', outline=True)
     call('obs_outputs_control', expected_error='OBS is not connected', op='stop', outputs=['mcp-missing'])

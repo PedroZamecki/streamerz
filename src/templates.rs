@@ -2,6 +2,7 @@
 //! commands and timers, so they can be edited, exported and imported like any other. Nothing is added
 //! until one is picked. One action per platform where the platforms differ (each sends its own way).
 
+pub mod answers;
 mod automation;
 pub mod clock;
 pub mod nice;
@@ -80,6 +81,7 @@ impl Template {
             "Song requests (Spotify)" => "automation.recipe_songs",
             "Read chat aloud" => "automation.recipe_tts",
             "Nice or naughty (AI)" => "automation.recipe_nice",
+            "AI answers chat" => "automation.recipe_answers",
             "Welcome first chatters" => "automation.recipe_welcome",
             "Thank follows" => "automation.recipe_follows",
             "Thank subscriptions" => "automation.recipe_subscriptions",
@@ -260,6 +262,11 @@ pub const TEMPLATES: &[Template] = &[
         name: "Read chat aloud",
         about: "automation.recipe_tts_about",
         make: speech::made,
+    },
+    Template {
+        name: answers::GROUP,
+        about: "automation.recipe_answers_about",
+        make: answers::made,
     },
     Template {
         name: "Nice or naughty (AI)",

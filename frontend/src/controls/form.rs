@@ -38,12 +38,24 @@ impl SelectItem for ChoiceItem {
 
     fn display_title(&self) -> Option<AnyElement> {
         let brand = self.brand.as_deref()?;
+        // "icon:<name>" for one without a logo, so the names of a list stay in line.
+        let picture = match brand.strip_prefix("icon:") {
+            Some(icon) => gpui_kit::component::Icon::empty()
+                .path(format!("icons/{icon}.svg"))
+                .size_4()
+                .flex_shrink_0()
+                .into_any_element(),
+            None => img(format!("brands/{brand}.svg"))
+                .size_4()
+                .flex_shrink_0()
+                .into_any_element(),
+        };
         Some(
             div()
                 .flex()
                 .items_center()
                 .gap(px(SPACE_XS))
-                .child(img(format!("brands/{brand}.svg")).size_4().flex_shrink_0())
+                .child(picture)
                 .child(self.title())
                 .into_any_element(),
         )

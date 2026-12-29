@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::core::ai_runtime::Adapter;
+use crate::core::ai_service;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -61,18 +62,19 @@ pub fn list(config: &crate::Config, key: &str) {
     }
 }
 
-/// The agents on this computer that can answer, as id and name.
+/// The services set up and the agents on this computer that can answer, as id and name.
 pub fn agents(config: &crate::Config) -> Vec<(String, String)> {
-    choices_in(config)
-        .into_iter()
-        .filter(answers)
-        .map(|choice| (choice.id, choice.name))
+    let services = ai_service::agents(config).into_iter();
+    let installed = choices_in(config).into_iter().filter(answers);
+    services
+        .chain(installed.map(|choice| (choice.id, choice.name)))
         .collect()
 }
 
 /// Their models, as id and name.
 fn models(config: &crate::Config) -> Vec<(String, String)> {
-    choices_in(config)
+    let installed = choices_in(config);
+    let installed = installed
         .iter()
         .filter(|choice| answers(choice))
         .filter_map(|choice| Some((&choice.name, choice.agent.as_ref()?)))
@@ -83,8 +85,8 @@ fn models(config: &crate::Config) -> Vec<(String, String)> {
                 let title = model["name"].as_str().unwrap_or(&id).to_owned();
                 Some((id, format!("{name}: {title}")))
             })
-        })
-        .collect()
+        });
+    ai_service::models(config).into_iter().chain(installed).collect()
 }
 
 /// The agent asked, by what was typed.
@@ -156,19 +158,34 @@ fn trouble(id: &str, name: &str, said: &str, limit: Option<Option<u64>>) -> Stri
         _ => trf("ai.once.failed", &[("agent", name), ("said", &short)]),
     };
     if matches!(why, recovery::Why::Limit | recovery::Why::Person) {
-        RESTING.with_borrow_mut(|all| {
-            let times = all.get(id).map_or(0, |rest| rest.times);
-            let wait = REST.saturating_mul(1 << times.min(8)).min(REST_MOST);
-            let until = until.map_or(now + wait, |at| at * 1000).max(now);
-            let rest = Rest {
-                until,
-                times: times + 1,
-                said: message.clone(),
-            };
-            all.insert(id.to_owned(), rest);
-        });
+        rest(id, until.map(|at| at * 1000), &message);
     }
     message
+}
+
+/// Leaves it alone until then (ms), or for a while that grows.
+fn rest(id: &str, until: Option<u64>, said: &str) {
+    let now = crate::fmt::now_ms();
+    RESTING.with_borrow_mut(|all| {
+        let times = all.get(id).map_or(0, |rest| rest.times);
+        let wait = REST.saturating_mul(1 << times.min(8)).min(REST_MOST);
+        let rest = Rest {
+            until: until.unwrap_or(now + wait).max(now),
+            times: times + 1,
+            said: said.to_owned(),
+        };
+        all.insert(id.to_owned(), rest);
+    });
+}
+
+/// It answers again, or was set up anew.
+pub fn rested(id: &str) {
+    RESTING.with_borrow_mut(|all| all.remove(id));
+}
+
+/// Why it is being left alone, if it is.
+pub fn resting_now(id: &str) -> Option<String> {
+    resting(id, crate::fmt::now_ms())
 }
 
 /// What one turn said.
@@ -195,16 +212,68 @@ impl Drop for Place {
     }
 }
 
+/// The service meant, if one is. With no agent named and none here, the first there is.
+fn service(config: &crate::Config, wanted: &str) -> Result<Option<(String, ai_service::Service)>, String> {
+    if let Some(found) = ai_service::named(config, wanted) {
+        return Ok(Some(found));
+    }
+    // One that is off or gone: never another in its place.
+    if wanted.trim().starts_with(ai_service::PREFIX) {
+        return Err(tr("ai.service.gone").into());
+    }
+    if !wanted.trim().is_empty() || config.ai_services.is_empty() || choices_in(config).iter().any(answers) {
+        return Ok(None);
+    }
+    let first = config.ai_services.iter().find(|(_, service)| service.enabled);
+    Ok(first.map(|(id, service)| (id.clone(), service.clone())))
+}
+
+async fn ask_service(id: &str, service: &ai_service::Service, question: Question) -> Result<String, String> {
+    let resting_id = format!("{}{id}", ai_service::PREFIX);
+    if let Some(said) = resting(&resting_id, crate::fmt::now_ms()).filter(|_| !question.now) {
+        return Err(said);
+    }
+    let _place = Place::take().ok_or_else(|| tr("ai.once.busy").to_owned())?;
+    let turns = TURNS.with(|(turns, _)| turns.clone());
+    let _turn = turns.acquire().await.map_err(|e| e.to_string())?;
+    let answer = ai_service::ask(
+        id,
+        service,
+        &question.model,
+        &question.system,
+        &question.prompt,
+        question.limit,
+    );
+    match answer.await {
+        Ok(text) => {
+            rested(&resting_id);
+            Ok(text)
+        }
+        Err(trouble) => {
+            if let Some(until) = trouble.rest {
+                rest(&resting_id, until, &trouble.said);
+            }
+            Err(trouble.said)
+        }
+    }
+}
+
 /// Asks and waits for the whole answer, or says in plain words what went wrong.
 pub async fn ask(engine: &Rc<Engine>, question: Question) -> Result<String, String> {
     if let Some(answer) = crate::scenario::fakes::agent(&question.prompt, &question.model) {
         return answer;
     }
+    #[cfg(test)]
+    let pretend = FACTORY.with_borrow(Clone::clone).and_then(|make| make(&question.agent));
+    #[cfg(not(test))]
+    let pretend: Option<(String, Rc<dyn Backend>)> = None;
+    if pretend.is_none() {
+        let service = service(&engine.config(), &question.agent)?;
+        if let Some((id, service)) = service {
+            return ask_service(&id, &service, question).await;
+        }
+    }
     let (id, name, backend, model, effort) = {
-        #[cfg(test)]
-        let pretend = FACTORY.with_borrow(Clone::clone).and_then(|make| make(&question.agent));
-        #[cfg(not(test))]
-        let pretend: Option<(String, Rc<dyn Backend>)> = None;
         match pretend {
             Some((name, backend)) => (question.agent.clone(), name, backend, String::new(), String::new()),
             None => {

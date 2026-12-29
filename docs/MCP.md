@@ -254,6 +254,9 @@ form on the current sections page, allowing offline layout checks without connec
 - `recipes`: ready-made jobs with their steps (a whole look, alerts, a chat box, a command, song requests, a
   check before going live...). Without arguments it lists them; with `id` it gives one with its steps.
   When one matches the request, follow it. See [ASK-AI.md](ASK-AI.md).
+- `ai_services`: the AI services that the Ask AI step can ask, with the streamer's own key or on this computer: list them with
+  their limits and what they used, add, change, test or delete one. A key is never read or set here: the streamer types it
+  in **AI & MCP**, **AI Services**.
 - `ai_context`: returns the redacted page/app summary prepared for [Ask AI](ASK-AI.md). Secrets,
   credentials, file paths and OBS captures are excluded by design.
 - `stream_studio`: reads the connected OBS Studio state for Stream Studio (horizontal and Aitum Vertical

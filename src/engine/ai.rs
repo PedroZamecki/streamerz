@@ -17,6 +17,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
+mod gather;
+
 pub const RECENT_CHAT: u64 = 99340;
 const ASK: u64 = 99341;
 const FOR_EACH: u64 = 99342;
@@ -42,6 +44,7 @@ pub fn handles(kind: u64) -> bool {
     (RECENT_CHAT..=FOR_EACH).contains(&kind)
 }
 
+#[derive(Clone)]
 struct Said {
     seq: u64,
     at: u64,
@@ -50,6 +53,7 @@ struct Said {
     login: String,
     name: String,
     text: String,
+    msg_id: String,
     streamer: bool,
 }
 
@@ -60,6 +64,7 @@ pub(super) struct Recent {
     seq: u64,
     said: VecDeque<Said>,
     read: HashMap<String, u64>,
+    gathers: Vec<gather::Gather>,
 }
 
 thread_local! {
@@ -303,6 +308,56 @@ fn items(text: &str) -> Vec<Value> {
     }
 }
 
+/// Messages as the variables an AI and For Each read.
+fn told(said: &[&Said]) -> Obj {
+    // Who spoke, in the order they did, with what they said. The newest speak for a full text.
+    let mut who: Vec<(&Said, Vec<&str>)> = Vec::new();
+    let mut at: HashMap<(&str, &str), usize> = HashMap::new();
+    // The newest message of each, to answer to.
+    let mut last: Vec<&str> = Vec::new();
+    for said in said {
+        let index = *at.entry((&said.platform, &said.id)).or_insert_with(|| {
+            who.push((said, Vec::new()));
+            last.push("");
+            who.len() - 1
+        });
+        who[index].1.push(&said.text);
+        last[index] = &said.msg_id;
+    }
+    let (mut text, mut log) = (String::new(), VecDeque::new());
+    let mut viewers = Vec::new();
+    for (who, texts) in &who {
+        let texts = &texts[texts.len().saturating_sub(PER_VIEWER)..];
+        let number = viewers.len() + 1;
+        let line = format!("{number}: {}\n", json!(texts));
+        if text.len() + line.len() > TEXT {
+            break;
+        }
+        text += &line;
+        viewers.push(
+            json!({"viewer": number, "user": who.name, "userName": who.login, "userId": who.id,
+            "userType": who.platform, "msgId": last[viewers.len()], "said": texts.join("\n")}),
+        );
+    }
+    let mut size = 0;
+    for said in said.iter().rev() {
+        let line = format!("{}: {}", one_line(&said.name, 60), said.text.replace('\n', " "));
+        size += line.len();
+        if size > TEXT {
+            break;
+        }
+        log.push_front(line);
+    }
+    let mut out = Obj::new();
+    let mut give = |key: &str, value: Value| drop(out.insert(key.into(), value));
+    give("chatCount", said.len().into());
+    give("chatViewerCount", viewers.len().into());
+    give("chatText", text.trim_end().into());
+    give("chatLog", Vec::from(log).join("\n").into());
+    give("chatViewers", Value::Array(viewers).to_string().into());
+    out
+}
+
 /// A run's history keeps the beginning of these: a hundred runs of a busy chat would hold megabytes.
 pub(super) fn shorten(args: &mut Obj) {
     args.shift_remove(FROM);
@@ -317,7 +372,7 @@ pub(super) fn shorten(args: &mut Obj) {
 
 impl Engine {
     /// Keeps chat only while an action that is on has Get Recent Chat.
-    pub fn recent_chat_sync(&self) {
+    pub fn recent_chat_sync(self: &Rc<Self>) {
         fn has(list: &[Value]) -> bool {
             list.iter().any(|sub| {
                 sub["type"].as_u64() == Some(RECENT_CHAT) || sub["subActions"].as_array().is_some_and(|list| has(list))
@@ -337,23 +392,28 @@ impl Engine {
                 used && a.enabled && !crate::groups::template_off(&c, &a.group)
             })
         };
+        let wanted = self.gathers_wanted();
         let recent = &mut self.st.borrow_mut().recent_chat;
         if !on && recent.on {
-            *recent = Recent::default();
+            recent.said = VecDeque::new();
+            recent.read = HashMap::new();
         }
         recent.on = on;
+        gather::follow(&mut recent.gathers, wanted);
     }
 
     /// A chat message, for Get Recent Chat. Whispers aren't chat, and what Streamerz or the bot account
     /// says isn't a viewer's.
-    pub(super) fn heard_chat(&self, chat: &Chat) {
+    pub(super) fn heard_chat(self: &Rc<Self>, chat: &Chat) {
         let mut st = self.st.borrow_mut();
         let recent = &mut st.recent_chat;
-        if !recent.on || chat.bot || chat.internal || matches!(chat.source, 2 | 4) || chat.user_id.is_empty() {
+        let nobody = !recent.on && recent.gathers.is_empty();
+        if nobody || chat.bot || chat.internal || matches!(chat.source, 2 | 4) || chat.user_id.is_empty() {
             return;
         }
         let text = cut(chat.text.trim(), MESSAGE);
-        if text.is_empty() {
+        // An action's own answer, said as the streamer, would be answered again.
+        if text.is_empty() || (chat.broadcaster && super::chatlog::is_ours(&chat.platform, &chat.text)) {
             return;
         }
         let login = chat
@@ -370,12 +430,38 @@ impl Engine {
             login: login.unwrap_or_else(|| chat.user.to_lowercase()),
             name: chat.user.clone(),
             text,
+            msg_id: chat.msg_id.clone(),
             streamer: chat.broadcaster,
         };
+        if !recent.gathers.is_empty() {
+            let to = chat
+                .args
+                .get("reply.userLogin")
+                .or_else(|| chat.args.get("reply.userName"));
+            let to = to.map(vars::text).unwrap_or_default();
+            gather::hear(self, &mut recent.gathers, &said, &to);
+        }
+        if !recent.on {
+            return;
+        }
         if recent.said.len() == KEEP {
             recent.said.pop_front();
         }
         recent.said.push_back(said);
+    }
+
+    /// What a moderator took away isn't read, answered or judged.
+    pub(super) fn unheard_chat(&self, platform: &str, msg_id: &str, user_id: &str, all: bool) {
+        let mut st = self.st.borrow_mut();
+        let recent = &mut st.recent_chat;
+        let stays = |said: &Said| {
+            said.platform != platform
+                || !(all
+                    || (!msg_id.is_empty() && said.msg_id == msg_id)
+                    || (!user_id.is_empty() && said.id == user_id))
+        };
+        recent.said.retain(stays);
+        recent.gathers.iter_mut().for_each(|gather| gather.held.retain(stays));
     }
 
     /// Get Recent Chat, Ask AI and For Each.
@@ -447,49 +533,10 @@ impl Engine {
         said.drain(..said.len().saturating_sub(most));
         let enough = said.len() >= least;
 
-        // Who spoke, in the order they did, with what they said. The newest speak for a full text.
-        let mut who: Vec<(&Said, Vec<&str>)> = Vec::new();
-        let mut at: HashMap<(&str, &str), usize> = HashMap::new();
-        for said in &said {
-            let index = *at.entry((&said.platform, &said.id)).or_insert_with(|| {
-                who.push((said, Vec::new()));
-                who.len() - 1
-            });
-            who[index].1.push(&said.text);
-        }
-        let (mut text, mut log) = (String::new(), VecDeque::new());
-        let mut viewers = Vec::new();
-        for (who, texts) in &who {
-            let texts = &texts[texts.len().saturating_sub(PER_VIEWER)..];
-            let number = viewers.len() + 1;
-            let line = format!("{number}: {}\n", json!(texts));
-            if text.len() + line.len() > TEXT {
-                break;
-            }
-            text += &line;
-            viewers.push(
-                json!({"viewer": number, "user": who.name, "userName": who.login, "userId": who.id,
-                "userType": who.platform, "said": texts.join("\n")}),
-            );
-        }
-        let mut size = 0;
-        for said in said.iter().rev() {
-            let line = format!("{}: {}", one_line(&said.name, 60), said.text.replace('\n', " "));
-            size += line.len();
-            if size > TEXT {
-                break;
-            }
-            log.push_front(line);
-        }
-        let mut give = |key: &str, value: Value| drop(ctx.args.insert(key.into(), value));
-        give("chatCount", said.len().into());
-        give("chatViewerCount", viewers.len().into());
-        give("chatText", text.trim_end().into());
-        give("chatLog", Vec::from(log).join("\n").into());
-        give("chatViewers", Value::Array(viewers).to_string().into());
+        ctx.args.extend(told(&said));
         // Too few: they stay for the next time.
         if enough && only_new {
-            give(FROM, json!({"key": key, "seq": before}));
+            ctx.args.insert(FROM.into(), json!({"key": key, "seq": before}));
             recent.read.insert(key, newest);
         }
         match enough || !b(o, "stopWithout", true) {

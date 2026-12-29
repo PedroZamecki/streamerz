@@ -907,7 +907,7 @@ impl Engine {
                 let fallback = b(o, "fallback", false);
                 for (i, chunk) in crate::twitch::split_chat_message(&text).into_iter().enumerate() {
                     let parent = (i == 0).then(|| reply_id.clone());
-                    if self.dev_out("twitch", &chunk, use_bot) {
+                    if self.dev_reply("twitch", &chunk, use_bot, parent.as_deref()) {
                     } else if let Some(tw) = self.twitch() {
                         if let Err(e) = tw.send_message(chunk, parent, use_bot, fallback).await {
                             crate::error(e);
@@ -4485,7 +4485,7 @@ impl Engine {
                 let reply_id = self.expand(ctx, s(o, "replyId"));
                 let use_bot = b(o, "useBot", false);
                 let fallback = b(o, "fallback", false);
-                if !self.dev_out("kick", &text, use_bot) {
+                if !self.dev_reply("kick", &text, use_bot, Some(&reply_id)) {
                     let kick = self.kick_start();
                     if let Err(e) = kick.reply_message(&text, &reply_id, use_bot, fallback).await {
                         crate::error(e);

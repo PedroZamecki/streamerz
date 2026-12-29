@@ -353,6 +353,13 @@ pub struct Config {
         skip_serializing_if = "core::ai_assistant::Settings::is_default"
     )]
     pub ai_assistant: core::ai_assistant::Settings,
+    /// AI services asked with the streamer's own key, by id.
+    #[serde(
+        default,
+        rename = "aiServices",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub ai_services: core::ai_service::Services,
     /// What a new release does: ask first, install in the background, or nothing.
     pub updates: update::Updates,
     pub notifications: notify::Settings,
@@ -428,6 +435,7 @@ impl Default for Config {
             modules_off: Vec::new(),
             workspace: Default::default(),
             ai_assistant: Default::default(),
+            ai_services: Default::default(),
             spotify: spotify::SpotifyConfig::default(),
             pear: pear::PearConfig::default(),
             tiktok: tiktok::TikTokConfig::default(),
@@ -1284,6 +1292,7 @@ fn save_later(c: &Config) {
 fn wait_for_saves_within(most: std::time::Duration) {
     SAVES.finish(most);
     core::ai_assistant::wait_for_saves(most);
+    core::ai_service::wait_for_saves(most);
     songrequests::wait_for_saves(most);
 }
 

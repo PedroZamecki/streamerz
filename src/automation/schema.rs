@@ -2192,6 +2192,19 @@ pub fn trigger_fields(kind: u64) -> Option<&'static [F]> {
         701 => &[("timerId", "field.timer", Timer)],
         99302 => &[("device", "field.sound_device_any", Suggest("sound.devices"))],
         99886 => &[("window", "windows.name", Text)],
+        99343 => &[
+            ("words", "field.gather_words", Lines),
+            ("questions", "field.gather_questions", Bool),
+            ("mentions", "field.gather_mentions", Bool),
+            ("wait", "field.gather_wait", Num),
+            ("most", "field.gather_most", Int),
+            ("pause", "field.gather_pause", Num),
+            ("viewerPause", "field.gather_viewer", Num),
+            PLATFORMS_ANY_FIELD,
+            ("skipCommands", "field.speech_skip_commands", Bool),
+            ("streamer", "field.chat_streamer", Bool),
+            ("skipUsers", "field.chat_skip_users", Lines),
+        ],
         99320 | 99321 | 99882 => &[],
         702 | 706 | 99300 | 99301 | 99700..=99703 | 99804..=99809 | 99825..=99826 | 99830..=99842 | 99940..=99955 => {
             &[]

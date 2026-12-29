@@ -326,6 +326,8 @@ pub fn trigger_categorize(name: &str) -> String {
         "Core/Sounds".into()
     } else if name == "SpeechStarted" || name == "SpeechEnded" {
         "Core/Voices".into()
+    } else if name == "ChatGathered" {
+        "Core/AI".into()
     } else if matches!(name, "OverlayControlChanged" | "FloatingChatChanged") {
         "Core/Overlays".into()
     } else if name.contains("Custom")

@@ -729,6 +729,18 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 Err(err) => refused(&id, &err),
             }
         }
+        "StreamerzEntityForm" | "StreamerzEditEntity" | "StreamerzEntityDraft"
+            if get("kind").starts_with("ai_service:") =>
+        {
+            match crate::core::ai_service::page::entity(e, req) {
+                Ok(v) => ok(&id, v),
+                Err(err) => refused(&id, &err),
+            }
+        }
+        "StreamerzAiServices" => match crate::core::ai_service::page::request(e, req) {
+            Ok(v) => ok(&id, v),
+            Err(err) => error(&id, &err),
+        },
         "StreamerzEntityForm" if crate::core::overlays::handles(get("kind")) => {
             match crate::core::overlays::form_for(e, req) {
                 Ok(value) => ok(&id, value),

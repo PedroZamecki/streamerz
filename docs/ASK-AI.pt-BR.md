@@ -4,8 +4,9 @@ Um chat ao lado de qualquer página com um agente de IA que já está instalado 
 na tela e cria ou muda coisas: um visual inteiro, alertas, comandos, cenas no OBS. Fica desligado até você
 ligá-lo em **IA e MCP**, e enquanto está desligado nada dele roda.
 
-O Streamerz não tem um serviço de IA próprio e não precisa de chave: ele inicia o agente que você usa (Claude Code, Codex,
-OpenCode, Gemini CLI ou qualquer um que fale o Agent Client Protocol) com o login que esse agente já tem.
+Este chat não precisa de chave: ele inicia o agente que você usa (Claude Code, Codex, OpenCode, Gemini CLI ou qualquer um
+que fale o Agent Client Protocol) com o login que esse agente já tem. As suas ações também podem perguntar a um
+[serviço de IA](#serviços-de-ia) com uma chave sua, ou a um modelo que roda neste computador.
 
 ## Agente e modelo
 
@@ -117,19 +118,22 @@ pela ferramenta MCP `recipes`.
 
 ## Nas suas ações
 
-Os mesmos agentes podem trabalhar dentro das suas ações, sem conversa aberta e sem janela. Três etapas fazem isso, e elas funcionam
-junto com todas as outras etapas do Streamerz:
+Uma IA pode trabalhar dentro das suas ações, sem conversa aberta e sem janela: um dos mesmos agentes, ou um
+[serviço de IA](#serviços-de-ia). Três etapas e um gatilho fazem isso, e funcionam junto com todas as outras etapas do Streamerz:
 
 | Etapa | O que dá |
 | --- | --- |
 | **Get Recent Chat** | O que foi dito desde a última execução, ou nos últimos minutos |
 | **Ask AI** | Uma resposta em variáveis: um texto, sim ou não, um número, vários valores ou uma lista |
 | **For Each** | Roda suas etapas para cada item de uma lista, como o espectador de que o item fala |
+| **Chat Gathered** (gatilho) | Mensagens que merecem resposta, algumas por vez: com as suas palavras, perguntas, ou ditas a você |
 
 Algumas coisas que elas fazem:
 
 - **A cada 5 minutos, espectadores gentis ganham pontos e os grosseiros perdem.** Temporizador, Get Recent Chat, Ask AI (uma lista,
   `change = -10 to 10`), For Each com Global (Set) no usuário. O modelo **Bonzinho ou malvado (IA)** é este, pronto para mudar.
+- **O chat recebe respostas.** Chat Gathered, Ask AI (uma lista, `answer = a resposta`), For Each com Reply. Veja
+  [Uma IA que responde o chat](#uma-ia-que-responde-o-chat).
 - **O que eu perdi?** `!recap`, Get Recent Chat (os últimos 10 minutos), Ask AI (um texto, lendo `%chatLog%`), Reply.
 - **A sala acompanha o chat.** Temporizador, Get Recent Chat, Ask AI (uma palavra para o clima), Switch, e uma cena, uma luz ou um som para cada.
 - **Isso é uma pergunta para mim?** Em um chat pequeno, a cada mensagem: Ask AI (sim ou não, lendo `%message%`), If/Else, e uma fixação ou um som.
@@ -140,12 +144,58 @@ Você também pode simplesmente pedir: o assistente conhece essas etapas.
 
 O que saber:
 
-- Funciona com Claude Code e Codex, que podem ser mantidos longe de todas as ferramentas. O que os espectadores escrevem pode pedir qualquer coisa, então
+- Funciona com qualquer serviço de IA, e com Claude Code e Codex, que podem ser mantidos longe de todas as ferramentas. O que os espectadores escrevem pode pedir qualquer coisa, então
   o agente lê sem nada nas mãos, e só voltam os valores que você pediu, dentro da sua faixa.
 - `%chatText%` tem números no lugar dos nomes. `%chatLog%` tem os nomes.
-- Cada pergunta conta nos seus próprios limites com aquele agente. O modelo rápido é usado, a menos que você escolha outro, e
-  nada é perguntado enquanto ninguém escreve.
+- Cada pergunta conta nos seus próprios limites com aquele agente, ou é cobrada na sua conta daquele serviço. O modelo rápido
+  é usado, a menos que você escolha outro, e nada é perguntado enquanto ninguém escreve.
 - Quando não há resposta, a ação para, avisa uma vez, e o chat espera a próxima vez.
+
+## Serviços de IA
+
+**IA e MCP**, **Serviços de IA**, **Adicionar serviço de IA**. Escolha um, cole uma chave da sua conta lá e salve: o Streamerz lê
+quais modelos ele tem e escolhe o menor mais novo, que é rápido, barato e basta para o chat. **Testar** pede uma palavra a ele.
+
+| Serviço | Precisa de |
+| --- | --- |
+| Anthropic, OpenAI, Google Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI | Uma chave. As perguntas são cobradas na sua conta lá |
+| Ollama, LM Studio | Um modelo baixado nele. Roda no seu computador: sem chave, sem custo por pergunta, mas usa a sua placa de vídeo enquanto você joga |
+| Outro | O endereço de qualquer serviço que fala o chat completions da OpenAI |
+
+- A chave fica criptografada com os seus outros logins, só vai para aquele serviço, e só por https (http simples é aceito neste
+  computador e na rede dele). Nenhum assistente pode lê-la nem definir uma, e mudar o endereço a descarta.
+- Cada serviço tem **limites**: 60 perguntas por hora e 300.000 tokens por dia, até você mudar. Depois disso ele fica
+  quieto até a próxima hora ou o próximo dia.
+- A tabela mostra o que foi perguntado a cada um hoje e neste mês, e quanto custou quando você preenche os preços.
+- O marcado como **padrão** é perguntado quando uma etapa não diz qual. Sem um padrão, é o agente instalado aqui.
+
+## Uma IA que responde o chat
+
+Adicione o modelo **IA responde o chat**. Ela ouve o que dizem a você ou ao bot e o que começa com `!ask`, junta tudo por 10
+segundos e responde com uma pergunta só. As configurações:
+
+- **O que ela responde**: menções, as suas palavras, toda pergunta, ou tudo. Bots e comandos ficam de fora.
+- **O que ela diz**: o que ela sabe (horários, regras, links) e como ela fala. Desligue **Responder no chat** para experimentar:
+  o que ela diria vai só para a página Log.
+- **Com que frequência**: por quanto tempo ela junta, quantas mensagens não esperam por isso, o máximo de respostas por vez, o
+  descanso entre duas vezes, e quanto tempo até o mesmo espectador contar de novo.
+- **Qual IA**: um serviço, um agente e um modelo, pelo nome.
+
+Uma mensagem apagada por um moderador nunca é respondida, nem o que o próprio Streamerz disse.
+
+### Quanto custa
+
+Você paga pelo que é lido e pelo que é escrito, em tokens (umas quatro letras cada). Uma mensagem com as instruções dá uns 900
+lidos e 60 escritos, então, mensagem por mensagem, uma live de 3 horas custa cerca de:
+
+| Chat | Um modelo pequeno (US$ 0,10 e 0,50 o milhão) | Um grande (US$ 4 e 20 o milhão) |
+| --- | --- | --- |
+| 20 mensagens por minuto | US$ 0,40 | US$ 17 |
+| 300 mensagens por minuto | US$ 6,50 | US$ 260 |
+
+Ler tudo só é barato com um modelo pequeno e um chat pequeno. Ouvir só o que é com ela, e perguntar uma vez por várias
+mensagens, tira a maior parte disso: as instruções são pagas uma vez a cada rodada, e não por mensagem. Os preços
+mudam, então veja a página do próprio serviço.
 
 ## O que ele vê
 

@@ -265,7 +265,7 @@ fn only(list: &[String], known: &[&str], key: &str) -> Result<(), String> {
 }
 
 /// Whether a text has this word, or these words, as a whole. Both in small letters.
-fn says(text: &str, word: &str) -> bool {
+pub(crate) fn says(text: &str, word: &str) -> bool {
     let inside = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
     text.match_indices(word).any(|(at, _)| {
         let before = inside(word.chars().next()) && inside(text[..at].chars().next_back());

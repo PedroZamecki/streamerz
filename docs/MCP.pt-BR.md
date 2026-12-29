@@ -246,6 +246,9 @@ offline sem conectar uma conta.
 - `recipes`: trabalhos prontos com os passos (um visual completo, alertas, uma caixa de chat, um comando,
   pedidos de música, uma conferência antes de entrar ao vivo...). Sem argumentos, lista todos; com `id`,
   entrega um com os passos. Quando um combina com o pedido, siga-o. Veja [ASK-AI.md](ASK-AI.pt-BR.md).
+- `ai_services`: os serviços de IA que a etapa Ask AI pode usar, com a chave do próprio streamer ou neste computador: liste-os
+  com os limites e o que já usaram, adicione, mude, teste ou exclua um. Uma chave nunca é lida nem definida aqui: o streamer a
+  digita em **IA e MCP**, **Serviços de IA**.
 - `ai_context`: devolve o resumo da página e do app, sem dados sensíveis, preparado para o
   [Perguntar à IA](ASK-AI.pt-BR.md). Segredos, credenciais, caminhos de arquivo e capturas do OBS ficam de fora
   por projeto.

@@ -232,9 +232,9 @@ class Walk:
         self.desk.hand("up")
         self.check(until, seconds)
 
-    def type(self, label, value):
+    def type(self, label, value, role="TextInput"):
         self.begin(f"Enter {value} in {label}", f"The {label} field reads {value}.")
-        self.desk.hand("to", *self.at(label, role="TextInput"))
+        self.desk.hand("to", *self.at(label, role=role))
         self.desk.hand("down")
         self.desk.hand("up")
         time.sleep(.08)

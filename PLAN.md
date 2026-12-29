@@ -242,8 +242,12 @@ Decided 2026-12-22 to 24.
 - It goes on by itself after a lost connection, a usage limit, a crash or an agent that went silent. Chats are on disk.
 - Compared with T3 Code's chat, left out: several agents at once, git, terminals, schedules, titles made by a model (they
   cost quota), voice, more MCP servers.
-- AI inside actions is three general steps (Get Recent Chat, Ask AI, For Each), not one feature. Only agents that can be
-  kept from every tool (Claude Code, Codex) read what viewers wrote.
+- AI inside actions is three general steps (Get Recent Chat, Ask AI, For Each) and one trigger (Chat Gathered), not one
+  feature. Only agents that can be kept from every tool (Claude Code, Codex) and AI services read what viewers wrote.
+- AI services (2026-12-29): the streamer's own key, or a model on this computer, asked over HTTP with no program to start.
+  Each has a limit an hour and a day, on by default. A key only goes in: no page, tool or log gives it back.
+- Chat is answered by gathering, not message by message: filtered here first, then one question for several messages. The
+  template **AI answers chat** has every part of it as a setting.
 - OBS's picture goes to the window alone, never to MCP or an assistant: assistants get the scene drawn from its layout.
 
 ### Recovery, parts and updates

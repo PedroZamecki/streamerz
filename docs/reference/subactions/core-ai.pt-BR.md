@@ -32,11 +32,11 @@ Entrega o que foi dito no chat, em todas as plataformas ou nas que você escolhe
 - `chatLog`: as mensagens na ordem em que chegaram, como `name: message`.
 - `chatCount`: quantas mensagens.
 - `chatViewerCount`: quantos espectadores.
-- `chatViewers`: os espectadores como uma lista para o For Each, cada um com `viewer` (o número), `user`, `userName`, `userId`, `userType` e `said`.
+- `chatViewers`: os espectadores como uma lista para o For Each, cada um com `viewer` (o número), `user`, `userName`, `userId`, `userType`, `msgId` (a mensagem mais nova dele, para responder a ela) e `said`.
 
 ### Observações
 
-- Sussurros nunca são lidos.
+- Sussurros nunca são lidos, nem uma mensagem apagada por um moderador.
 - Quando o Ask AI não recebe resposta, as mensagens voltam a ser novas na próxima vez.
 
 ## Ask AI
@@ -45,9 +45,9 @@ Entrega o que foi dito no chat, em todas as plataformas ou nas que você escolhe
 - Código: 99341
 - Tipo: AskAi
 - Categoria: Core/AI
-- Requisitos: um agente de IA que possa trabalhar sem ferramentas (veja [Ask AI](../../ASK-AI.pt-BR.md#nas-suas-ações)), instalado e com login feito
+- Requisitos: um [serviço de IA](../../ASK-AI.pt-BR.md#serviços-de-ia) configurado, ou um agente de IA que possa trabalhar sem ferramentas (veja [Ask AI](../../ASK-AI.pt-BR.md#nas-suas-ações)), instalado e com login feito
 
-Faz uma pergunta ao agente de IA deste computador e coloca a resposta em variáveis: um texto, sim ou não, um número, vários valores ou uma lista para o For Each. O agente não tem ferramentas e não pode mudar nada. Ele usa a sua própria conta, então cada pergunta conta nos limites dela.
+Faz uma pergunta a um serviço de IA ou ao agente de IA deste computador e coloca a resposta em variáveis: um texto, sim ou não, um número, vários valores ou uma lista para o For Each. O agente não tem ferramentas e não pode mudar nada. Ele usa a sua própria conta, então cada pergunta conta nos limites dela.
 
 ### Campos
 
@@ -61,8 +61,8 @@ Faz uma pergunta ao agente de IA deste computador e coloca a resposta em variáv
 | Maior número | `most` | Os números da resposta nunca passam dele. |
 | Texto mais longo | `maxLength` | Em caracteres. Até 500, o texto é uma linha só, que não pode ser um comando, própria para o chat. Vazio: 400. |
 | A resposta vai para | `variableName` | O nome da variável. Vazio: `aiAnswer`. |
-| Agente | `agent` | Um dos agentes deste computador que podem trabalhar sem ferramentas. Vazio: o que o Ask AI usa. |
-| Modelo | `model` | Vazio: o modelo rápido do agente, que basta para a maioria das perguntas. |
+| Agente | `agent` | Um serviço de IA (`service:<id>`, ou o nome dele), ou um dos agentes deste computador que podem trabalhar sem ferramentas. Vazio: o serviço de IA padrão, senão o agente que o Ask AI usa. |
+| Modelo | `model` | Vazio: o definido no serviço, ou o modelo rápido do agente, que basta para a maioria das perguntas. |
 | Esperar no máximo | `timeout` | Em segundos, de 5 a 600. Vazio: um minuto. |
 | Parar a ação quando não há resposta | `stopWithout` | Ligado (o padrão): as etapas seguintes não rodam. |
 

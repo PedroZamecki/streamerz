@@ -160,6 +160,11 @@ happens twice?
 | It crashes in the middle of its changes | the list of what it changed, and how to undo it, is saved as it works |
 | An attached file was moved or deleted | pictures and texts are copied when attached. For a sound or a video the agent is told the path, and says it isn't there |
 | Ask AI in an action gets no answer (no connection, too slow, not an answer) | the action stops there and says so once. The chat it was about is new again, so the next run has it. Nobody gets points twice |
+| An AI service has a problem of its own, isn't running or can't be reached | the action stops there and says so once. The next question asks it again |
+| An AI service asks for a pause (429) | it is left alone for as long as it says, a minute when it doesn't say |
+| An AI service refuses the key, or the account has no credit | it is left alone for 5 minutes and then twice as long up to an hour, and the row says what to do. A new key or **Test** asks at once |
+| An AI service reached its limit of the hour or the day | it says so once and answers again in the next hour or day. The count is on disk (`ai-use.json`), so starting again doesn't start it over. A damaged file is kept as `ai-use.json.damaged` |
+| Streamerz closes while Chat Gathered holds messages | they aren't answered later: an answer that late helps nobody |
 | Ask AI in an action meets a usage limit or a missing sign-in | the agent is left alone until the limit ends, or for 5 minutes and then twice as long up to an hour. Running the action by hand asks at once |
 | Streamerz closes or crashes while an action asks | the agent ends with it. The chat of those minutes is not judged, and points already given are on disk |
 

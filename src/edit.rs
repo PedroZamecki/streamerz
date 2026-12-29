@@ -242,11 +242,20 @@ pub fn new_sub(kind: u64) -> Obj {
     list.remove(0)
 }
 
+/// Chat Gathered as it is added: what is said to the streamer, once in a while.
+fn gathering() -> Obj {
+    let fresh = json!({"mentions": true, "wait": 15, "most": 20, "pause": 30, "viewerPause": 60, "skipCommands": true});
+    fresh.as_object().cloned().unwrap_or_default()
+}
+
 pub fn new_trigger(kind: u32) -> Obj {
     match json!({"id": uuid(), "type": kind, "enabled": true, "exclusions": []}) {
         Value::Object(mut o) => {
             if kind == crate::tiktok::T_TIKTOK_GIFT {
                 o.insert("giftDelivery".into(), 1.into());
+            }
+            if kind == 99343 {
+                o.extend(gathering());
             }
             o
         }
