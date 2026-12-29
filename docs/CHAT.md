@@ -69,9 +69,10 @@ TikTok replies add `@handle` to the message, using the chatter's handle rather t
 The same handle is used in mention suggestions and profile links. Message all includes TikTok and uses
 its browser account regardless of the account chosen for other platforms.
 
-Unicode emoji can be sent. Native TikTok stickers are shown when received, with a preview instead of
-internal IDs in their tooltip, but their outgoing encoding is not implemented. The picker hides these
-unsendable entries and a pasted sticker token produces an explanation before anything is posted.
+Unicode emoji and TikTok's own 24 smileys (`[laughcry]`, `[heart]`...) can be sent: they are in the picker's
+TikTok tab, the same ones TikTok's page offers. The stickers of a fan club are shown when received, but TikTok
+tells no page which of them a person may send, so the picker leaves them out and a pasted sticker token produces
+an explanation before anything is posted.
 
 TikTok also follows incoming message and user-history deletions, pinned comments and explicit pin
 cancellations. Pause and resume updates appear in chat without disconnecting it. The 150-character
@@ -120,6 +121,8 @@ nothing is sent: the chat shows what would have been.
 - A poll or prediction going on shows as a card with each choice's share (a prediction: the points on it),
   the time left, and for a short while after it ends, the result.
 - Rewards and power-ups (see "Rewards, power-ups and gifts" below).
+- Badges are the platform's own pictures and labels, and follow it when it changes them. Up to 3 for each person
+  show in the chat (**Options** has the number, 0 hides them). The user card shows them all.
 - A badge's tooltip says what it means; an emote's, where it comes from (Twitch, 7TV, BetterTTV...).
 
 ## Rewards, power-ups and gifts

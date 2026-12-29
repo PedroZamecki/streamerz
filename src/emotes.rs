@@ -72,7 +72,7 @@ pub fn providers_for(platform: &str) -> &'static [Provider] {
             Provider::Emoji,
         ],
         "youtube" => &[Provider::Favorites, Provider::SevenTv, Provider::Bttv, Provider::Emoji],
-        "tiktok" => &[Provider::Favorites, Provider::Emoji],
+        "tiktok" => &[Provider::Favorites, Provider::Platform, Provider::Emoji],
         _ => &[
             Provider::Favorites,
             Provider::SevenTv,
@@ -947,6 +947,13 @@ fn catalog_sections<'a>(cat: &'a Catalog, platform: &str, provider: Provider, br
     }
 }
 
+/// Every smiley TikTok lets anyone write: the same ones its own page offers. The stickers of a fan club aren't here,
+/// since TikTok tells no one but its app which of them a person may send.
+fn tiktok_smileys() -> impl Iterator<Item = (String, String)> {
+    let all = crate::tiktok::SMILEYS.iter();
+    all.map(|name| (format!("[{name}]"), crate::tiktok::smiley_url(name)))
+}
+
 fn allowed_section(
     cat: &Catalog,
     platform: &str,
@@ -973,6 +980,9 @@ pub fn completion_candidates(platform: &str, broadcaster: bool, query: &str) -> 
 
 fn matching_emotes(cat: &Catalog, platform: &str, broadcaster: bool, query: &str) -> Vec<(String, String)> {
     let query = query.to_lowercase();
+    if platform == "tiktok" {
+        return tiktok_smileys().filter(|(name, _)| name.contains(&query)).collect();
+    }
     providers_for(platform)
         .iter()
         .copied()
@@ -1003,7 +1013,10 @@ pub fn sections(
             emotes: favorites
                 .iter()
                 .filter(|(name, url)| {
-                    (!matches!(platform, "youtube" | "all") || !youtube_image(url)) && !name.starts_with("[tiktok:")
+                    (!matches!(platform, "youtube" | "all") || !youtube_image(url))
+                        && !name.starts_with("[tiktok:")
+                        // Anywhere else a smiley of TikTok's is only its word in brackets.
+                        && (platform == "tiktok" || !url.starts_with("/overlays/-/emotes/tiktok/"))
                 })
                 .cloned()
                 .collect(),
@@ -1053,8 +1066,13 @@ pub fn sections(
                         });
                     }
                 }
-                // YouTube's own emoji can't be sent, TikTok's neither.
-                "youtube" | "tiktok" => {}
+                "tiktok" => out.push(EmoteSection {
+                    title: tr("emotes.tiktok_emotes").into(),
+                    note: None,
+                    emotes: tiktok_smileys().collect(),
+                }),
+                // YouTube's own emoji can't be sent.
+                "youtube" => {}
                 _ => {
                     out.extend(st.cat.twitch_native[0].iter().cloned());
                     out.extend(st.cat.kick_native.iter().cloned());
@@ -2470,6 +2488,11 @@ mod tests {
             ["CatSubscriber", "CatKick", "CatPersonal", "CatChannel"]
         );
         assert!(names("tiktok", true).is_empty());
+        let laughs = matching_emotes(&cat, "tiktok", true, "laugh");
+        assert_eq!(
+            laughs.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            ["[laugh]", "[laughcry]"]
+        );
     }
 
     #[test]
@@ -2515,8 +2538,18 @@ mod tests {
     }
 
     #[test]
-    fn tiktok_only_offers_sendable_emoji_and_favorites() {
-        assert!(!providers_for("tiktok").contains(&Provider::Platform));
+    fn tiktok_offers_its_smileys_and_only_favorites_that_can_be_sent() {
+        assert!(providers_for("tiktok").contains(&Provider::Platform));
+        let own = sections("tiktok", Provider::Platform, true, &[]);
+        assert_eq!(own[0].emotes.len(), 24);
+        assert!(own[0]
+            .emotes
+            .contains(&("[heart]".into(), "/overlays/-/emotes/tiktok/heart.png".into())));
+        for platform in ["twitch", "all"] {
+            assert!(sections(platform, Provider::Favorites, true, &own[0].emotes)[0]
+                .emotes
+                .is_empty());
+        }
         let favorites = vec![
             ("[tiktok:123]".into(), "https://example.test/sticker.png".into()),
             ("🙂".into(), "https://example.test/emoji.png".into()),

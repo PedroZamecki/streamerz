@@ -70,9 +70,10 @@ Respostas no TikTok acrescentam `@handle` à mensagem, usando o identificador de
 O mesmo identificador é usado nas sugestões de menção e nos links de perfil. Enviar para todos inclui o TikTok e usa
 a conta do navegador dele, seja qual for a conta escolhida nas outras plataformas.
 
-Emojis Unicode podem ser enviados. Figurinhas nativas do TikTok são mostradas quando recebidas, com uma prévia em vez de
-IDs internos na dica, mas a codificação para envio não foi implementada. O seletor esconde essas
-entradas que não podem ser enviadas, e um código de figurinha colado gera uma explicação antes de qualquer coisa ser publicada.
+Emojis Unicode e as 24 carinhas do próprio TikTok (`[laughcry]`, `[heart]`...) podem ser enviados: ficam na aba TikTok
+do seletor, as mesmas que a página do TikTok oferece. As figurinhas de um fã-clube são mostradas quando recebidas, mas
+o TikTok não diz a nenhuma página quais delas uma pessoa pode enviar. Por isso o seletor não as mostra, e um código de
+figurinha colado gera uma explicação antes de qualquer coisa ser publicada.
 
 O TikTok também acompanha exclusões de mensagens recebidas e do histórico de um usuário, comentários fixados e cancelamentos
 explícitos de fixação. Avisos de pausa e retomada aparecem no chat sem desconectá-lo. O limite de 150 caracteres
@@ -121,6 +122,8 @@ nada é enviado: o chat mostra o que teria sido.
 - Uma enquete ou um palpite em andamento aparece como um cartão com a parcela de cada opção (no palpite, os pontos nela),
   o tempo que falta e, por um tempo curto depois que termina, o resultado.
 - Recompensas e power-ups (veja "Recompensas, power-ups e presentes" abaixo).
+- Os emblemas são as imagens e etiquetas da própria plataforma, e a acompanham quando ela os muda. Até 3 de cada pessoa
+  aparecem no chat (**Opções** tem o número, 0 os oculta). O cartão do usuário mostra todos.
 - A dica de um emblema diz o que ele significa; a de um emote, de onde vem (Twitch, 7TV, BetterTTV...).
 
 ## Recompensas, power-ups e presentes

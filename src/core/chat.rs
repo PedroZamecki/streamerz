@@ -4189,7 +4189,7 @@ mod tests {
                 .iter()
                 .filter_map(|tab| tab["id"].as_str())
                 .collect();
-            assert_eq!(tabs, ["favorites", "emoji"]);
+            assert_eq!(tabs, ["favorites", "platform", "emoji"]);
             assert_eq!(picker["active"], "emoji");
             let first = &picker["sections"][0]["emotes"][0];
             assert!(first[1].as_str().unwrap().starts_with("https://"), "{first}");

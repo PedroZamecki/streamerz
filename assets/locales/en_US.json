@@ -1457,6 +1457,7 @@
   "emotes.no_twitch_bot": "No Twitch bot logged in: channel and global emotes only.",
   "emotes.no_unlocked_emotes": "No additional subscriber or Prime/Turbo emotes unlocked on this account.",
   "emotes.platform": "Platform",
+  "emotes.tiktok_emotes": "TikTok emotes",
   "emotes.twitch_emotes": "Twitch emotes",
   "emotes.twitch_global_emotes": "Twitch global emotes",
   "emotes.twitch_loading": "Loading Twitch emotes… (make sure an account is logged in)",
