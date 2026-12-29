@@ -1169,9 +1169,10 @@ fn agent_state(state: crate::agents::State) -> (&'static str, &'static str, &'st
 }
 
 /// The AI & MCP page's tabs: the assistant drawer, the agents found, and Streamerz's own MCP server.
-const MCP_TABS: [(&str, &str); 3] = [
+const MCP_TABS: [(&str, &str); 4] = [
     ("assistant", "mcp.tab.assistant"),
     ("agents", "mcp.tab.agents"),
+    ("services", "mcp.tab.services"),
     ("server", "mcp.tab.server"),
 ];
 
@@ -1188,6 +1189,11 @@ fn mcp(engine: &Rc<Engine>, view: &Value) -> (Vec<Value>, Value) {
         "assistant" => vec![mcp_assistant(engine)],
         // The chat takes the Assistant tab once it is on, so its settings are beside the agents.
         "agents" => vec![mcp_assistant(engine), mcp_agents(engine)],
+        "services" => {
+            let mut services = super::ai_service::page::model(engine);
+            services["domain"] = "mcp".into();
+            vec![services]
+        }
         _ => {
             let (connection, tools) = mcp_server_tab(engine, view);
             vec![connection, tools]
@@ -2040,6 +2046,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
             super::ai_assistant::act(engine, "set_default", &json!({"agentId": id}), true)?;
             accepted
         }
+        ("mcp", action) if action.starts_with("service_") => super::ai_service::page::act(engine, action, id),
         ("mcp", "test_agent") => super::ai_assistant::test_agent(engine, id),
         ("mcp", "open_terminal") => act(engine, "mcp", "open_chat", id),
         ("mcp", "install_skill") => {

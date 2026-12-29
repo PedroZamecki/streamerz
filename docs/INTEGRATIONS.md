@@ -99,8 +99,17 @@ server. `kick_follows` in MCP has `test_relay` and `forget_relay_secret`.
 
 - **Inputs & Hotkeys**: On Windows, the Keyboard Press sub-action sends a key and optional modifiers.
   Keyboard simulation is not implemented on Linux. Key Press and Mouse Click triggers, stored as Streamer.bot stores them (SharpHook's `keyCode` and `modifierMask`).
-  Pick a trigger's key in the list and tick Ctrl, Alt, Shift or Win. They work whichever program has
-  focus, and listen only while an enabled action uses them:
+  In **Key Press** or **Keyboard Press**, click the keyboard button and press your combination. Esc cancels.
+  Use the list for Esc, F13 to F24 or a combination the desktop keeps. Choose the modifiers and search for
+  the key. The eraser turns off a saved shortcut. Save the form to apply changes.
+  While recording, Streamerz releases its own shortcuts. Another program or the desktop can still take a
+  key, even if you pick it by hand. AltGr has no separate modifier in this format. Windows treats both
+  Enter keys alike for global shortcuts. Keys are named by what your keyboard's layout prints on them, and the list
+  has only the ones it can type without Shift. On Windows a punctuation code is a key's place, as in Streamer.bot, so
+  47 is **/** on a US keyboard and **;** on a Brazilian one. On Linux it is the sign itself. Signs Streamer.bot has no
+  code for (**ç**, accents, other alphabets) have codes of Streamerz's own, which Streamer.bot doesn't know. With several
+  layouts on Wayland, the first one that has the sign counts.
+  Triggers work whichever program has focus and listen only while an enabled action uses them:
   - Linux on X11: the X server gives both (key grabs and XInput2's clicks). Nothing to set up.
   - Linux on Wayland, keys: the desktop's Global Shortcuts portal (xdg-desktop-portal), with no root and no
     `input` group. KDE and GNOME ask you to allow each shortcut. On Hyprland, Streamerz binds them itself

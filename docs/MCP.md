@@ -218,10 +218,11 @@ Supported adapters:
 
 - Stock OBS: main stream and its service; canvas enumeration when supported by obs-websocket.
 - Aitum Stream Suite: configured stream outputs, actual state and its canvases.
-- Aitum Multistream: configured horizontal and vertical outputs; state is read from matching runtime
-  outputs and confirmed start/stop events. A confirmed stopped state survives removal of its runtime
-  object. Event state is discarded on disconnect and profile/scene collection changes. Names must be
-  unique, including across canvases.
+- Aitum Multistream: configured horizontal and vertical outputs; state is read from matching runtime outputs
+  and confirmed start/stop events. The plugin frees an output when it stops, so one OBS doesn't list is
+  stopped, unless a live output nobody claims may be it. Live ones are stopped by OBS itself, not by the
+  plugin's button. Event state is discarded on disconnect and profile/scene collection changes. Names must
+  be unique, including across canvases.
 - Aitum Vertical: the first matching canvas's stream group. Starting it starts all enabled destinations
   on that canvas. Its API does not enumerate individual dormant destinations.
   This aggregate control is omitted when Multistream already lists its vertical destinations.
@@ -253,6 +254,9 @@ form on the current sections page, allowing offline layout checks without connec
 - `recipes`: ready-made jobs with their steps (a whole look, alerts, a chat box, a command, song requests, a
   check before going live...). Without arguments it lists them; with `id` it gives one with its steps.
   When one matches the request, follow it. See [ASK-AI.md](ASK-AI.md).
+- `ai_services`: the AI services that the Ask AI step can ask, with the streamer's own key or on this computer: list them with
+  their limits and what they used, add, change, test or delete one. A key is never read or set here: the streamer types it
+  in **AI & MCP**, **AI Services**.
 - `ai_context`: returns the redacted page/app summary prepared for [Ask AI](ASK-AI.md). Secrets,
   credentials, file paths and OBS captures are excluded by design.
 - `stream_studio`: reads the connected OBS Studio state for Stream Studio (horizontal and Aitum Vertical
@@ -321,6 +325,38 @@ form on the current sections page, allowing offline layout checks without connec
   on domain `integrations` exposes `streamlabs.test_alert`, `streamlabs.test_result`,
   `streamlabs.recent_activity` and `streamelements.loyalty_lookup`.
 
+## Follow chat and answer it
+
+`wait_for` (request `StreamerzWait`) sleeps until something happens, so an assistant never has to ask again and again. It
+answers as soon as there is something, or empty with `timedOut` after `seconds` (50 at most by default, 55 the longest).
+Call it in a loop with the `cursor` of the last answer: what was said in between is there too, once.
+
+```json
+{"words": ["botty"], "questions": true, "mentions": true, "gather": 8, "most": 20, "cursor": "..."}
+```
+
+The filters run in Streamerz, so what they leave out costs no tokens. `platforms`, `roles`, `users` and `skipUsers` must
+all agree. Of `words` (whole words), `questions` and `mentions` (of the streamer's accounts) any one is enough. Commands
+and what was sent from Streamerz are left out unless `skipCommands` or `skipOwn` is false. `gather` waits some seconds more
+after the first match, to answer several people in one turn, and `least` waits for that many. `others` counts what was left
+out.
+
+Answer with `chat`: `{"op": "send", "platform": "twitch", "msgId": "...", "text": "..."}` is a reply to that message.
+
+`events` waits for anything else, as `Subscribe` takes them: `{"Obs": ["SceneChanged"], "Twitch": ["Raid"]}`. A wrong name is
+refused. The first call starts listening and nothing is lost for 10 minutes after the last one. `missed` counts what no
+longer fit (500 are kept) and `restarted` says that a cursor was too old. The prompt `answer-chat` has the whole job.
+
+To have chat answered with no assistant open, use a template instead: see [Ask an AI](ASK-AI.md).
+
+## Fewer tools for a small model
+
+Every tool's description is read by the model with each question, about 25,000 tokens for all of them. Many clients load
+them only when needed. For one that doesn't, start the server with `--mcp --few-tools`: twelve tools, `find_tools`, which
+finds the others by what you want to do, and `use_tool`, which calls them. That is about 4,000 tokens.
+
+Every tool says whether it only looks (`readOnlyHint`) and whether it deletes (`destructiveHint`).
+
 ## Floating chat
 
 Call `floating_chat` (request `StreamerzFloatingChat`) with no arguments to read the settings.
@@ -340,12 +376,47 @@ It never reads the desktop. For example, to place chat on the first screen, send
 | screen, x, y | screen name, offsets from its top left. Both offsets at 65535 center the window |
 | width, height | 160 to 1600 and 80 to 1600 |
 | opacity, textSize, seconds | 0 to 100, 10 to 40 and 1 to 300 |
-| look | default, compact or bubble |
+| look | default, compact, bubble, columns, stacked, cards, retro, desk, terminal or outline |
+| links | boolean, cards for links to known sites |
+| design | what is changed in the look, see below |
 | keyCode, modifierMask | same codes as Hotkeys. The key is 120 (F9) unless set. Zero turns off the lock shortcut |
 | content, url, overlay, text | what a window of your own shows (chat, events, text, web or overlay), and which |
 | transparent, onlyMessages, channelChat, muted | booleans for a page: no backdrop, only the messages of a known chat while locked, the chat of a channel's address, no sound |
 | zoom, reloadSeconds, css, script | 25 to 400, 0 to 86400 (0 is never), your own look and code for a page |
 | excludeCapture | boolean, available when `canExcludeCapture` is true on Windows |
+
+The operation `look` shows and unlocks the window and opens its own styling tools. To style it without them, use these.
+`options` answers every key of a look with its values, the looks, the platforms, roles and events, and `fonts` the fonts
+of this computer. Read `options` first: it is always right for the version that runs.
+
+| Operation | What it does |
+| --- | --- |
+| style | changes only what `settings` says (`look`, `design`, `textSize`, `opacity`...). `null` takes a change away. Another `look` starts from itself |
+| undo, redo | a step back or forward, up to 30, the ones made by hand too |
+| reset | the look as it is, without the changes |
+| copyLook | takes the look of the window in `from` |
+| test | sends made-up lines to this window alone: `count` (1 to 50) different ones, or your own in `lines`, `every` that many milliseconds. The answer says which it shows and which filter hides the others |
+| shot | a picture, to see what came of it |
+
+A line of `test` has any of `user`, `platform`, `text`, `role`, `color`, `reply`, `badges`, `kind` (message, follow, gift,
+sub, raid...) and `args` for the values of an event: `{"op":"test","lines":[{"user":"Ana","platform":"kick","text":"hi",
+"role":"moderator"},{"kind":"gift","platform":"tiktok"}]}`. No chat and no action hears of them.
+
+`design` has only the changes: `{}` is the look as it is. For names on the right in 30% of the width, and messages on the
+left in the rest, send
+`{"op":"style","settings":{"look":"columns","design":{"nameWidth":30,"name":{"align":"right"},"message":{"align":"left"}}}}`.
+
+| Keys of `design` | Values |
+| --- | --- |
+| arrange, nameWidth | line, columns or stacked, and 10 to 80 (% for the names' column) |
+| order | time, platform, avatar, badges and name, each once |
+| hang, tight | booleans: lines after the first start under the words, and no room between messages |
+| time, name, message, event, reply | hide, font (a family, or mono), size (6 to 96, 0 follows textSize), bold, italic, underline, caps, color, back, align (left, center, right), outline, outlineColor, after (what follows a name) |
+| platform, avatar, badges, emotes | hide, size (8 to 160, 0 follows textSize), square, aside |
+| row | fill, border, borderColor, round, padX, padY, gap, fit, align, frame (none, retro or desk) |
+| title | back, behind the name when it is over the message |
+
+Colors are `#rrggbb`, `user` for the person's own, or empty for the look's.
 
 ## Face filters
 

@@ -4,8 +4,9 @@ A chat beside any page with an AI agent that is already installed on your comput
 on screen, and build or change things: a whole look, alerts, commands, scenes in OBS. It is off until you
 turn it on in **AI & MCP**, and while off nothing of it runs.
 
-Streamerz has no AI service of its own and needs no key: it starts the agent you use (Claude Code, Codex,
-OpenCode, Gemini CLI or any that speaks the Agent Client Protocol) with the login that agent already has.
+This chat needs no key: it starts the agent you use (Claude Code, Codex, OpenCode, Gemini CLI or any that speaks the
+Agent Client Protocol) with the login that agent already has. Your actions can also ask an [AI service](#ai-services)
+with a key of yours, or a model that runs on this computer.
 
 ## Agent and model
 
@@ -117,19 +118,22 @@ with the MCP tool `recipes`.
 
 ## In your actions
 
-The same agents can work inside your actions, with no chat open and no window. Three steps do it, and they go
-with every other step Streamerz has:
+An AI can work inside your actions, with no chat open and no window: one of the same agents, or an
+[AI service](#ai-services). Three steps and a trigger do it, and they go with every other step Streamerz has:
 
 | Step | What it gives |
 | --- | --- |
 | **Get Recent Chat** | What was said since it last ran, or in the last minutes |
 | **Ask AI** | An answer in variables: a text, yes or no, a number, several values, or a list |
 | **For Each** | Runs your steps for each item of a list, as the viewer the item is about |
+| **Chat Gathered** (trigger) | Messages worth an answer, a few at a time: with your words, questions, or said to you |
 
 Some things they make:
 
 - **Every 5 minutes, kind viewers win points and rude ones lose them.** Timer, Get Recent Chat, Ask AI (a list,
   `change = -10 to 10`), For Each with Global (Set) on the user. The template **Nice or naughty (AI)** is this one, ready to change.
+- **Chat gets answers.** Chat Gathered, Ask AI (a list, `answer = the reply`), For Each with Reply. See
+  [An AI that answers chat](#an-ai-that-answers-chat).
 - **What did I miss?** `!recap`, Get Recent Chat (the last 10 minutes), Ask AI (a text, reading `%chatLog%`), Reply.
 - **The room follows the chat.** Timer, Get Recent Chat, Ask AI (one word for the mood), Switch, and a scene, a light or a sound for each.
 - **Is this a question for me?** For a small chat, on each message: Ask AI (yes or no, reading `%message%`), If/Else, and a pin or a sound.
@@ -140,12 +144,58 @@ You can also just ask for it: the assistant knows these steps.
 
 What to know:
 
-- It works with Claude Code and Codex, which can be kept from every tool. What viewers write can ask for anything, so
+- It works with any AI service, and with Claude Code and Codex, which can be kept from every tool. What viewers write can ask for anything, so
   the agent reads it with nothing in its hands, and only the values you asked for come back, inside your range.
 - `%chatText%` has numbers in place of names. `%chatLog%` has the names.
-- Each question counts towards your own limits with that agent. The quick model is used unless you pick one, and
-  nothing is asked while nobody writes.
+- Each question counts towards your own limits with that agent, or is billed to your account with that service. The
+  quick model is used unless you pick one, and nothing is asked while nobody writes.
 - When there is no answer, the action stops, says so once, and the chat waits for the next time.
+
+## AI services
+
+**AI & MCP**, **AI Services**, **Add AI service**. Pick one, paste a key from your account there, and save: Streamerz reads
+which models it has and picks the newest small one, which is quick, cheap and enough for chat. **Test** asks it one word.
+
+| Service | Needs |
+| --- | --- |
+| Anthropic, OpenAI, Google Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI | A key. Questions are billed to your account there |
+| Ollama, LM Studio | A model downloaded in it. It runs on your computer: no key, no cost for each question, but it uses your graphics card while you play |
+| Another | The address of any service that speaks OpenAI's chat completions |
+
+- The key is encrypted with your other logins, goes only to that service, and only over https (plain http is accepted on this
+  computer and its own network). No assistant can read it or set it, and changing the address drops it.
+- Each service has **limits**: 60 questions an hour and 300,000 tokens a day, until you change them. After that it stays
+  quiet until the next hour or day.
+- The table shows what each was asked today and this month, and what that cost when you fill in the prices.
+- The one marked **default** is asked when a step names none. With no default, the agent installed here is.
+
+## An AI that answers chat
+
+Add the template **AI answers chat**. It hears what is said to you or the bot and what starts with `!ask`, gathers it for 10
+seconds, and answers it all with one question, as replies. Its settings:
+
+- **What it answers**: mentions, your words, every question, or everything. Bots and commands are left out.
+- **What it says**: what it knows (schedule, rules, links) and how it talks. Turn off **Answer in chat** to try it: what
+  it would say goes to the Log page only.
+- **How often**: how long it gathers, how many messages don't wait for that, the most answers each time, the rest between two
+  times, and how long before the same viewer counts again.
+- **Which AI**: a service, an agent and a model, by name.
+
+A message that a moderator deleted is never answered, and neither is what Streamerz itself said.
+
+### What it costs
+
+You pay for what is read and what is written, in tokens (about four letters each). One message with its instructions is some
+900 read and 60 written, so message by message, a 3 hour stream costs about:
+
+| Chat | A small model (US$ 0.10 and 0.50 a million) | A large one (US$ 4 and 20 a million) |
+| --- | --- | --- |
+| 20 messages a minute | US$ 0.40 | US$ 17 |
+| 300 messages a minute | US$ 6.50 | US$ 260 |
+
+Reading everything is cheap only with a small model and a small chat. Hearing only what is meant for it, and asking once for
+several messages, takes most of that away: the instructions are paid for once each time, and not for every message. Prices
+change, so see the service's own page.
 
 ## What it sees
 

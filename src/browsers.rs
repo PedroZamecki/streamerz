@@ -864,14 +864,19 @@ impl Browser {
 
     /// Reuse the selected browser's data and last-used profile, including a running instance.
     pub(crate) fn command(&self, url: &str) -> std::process::Command {
+        let profile = (!self.is_firefox_based()).then(|| self.preferred_profile()).flatten();
+        self.profile_command(url, profile.as_deref())
+    }
+
+    pub(crate) fn profile_command(&self, target: &str, profile: Option<&str>) -> std::process::Command {
         let mut c = std::process::Command::new(&self.exe);
         if !self.is_firefox_based() {
             c.arg(format!("--user-data-dir={}", self.data.display()));
-            if let Some(profile) = self.preferred_profile() {
+            if let Some(profile) = profile {
                 c.arg(format!("--profile-directory={profile}"));
             }
         }
-        c.arg(url).env_remove("GDK_BACKEND");
+        c.arg(target).env_remove("GDK_BACKEND");
         #[cfg(not(windows))]
         {
             let rel = KNOWN.iter().find(|k| k.0 == self.name).map(|k| k.4);

@@ -353,6 +353,13 @@ pub struct Config {
         skip_serializing_if = "core::ai_assistant::Settings::is_default"
     )]
     pub ai_assistant: core::ai_assistant::Settings,
+    /// AI services asked with the streamer's own key, by id.
+    #[serde(
+        default,
+        rename = "aiServices",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub ai_services: core::ai_service::Services,
     /// What a new release does: ask first, install in the background, or nothing.
     pub updates: update::Updates,
     pub notifications: notify::Settings,
@@ -428,6 +435,7 @@ impl Default for Config {
             modules_off: Vec::new(),
             workspace: Default::default(),
             ai_assistant: Default::default(),
+            ai_services: Default::default(),
             spotify: spotify::SpotifyConfig::default(),
             pear: pear::PearConfig::default(),
             tiktok: tiktok::TikTokConfig::default(),
@@ -462,6 +470,9 @@ pub struct WindowState {
     /// Chat: hide the time, hide the badges.
     pub chat_no_time: bool,
     pub chat_no_badges: bool,
+    /// The most badges drawn beside a name (all of them are in the person's card).
+    #[serde(default = "badge_limit_default")]
+    pub chat_badge_limit: u8,
     /// Emotes keep still (their first frame) in the chat and the user card.
     pub chat_still_emotes: bool,
     /// The chat doesn't hold still under the mouse (it does by default, as on Twitch).
@@ -470,6 +481,10 @@ pub struct WindowState {
     /// YouTube chat: show user tag (@handle) instead of plain display name.
     #[serde(default = "chat_youtube_tag_default")]
     pub chat_youtube_tag: bool,
+    /// Link previews in Chat and in the user card, except for sites the reader turned off.
+    pub chat_links: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chat_links_off: Vec<String>,
     /// Platforms where the individual chat box sends as broadcaster instead of bot-with-fallback.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat_as_broadcaster: Vec<String>,
@@ -620,6 +635,24 @@ pub struct EmoteUse {
     pub count: u32,
 }
 
+/// The most badges the Chat options take.
+const MOST_BADGES: u8 = 10;
+
+fn badge_limit_default() -> u8 {
+    3
+}
+
+impl WindowState {
+    /// How many badges a chat line has at most (0: they are off).
+    fn badges_shown(&self) -> usize {
+        if self.chat_no_badges {
+            0
+        } else {
+            usize::from(self.chat_badge_limit.clamp(1, MOST_BADGES))
+        }
+    }
+}
+
 fn chat_youtube_tag_default() -> bool {
     true
 }
@@ -636,9 +669,12 @@ impl Default for WindowState {
             maximized: false,
             chat_no_time: false,
             chat_no_badges: false,
+            chat_badge_limit: badge_limit_default(),
             chat_still_emotes: false,
             chat_no_hover_pause: false,
             chat_youtube_tag: true,
+            chat_links: true,
+            chat_links_off: Vec::new(),
             chat_as_broadcaster: Vec::new(),
             chat_hidden: Vec::new(),
             floating_windows: Vec::new(),
@@ -1256,6 +1292,7 @@ fn save_later(c: &Config) {
 fn wait_for_saves_within(most: std::time::Duration) {
     SAVES.finish(most);
     core::ai_assistant::wait_for_saves(most);
+    core::ai_service::wait_for_saves(most);
     songrequests::wait_for_saves(most);
 }
 

@@ -10,7 +10,7 @@ actions waits for it.
 ## Set it up
 
 1. Connect Streamerz to the OBS on this computer (**Stream Apps**) and have a camera in a scene.
-2. Open **Face filters** and press **Install**. Streamerz shows where the add-on goes and asks first. OBS must be closed.
+2. Open **Face filters** and press **Install**. Streamerz shows where the add-on goes and asks first. You can leave OBS running until you are ready to restart it.
 3. Start OBS and press a look.
 
 The add-on is a plugin file of its own (`streamerz-face`, about 7 MB). OBS works the same without it, and to remove it
@@ -33,7 +33,10 @@ delete that file from OBS's plugin folder.
   there. If the graphics card ever fails, the whole picture is hidden or blurred until it is back, never your room shown.
   Hands and loose hair can flicker a little, more so in the dark.
 - Some looks wait for you: open your mouth for the rainbow, smile for the hearts, wink for the stars, send a kiss.
-- Everything stays on until you take it off or OBS closes. While Streamerz is open it puts it on again when OBS returns.
+- OBS saves lasting looks in its scene collection. Timed looks end in OBS and never replay after a restart.
+- In OBS alone, open **Docks > Streamerz gallery**, pick a camera and click a look or an effect. **Import** adds your own.
+  Bind shortcuts in Settings, Hotkeys. Stream Deck, Streamer.bot and scripts can also send
+  [vendor requests](https://github.com/PedroZamecki/streamerz-obs/blob/main/docs/PROTOCOL.md).
 
 To make a look of your own, see [Looks of your own](FACE-LOOKS.md).
 
@@ -109,3 +112,10 @@ No picture came late. **Measure** on the page shows what it takes on your comput
 | A look slips when you move fast | Choose **Automatic** or **Always exact**, and leave the longest delay in **Advanced** at 50 ms or more. |
 | Your lips and your voice don't match | **Advanced** says which microphone waits with the camera. |
 | The camera is slow or late | **Camera speed**, Check. See above. |
+
+## One-shot effects
+
+Choose BONK, Duck, Pie, Abduct or Tomato in the OBS filter, or bind their hotkeys in OBS.
+Play Face Effect (99794) picks a camera and effect. Size is 10 to 300 percent and speed is 25 to 400 percent.
+Stop Face Effect (99795) ends the effect on that camera. Use the BONK or duck chat template to get started.
+To make your own effect, see [Make a one-shot effect](FACE-LOOKS.md#make-a-one-shot-effect).

@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// The Streamer.bot API level copied (GetInfo/Hello report it, so version-checking clients work).
 pub const API_VERSION: &str = "1.0.7";
-const EVENTS: &str = include_str!("events.json");
+pub const EVENTS: &str = include_str!("events.json");
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -651,6 +651,8 @@ const CATALOG_KEYS: &[&str] = &[
     "obs.scenes",
     "obs.sources",
     "obs.outputs",
+    "obs.face_looks",
+    "obs.face_effects",
     "twitch.rewards",
     "kick.rewards",
     "sound.devices",
@@ -689,10 +691,12 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
         return Some(error(&id, "Authentication required to use this method"));
     }
     Some(match kind {
-        "StreamerzFloatingChat" if req["op"] != "shot" => match crate::core::floating::request(e, req) {
-            Ok(v) => ok(&id, v),
-            Err(err) => error(&id, &err),
-        },
+        "StreamerzFloatingChat" if req["op"] != "shot" && req["op"] != "fonts" => {
+            match crate::core::floating::request(e, req) {
+                Ok(v) => ok(&id, v),
+                Err(err) => error(&id, &err),
+            }
+        }
         "StreamerzPrompts" => {
             let prompts = if private_pipe {
                 crate::core::prompts::list()
@@ -725,6 +729,18 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 Err(err) => refused(&id, &err),
             }
         }
+        "StreamerzEntityForm" | "StreamerzEditEntity" | "StreamerzEntityDraft"
+            if get("kind").starts_with("ai_service:") =>
+        {
+            match crate::core::ai_service::page::entity(e, req) {
+                Ok(v) => ok(&id, v),
+                Err(err) => refused(&id, &err),
+            }
+        }
+        "StreamerzAiServices" => match crate::core::ai_service::page::request(e, req) {
+            Ok(v) => ok(&id, v),
+            Err(err) => error(&id, &err),
+        },
         "StreamerzEntityForm" if crate::core::overlays::handles(get("kind")) => {
             match crate::core::overlays::form_for(e, req) {
                 Ok(value) => ok(&id, value),
@@ -1543,6 +1559,13 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 error(&id, "Unknown platform")
             } else {
                 e.simulate_chat_connection(platform, req.get("connected").and_then(Value::as_bool));
+                if platform == "tiktok" {
+                    if e.chat_connected(platform) {
+                        crate::tiktok_bridge::recover(e, false);
+                    } else {
+                        e.tiktok_bridge.stop_recovery();
+                    }
+                }
                 ok(&id, json!({}))
             }
         }
@@ -2516,7 +2539,13 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
             None => error(&id, "item: an object"),
         },
 
-        "StreamerzFloatingChat" if req["op"] == "shot" => match crate::core::floating::shot(e, req).await {
+        "StreamerzFloatingChat" if req["op"] == "shot" || req["op"] == "fonts" => {
+            match crate::core::floating::told(e, req).await {
+                Ok(v) => ok(&id, v),
+                Err(err) => error(&id, &err),
+            }
+        }
+        "StreamerzWait" => match crate::core::wait::request(e, req).await {
             Ok(v) => ok(&id, v),
             Err(err) => error(&id, &err),
         },
@@ -3700,6 +3729,8 @@ mod tests {
     /// later public read, and those can't make Streamerz ask OBS for one either.
     #[test]
     fn a_real_obs_picture_reaches_only_the_window_pipe() {
+        // A window closed by another test would close the studio of this one.
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
             let config: crate::Config = serde_json::from_value(
                 json!({"obs": {"connections": [{"id": "c1", "name": "OBS", "host": "127.0.0.1"}]}}),
@@ -3747,6 +3778,8 @@ mod tests {
     /// the raw feed's size follows the quality picked.
     #[test]
     fn a_layer_picture_follows_its_own_rate_and_the_feed_its_quality() {
+        // A window closed by another test would close the studio of this one.
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
             let config: crate::Config = serde_json::from_value(
                 json!({"obs": {"connections": [{"id": "c1", "name": "OBS", "host": "127.0.0.1"}]}}),

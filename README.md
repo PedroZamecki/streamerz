@@ -105,7 +105,7 @@ The Flatpak and the packages are updated by the system instead, so they don't lo
 
 The **Add-ons** page has everything Streamerz downloads: the OBS module, the browser extension and the voices. It
 shows what you have and what's newest, how far a download is, and can stop, update or remove it. The module
-and the extension are checked against their signatures. OBS's files change only after you agree, with OBS closed.
+and the extension are checked against their signatures. OBS's files change only after you agree. You can keep OBS open and restart it later to load the update.
 
 The window is drawn by the GPU. When the GPU can't draw it (no driver, an old card, a virtual machine, a
 remote desktop), Streamerz draws it on the processor instead, by itself: Direct3D's WARP on Windows,

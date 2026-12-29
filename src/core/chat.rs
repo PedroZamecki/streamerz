@@ -6,6 +6,7 @@
 //! bumps the generation and the next answer is the whole list. `StreamerzChat` carries the operations
 //! (`send`, `act`, `card`, `clear`, `show`, `images`), the same for any frontend and for MCP.
 
+use crate::engine::badge::{self, Badge};
 use crate::{
     engine::{
         chatlog::{platform_name, Line, Moderate, SourceChannel, PLATFORMS},
@@ -31,6 +32,7 @@ const EMOTES_RECHECK: Duration = Duration::from_secs(60);
 #[derive(PartialEq)]
 struct LookStamp {
     emotes_rev: usize,
+    links_rev: u64,
     locale: &'static str,
     memory_saver: bool,
     roles: [(u8, String); 4],
@@ -335,11 +337,15 @@ fn fold_emote(out: &mut Vec<Value>, plain: &mut String, word: &str, url: String,
             return;
         }
     }
-    out.push(json!({"e": word, "u": url, "big": big}));
+    let mut part = json!({"e": word, "u": url, "big": big});
+    if let Some(width) = crate::emotes::width(kind) {
+        part["w"] = width.into();
+    }
+    out.push(part);
 }
 
 /// What words are made of: text and pictures (emotes, emoji), in order. A part is `{"t": text}` or
-/// `{"e": name, "u": picture URL}` (with optional `mods`, `over`, `bits`, `color`, `raw` when `fold`
+/// `{"e": name, "u": picture URL}` (with optional `w`, its width for its height, `mods`, `over`, `bits`, `color`, `raw` when `fold`
 /// is true); `big` marks the emote drawn large (the word at `big_word`).
 fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value> {
     build_parts_with(text, lookup, big_word, true)
@@ -479,8 +485,9 @@ pub fn preview(engine: &Rc<Engine>, platform: &str, text: &str) -> Vec<Value> {
     }
 }
 
-/// The badges a chatter wears: key, the name to show, the picture (empty: draw an icon instead).
-fn badges(engine: &Rc<Engine>, line: &Line) -> Vec<Value> {
+/// The badges a chatter wears, `most` of them: key, the name to show, the picture (empty: draw an icon instead),
+/// and for TikTok's labels the words in them and their colours.
+fn badges(engine: &Rc<Engine>, line: &Line, most: usize) -> Vec<Value> {
     let roles;
     let wearing = if line.badges.is_empty() {
         if line.source_channel.is_some() {
@@ -494,18 +501,18 @@ fn badges(engine: &Rc<Engine>, line: &Line) -> Vec<Value> {
         ]
         .into_iter()
         .filter(|role| role.1)
-        .map(|role| (role.0.to_owned(), String::new()))
-        .collect();
+        .map(|role| Badge::new(role.0, ""))
+        .collect::<Vec<_>>();
         &roles
     } else {
         &line.badges
     };
     let shared = line.source_channel.is_some();
-    wearing
-        .iter()
-        .take(6)
-        .map(|(key, url)| {
-            let url = if url.is_empty() && line.platform == "twitch" {
+    badge::shown(wearing, most)
+        .into_iter()
+        .map(|badge| {
+            let key = &badge.key;
+            let url = if badge.url.is_empty() && line.platform == "twitch" {
                 if shared {
                     let set = key.split('/').next().unwrap_or(key);
                     crate::twitch::global_badge_url(key)
@@ -518,7 +525,7 @@ fn badges(engine: &Rc<Engine>, line: &Line) -> Vec<Value> {
                         .unwrap_or_default()
                 }
             } else {
-                url.clone()
+                badge.url.clone()
             };
             let icon = match key.split('/').next().unwrap_or_default() {
                 "broadcaster" | "owner" => "video",
@@ -530,15 +537,64 @@ fn badges(engine: &Rc<Engine>, line: &Line) -> Vec<Value> {
                 "premium" | "prime" => "crown",
                 _ => "award",
             };
-            let mut badge =
-                json!({"key": key, "label": engine.badge_label(&line.platform, key), "url": url, "icon": icon});
+            let look = badge.look.as_deref();
+            let label = match look {
+                Some(look) if !look.name.is_empty() => look.name.clone(),
+                _ => engine.badge_label(&line.platform, key),
+            };
+            let mut model = json!({"key": key, "label": label, "url": url, "icon": icon});
             if let Some(art) = badge_art(&line.platform, key) {
-                badge["art"] = art.into();
+                model["art"] = art.into();
             }
-            badge
+            if let Some(look) = look {
+                for (key, value) in [("text", &look.text), ("back", &look.back), ("edge", &look.edge)] {
+                    if !value.is_empty() {
+                        model[key] = value.as_str().into();
+                    }
+                }
+                if !look.text.is_empty() && look.name.is_empty() && !label.eq_ignore_ascii_case(&look.text) {
+                    model["label"] = format!("{label}: {}", look.text).into();
+                }
+                if look.after {
+                    model["after"] = true.into();
+                }
+            }
+            model
         })
         .collect()
 }
+
+/// kick.com's drawing for who gave this many subs or more.
+const GIFTERS: [(u32, &str); 28] = [
+    (1, "kick-gift-1"),
+    (5, "kick-gift-5"),
+    (10, "kick-gift-10"),
+    (25, "kick-gift-25"),
+    (50, "kick-gift-50"),
+    (100, "kick-gift-100"),
+    (150, "kick-gift-150"),
+    (200, "kick-gift-200"),
+    (250, "kick-gift-250"),
+    (300, "kick-gift-300"),
+    (350, "kick-gift-350"),
+    (400, "kick-gift-400"),
+    (450, "kick-gift-450"),
+    (500, "kick-gift-500"),
+    (550, "kick-gift-550"),
+    (600, "kick-gift-600"),
+    (650, "kick-gift-650"),
+    (700, "kick-gift-700"),
+    (750, "kick-gift-750"),
+    (800, "kick-gift-800"),
+    (850, "kick-gift-850"),
+    (900, "kick-gift-900"),
+    (950, "kick-gift-950"),
+    (1000, "kick-gift-1000"),
+    (2000, "kick-gift-2000"),
+    (3000, "kick-gift-3000"),
+    (4000, "kick-gift-4000"),
+    (5000, "kick-gift-5000"),
+];
 
 /// The platform's own drawing of a badge (a file in `assets/badges`), for the ones that have no picture to fetch.
 pub fn badge_art(platform: &str, key: &str) -> Option<&'static str> {
@@ -565,7 +621,14 @@ pub fn badge_art(platform: &str, key: &str) -> Option<&'static str> {
         ("kick", "staff") => "kick-staff",
         ("kick", "sidekick") => "kick-sidekick",
         ("kick", "subscriber") => "kick-subscriber",
-        ("kick", base) if base.starts_with("sub_gifter") => "kick-sub_gifter",
+        ("kick", "sub_gifter") => {
+            let given = key.split('/').nth(1).and_then(|count| count.parse().ok()).unwrap_or(1);
+            GIFTERS
+                .iter()
+                .rev()
+                .find(|(from, _)| given >= *from)
+                .map_or(GIFTERS[0].1, |(_, art)| art)
+        }
         ("youtube", "owner" | "broadcaster") => "youtube-owner",
         ("youtube", "moderator") => "youtube-moderator",
         ("youtube", "verified") => "youtube-verified",
@@ -650,9 +713,15 @@ fn look_with(engine: &Rc<Engine>, config: &crate::Config, roles: &[(u8, String);
         .map(|(platform, source)| source_avatar(engine, platform, source))
         .collect();
     let hash = super::protocol::fingerprint(&(
-        (&window.chat_hidden, window.chat_no_time, window.chat_no_badges),
+        (&window.chat_hidden, window.chat_no_time, window.badges_shown()),
         (window.chat_youtube_tag, window.chat.save_history, crate::memory_saver()),
         crate::emotes::REV.load(std::sync::atomic::Ordering::Relaxed),
+        (
+            window.chat_links,
+            &window.chat_links_off,
+            super::links::revision(),
+            super::links::twitch_available(config),
+        ),
         crate::i18n::active(),
         (roles, crate::core::moderation_tiktok::chat_rights()),
         crate::twitch::badge_changes(),
@@ -686,8 +755,8 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
     if !line.msg_id.is_empty() {
         put("msgId", line.msg_id.clone().into());
     }
-    if show.badges {
-        let list = badges(engine, line);
+    if show.badges > 0 {
+        let list = badges(engine, line, show.badges);
         if !list.is_empty() {
             put("badges", list.into());
         }
@@ -719,6 +788,12 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
         put("sourceChannel", ch);
     }
     put("parts", parts(line).into());
+    if !line.deleted && line.event.is_empty() {
+        let links = super::links::cards(engine, &line.text, line.seq, show.read_links);
+        if !links.is_empty() {
+            put("links", links.into());
+        }
+    }
     if !line.gif.is_empty() {
         put("gif", line.gif.clone().into());
     }
@@ -772,8 +847,9 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
 pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
     let youtube_tag = engine.config().window.chat_youtube_tag;
     let show = Show {
+        read_links: false,
         time: true,
-        badges: true,
+        badges: engine.config().window.badges_shown(),
     };
     let mut model = line_model(engine, line, youtube_tag, false, &show);
     if let Some(model) = model.as_object_mut() {
@@ -805,8 +881,10 @@ pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
 
 /// What the page shows of each line (the chat options).
 struct Show {
+    read_links: bool,
     time: bool,
-    badges: bool,
+    /// How many of each person's (0: none).
+    badges: usize,
 }
 
 fn word_start(text: &str) -> usize {
@@ -1414,6 +1492,7 @@ fn read_page(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         && engine.moderator_bridge.held().is_empty()
         && engine.moderator_bridge.raid_channels().is_empty();
     let look_stamp = LookStamp {
+        links_rev: super::links::revision(),
         emotes_rev: crate::emotes::REV.load(std::sync::atomic::Ordering::Relaxed),
         locale,
         memory_saver,
@@ -1538,8 +1617,9 @@ fn read_page(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .count();
     let first_kept = visible_count.saturating_sub(MOST);
     let show = Show {
+        read_links: true,
         time: !window.chat_no_time,
-        badges: !window.chat_no_badges,
+        badges: window.badges_shown(),
     };
     let can_reply = window.chat.save_history && !memory_saver;
     let youtube_tag = window.chat_youtube_tag;
@@ -2232,7 +2312,7 @@ fn count_use(list: &mut Vec<crate::EmoteUse>, platform: &str, parts: &[Value]) {
     }
 }
 
-/// Send a message to one platform or to every connected one. `replySeq` answers a line.
+/// Send a message to one platform or to every connected one. `replySeq` answers a line, or `msgId` one of `platform`.
 fn send(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let text = request["text"].as_str().unwrap_or_default().trim().to_owned();
     if text.is_empty() {
@@ -2246,9 +2326,17 @@ fn send(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         return Err(tr("chat.sending_disabled").to_owned());
     }
     let target = request["platform"].as_str().unwrap_or("all");
-    let reply_seq = request["replySeq"].as_u64();
-    let (reply, stale_reply_notice) = match reply_seq {
-        Some(seq) => match engine.chat_line(seq) {
+    let msg_id = request["msgId"].as_str().filter(|id| !id.is_empty());
+    if msg_id.is_some() && !PLATFORMS.contains(&target) {
+        return Err("platform: the platform of the message answered".into());
+    }
+    let answered = match (request["replySeq"].as_u64(), msg_id) {
+        (Some(seq), _) => Some(engine.chat_line(seq)),
+        (None, Some(id)) => Some(engine.chat_line_of(target, id)),
+        (None, None) => None,
+    };
+    let (reply, stale_reply_notice) = match answered {
+        Some(line) => match line {
             Some(line) if !line.deleted && !line.note && !line.welcome => (Some(line), None),
             Some(line) if line.deleted => (None, Some(tr("chat.reply_deleted").to_owned())),
             _ => (None, Some(tr("chat.reply_left_log").to_owned())),
@@ -2841,14 +2929,20 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let skip = said.len().saturating_sub(40);
     let config = engine.config();
     let show = Show {
+        read_links: true,
         time: !config.window.chat_no_time,
-        badges: !config.window.chat_no_badges,
+        badges: config.window.badges_shown(),
     };
     let messages: Vec<Value> = said
         .iter()
         .skip(skip)
         .map(|said| line_model(engine, said, true, false, &show))
         .collect();
+    pending |= messages.iter().any(|m| {
+        m["links"]
+            .as_array()
+            .is_some_and(|links| links.iter().any(|l| l["state"] == "pending"))
+    });
     let role = if line.broadcaster {
         tr("chat.card_broadcaster")
     } else if line.moderator {
@@ -2893,7 +2987,7 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "platform": platform, "platformName": platform_name(&platform), "color": name_color(&line), "role": role,
         "quickActions": quick_actions(&config, QUICK_SCOPES[1]),
         "picture": picture, "banner": banner, "created": created, "facts": shown, "messages": messages, "groups": groups,
-        "badges": badges(engine, &line), "acts": actions(&line, false).into_iter().filter(|act| !matches!(*act, "copy" | "pin" | "unpin")).chain(card_extras(engine, &line)).collect::<Vec<_>>(),
+        "badges": badges(engine, &line, usize::MAX), "acts": actions(&line, false).into_iter().filter(|act| !matches!(*act, "copy" | "pin" | "unpin")).chain(card_extras(engine, &line)).collect::<Vec<_>>(),
         "handle": handle(&line), "createdText": if created.is_empty() { String::new() } else { trf("card.created_on", &[("date", &created)]) }, "groupsLabel": tr("card.groups"), "noGroups": tr("card.no_groups"),
         "groupsTip": tr("card.groups_tip"), "recent": tr("card.recent"),
         // TikTok's card mutes for 5 minutes (its longest timed mute) and blocks instead of banning.
@@ -2945,6 +3039,12 @@ pub fn options(engine: &Rc<Engine>) -> Vec<Value> {
             tr("chat.opt_badges"),
             "",
             json!({"type": "switch", "value": !window.chat_no_badges}),
+        ),
+        row(
+            "chat_badge_limit",
+            tr("chat.opt_badge_limit"),
+            tr("chat.opt_badge_limit.about"),
+            json!({"type": "text", "value": window.chat_badge_limit.to_string()}),
         ),
         row(
             "chat_animated",
@@ -3024,9 +3124,30 @@ pub fn options(engine: &Rc<Engine>) -> Vec<Value> {
             ));
         }
     }
+    let mut links = vec![row(
+        "chat_links",
+        tr("chat.opt_links"),
+        if saver {
+            tr("chat.links_saver")
+        } else {
+            tr("chat.links_about")
+        },
+        json!({"type":"switch","value": window.chat_links && !saver, "enabled": !saver}),
+    )];
+    if window.chat_links && !saver {
+        for (site, name) in super::links::SITES {
+            links.push(row(
+                &format!("chat_links_{site}"),
+                name,
+                "",
+                json!({"type":"switch","value":!window.chat_links_off.iter().any(|s| s==site)}),
+            ));
+        }
+    }
     vec![
         json!({"title": "", "icon": "message-square", "rows": rows}),
         json!({"title": tr("settings.chat"), "icon": "sliders-horizontal", "rows": keep}),
+        json!({"title": tr("chat.links"), "icon": "external-link", "rows": links}),
     ]
 }
 
@@ -3040,6 +3161,37 @@ pub fn set_option(engine: &Rc<Engine>, key: &str, value: &Value) -> Result<Value
             .ok_or_else(|| format!("{key}: a whole number"))
     };
     match key {
+        "chat_links" => {
+            let on = on()?;
+            if crate::memory_saver() && on {
+                return Err(tr("chat.links_saver").to_owned());
+            }
+            engine.change(|c| c.window.chat_links = on);
+        }
+        "chat_links_off" => {
+            let sites: Vec<String> =
+                serde_json::from_value(value.clone()).map_err(|_| "Expected a list of site names")?;
+            if sites
+                .iter()
+                .any(|s| !super::links::SITES.iter().any(|(site, _)| s == site))
+            {
+                return Err("Unknown link preview site".to_owned());
+            }
+            engine.change(|c| c.window.chat_links_off = sites);
+        }
+        _ if key.starts_with("chat_links_") => {
+            let site = &key["chat_links_".len()..];
+            if !super::links::SITES.iter().any(|(id, _)| *id == site) {
+                return Err(format!("Unknown link preview site {site}"));
+            }
+            let on = on()?;
+            engine.change(|c| {
+                c.window.chat_links_off.retain(|s| s != site);
+                if !on {
+                    c.window.chat_links_off.push(site.to_owned());
+                }
+            });
+        }
         "chat_time" => {
             let on = on()?;
             engine.change(|config| config.window.chat_no_time = !on);
@@ -3047,6 +3199,10 @@ pub fn set_option(engine: &Rc<Engine>, key: &str, value: &Value) -> Result<Value
         "chat_badges" => {
             let on = on()?;
             engine.change(|config| config.window.chat_no_badges = !on);
+        }
+        "chat_badge_limit" => {
+            let most = number()?.clamp(1, u64::from(crate::MOST_BADGES)) as u8;
+            engine.change(|config| config.window.chat_badge_limit = most);
         }
         "chat_animated" => {
             let on = on()?;
@@ -3552,7 +3708,7 @@ mod tests {
     fn badges_without_a_picture_have_their_platforms_own_art() {
         assert_eq!(badge_art("kick", "kick:broadcaster"), Some("kick-broadcaster"));
         assert_eq!(badge_art("kick", "moderator"), Some("kick-moderator"));
-        assert_eq!(badge_art("kick", "sub_gifter/25"), Some("kick-sub_gifter"));
+        assert_eq!(badge_art("kick", "sub_gifter/25"), Some("kick-gift-25"));
         assert_eq!(badge_art("youtube", "owner"), Some("youtube-owner"));
         assert_eq!(badge_art("tiktok", "tiktok:host"), Some("tiktok-host"));
         // Twitch has real pictures only; another platform's art is never used for it.
@@ -4041,7 +4197,7 @@ mod tests {
                 .iter()
                 .filter_map(|tab| tab["id"].as_str())
                 .collect();
-            assert_eq!(tabs, ["favorites", "emoji"]);
+            assert_eq!(tabs, ["favorites", "platform", "emoji"]);
             assert_eq!(picker["active"], "emoji");
             let first = &picker["sections"][0]["emotes"][0];
             assert!(first[1].as_str().unwrap().starts_with("https://"), "{first}");
@@ -4146,13 +4302,73 @@ mod tests {
     }
 
     #[test]
+    fn previews_are_lazy_filtered_and_shared_with_the_user_card() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            engine.dev_mode();
+            engine.change(|c| c.window.chat.save_history = true);
+            let text="Watch (https://youtu.be/dQw4w9WgXcQ?si=test), https://youtu.be/dQw4w9WgXcQ https://www.twitch.tv/videos/123 https://soundcloud.com/forss/flickermood";
+            let mut line = Line {
+                platform: "twitch".into(),
+                text: text.into(),
+                ..Default::default()
+            };
+            let show = Show {
+                read_links: true,
+                time: true,
+                badges: 0,
+            };
+            let model = |line: &Line| line_model(&engine, line, false, false, &show);
+            line.deleted = true;
+            assert!(model(&line)["links"].is_null());
+            line.deleted = false;
+            line.note = true;
+            assert!(model(&line)["links"].is_null());
+            line.note = false;
+            line.event = "Follow".into();
+            assert!(model(&line)["links"].is_null());
+            line.event.clear();
+            assert_eq!(overlay_line(&engine, &line, "")["links"][0]["state"], "plain");
+            engine
+                .inject_chat("twitch", "Sam", "23", "viewer", text, &json!({}))
+                .unwrap();
+            let first = read(&engine, &json!({})).unwrap()["chat"].clone();
+            let links = &first["lines"][0]["links"];
+            assert_eq!(links.as_array().unwrap().len(), 2);
+            assert_eq!(
+                links[0],
+                json!({"site":"youtube","siteName":"YouTube","kind":"video",
+                "url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","state":"pending","title":"","by":"","thumb":"","duration":0})
+            );
+            assert_eq!(links[1]["state"], "plain");
+            let person = card(&engine, &json!({"seq":first["seq"]})).await.unwrap();
+            assert_eq!(&person["card"]["messages"][0]["links"], links);
+            let settings = options(&engine);
+            assert_eq!(settings[2]["rows"].as_array().unwrap().len(), 7);
+            set_option(&engine, "chat_links_youtube", &json!(false)).unwrap();
+            assert_eq!(model(&line)["links"][0]["site"], "twitch");
+            set_option(&engine, "chat_links", &json!(false)).unwrap();
+            assert!(model(&line)["links"].is_null());
+            assert!(set_option(&engine, "chat_links_fake", &json!(true)).is_err());
+            assert!(set_option(&engine, "chat_links_off", &json!(["bogus"])).is_err());
+            let request =
+                json!({"gen":first["gen"],"seq":first["seq"],"have":1,"look":first["look"],"trimmed":first["trimmed"]});
+            let refresh = read(&engine, &request).unwrap();
+            assert_eq!(refresh["chat"]["reset"], true);
+            assert!(refresh["chat"]["lines"][0]["links"].is_null());
+            tokio::task::yield_now().await;
+        });
+    }
+
+    #[test]
     fn the_options_dialog_changes_the_limits_within_range_and_the_shown_chats() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         crate::engine::tests::run(async {
             let engine = crate::engine::tests::engine(json!({"actions": []}));
             engine.change(|config| config.window.chat.save_history = true);
             let sections = options(&engine);
-            assert_eq!(sections.len(), 2);
+            assert_eq!(sections.len(), 3);
             set_option(&engine, "per_platform", &json!("250")).unwrap();
             assert_eq!(engine.config().window.chat.per_platform, 250);
             set_option(&engine, "total", &json!(99_999)).unwrap();
@@ -4528,6 +4744,20 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|l| l["note"] == true && l["text"] == tr("chat.reply_deleted")));
+
+            // 3. By the platform's own id, as an assistant that waited for the message has it.
+            engine
+                .inject_chat("twitch", "Ana", "ana", "viewer", "still here", &json!({}))
+                .unwrap();
+            let line = engine.chat_line(engine.chat_last_seq()).unwrap();
+            let reply = |platform: &str| {
+                let asked = json!({"op": "send", "platform": platform, "text": "hi Ana", "msgId": line.msg_id});
+                request_sync(&engine, asked)
+            };
+            assert_eq!(reply("twitch").unwrap(), json!({"sent": ["twitch"]}));
+            let out = engine.dev_take().unwrap();
+            assert!(out.iter().any(|m| m["replyTo"] == json!(line.msg_id)), "{out:?}");
+            assert!(reply("all").is_err());
         });
     }
 
@@ -4752,8 +4982,9 @@ mod tests {
                 false,
                 false,
                 &Show {
+                    read_links: true,
                     time: true,
-                    badges: true,
+                    badges: 3,
                 },
             );
             assert!(

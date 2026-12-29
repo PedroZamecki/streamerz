@@ -408,7 +408,15 @@ impl WindowsWindowInner {
         Some(0)
     }
 
+    /// Windows sends no press for Print Screen, only its release. A shortcut being recorded needs both.
+    fn press_print_screen(&self, wparam: WPARAM, lparam: LPARAM) {
+        if VIRTUAL_KEY(wparam.loword()) == VK_SNAPSHOT && streamerz_live::shortcut::recording() {
+            self.handle_keydown_msg(wparam, LPARAM(lparam.0 & !(1 << 30)));
+        }
+    }
+
     fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        self.press_print_screen(wparam, lparam);
         let input = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
         })?;
@@ -451,6 +459,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_keyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        self.press_print_screen(wparam, lparam);
         let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
         }) else {
@@ -1633,6 +1642,26 @@ fn parse_normal_key(
     lparam: LPARAM,
     mut modifiers: Modifiers,
 ) -> Option<(Keystroke, bool)> {
+    // RegisterHotKey uses the virtual key. Converting to text first loses keypad,
+    // media and shifted keys. Right Alt with synthetic Ctrl is indistinguishable
+    // from AltGr. A non-extended navigation key can be a keypad key with Num Lock off.
+    if streamerz_live::shortcut::recording() {
+        let extended = lparam.0 & (1 << 24) != 0;
+        let ambiguous = (modifiers.control && is_virtual_key_pressed(VK_RMENU))
+            || (vkey == VK_RETURN && extended)
+            || (!extended && matches!(vkey, VK_HOME | VK_END | VK_PRIOR | VK_NEXT
+                | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_INSERT | VK_DELETE));
+        // The same code is another sign on another layout: it goes along, to be told apart.
+        let sign = match vkey.0 {
+            0xba..=0xe2 => char::from_u32(unsafe { MapVirtualKeyW(vkey.0.into(), MAPVK_VK_TO_CHAR) } & 0xffff)
+                .filter(|c| !c.is_control()),
+            _ => None,
+        };
+        let sign = sign.map(String::from).unwrap_or_default();
+        let key = if ambiguous { String::new() } else { format!("vk:{}{sign}", vkey.0) };
+        return Some((Keystroke { key, modifiers, key_char: None }, false));
+    }
+
     let (key_char, prefer_character_input) = process_key(vkey, lparam.hiword());
 
     let key = parse_immutable(vkey).or_else(|| {

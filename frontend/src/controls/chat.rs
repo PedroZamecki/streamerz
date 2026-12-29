@@ -6,7 +6,7 @@
 //! the page asks for the ones it shows and draws them when they land.
 use super::emotes::{EmotePicker, Picked};
 use super::flow::{Flow, Look};
-use super::images::{Pictures, MAX_PENDING};
+use super::images::{art, Art, Pictures, MAX_PENDING};
 use super::layer::{OnHover, OnTop};
 use super::reads::Reads;
 use super::sections::Sections;
@@ -62,6 +62,11 @@ fn for_each_line_url(line: &Value, mut visit: impl FnMut(&str)) {
     }
     for badge in line["badges"].as_array().into_iter().flatten() {
         if let Some(url) = badge["url"].as_str().filter(|url| !url.is_empty()) {
+            visit(url);
+        }
+    }
+    for link in line["links"].as_array().into_iter().flatten() {
+        if let Some(url) = link["thumb"].as_str().filter(|url| !url.is_empty()) {
             visit(url);
         }
     }
@@ -1511,7 +1516,7 @@ impl ChatView {
     fn card_images(&self, card: &Value) -> HashMap<String, PathBuf> {
         Self::card_urls(card)
             .into_iter()
-            .filter_map(|url| self.images.get(&url).map(|file| (url, file.clone())))
+            .filter_map(|url| self.images.files().get(&url).map(|file| (url.clone(), file.clone())))
             .collect()
     }
 
@@ -1757,10 +1762,17 @@ fn emote_token(token: &InlineTokenContext, owner: &WeakEntity<ChatView>, cx: &Ap
         .into_any_element()
 }
 
-fn picture(file: Option<&PathBuf>, height: f32) -> AnyElement {
-    match file {
-        Some(file) => super::picture::picture(file.clone(), px(height)).into_any_element(),
-        None => div().w(px(height)).h(px(height)).flex_shrink_0().into_any_element(),
+/// A picture `height` tall and `ratio` times as wide, its place while it is on its way, or nothing when it won't
+/// come.
+fn picture(art: Art, height: f32, ratio: f32, cx: &App) -> Option<AnyElement> {
+    match art {
+        Art::File(file) => Some(
+            super::picture::picture(file.clone(), px(height))
+                .ratio(ratio)
+                .into_any_element(),
+        ),
+        Art::Waiting => Some(super::picture::placeholder(px(height * ratio), px(height), cx).into_any_element()),
+        Art::Gone => None,
     }
 }
 
@@ -1829,8 +1841,14 @@ pub(super) fn card_body(
     let label = |key: &str| card["labels"][key].as_str().unwrap_or_default().to_owned();
     let on_banner: Hsla = rgb(0xe4e4e7).into();
     // The banner: their picture behind a dim layer, with the face, the name and when the account began.
-    let face = card["picture"].as_str().and_then(|url| images.get(url));
-    let pictured = card["banner"].as_str().is_some_and(|url| images.contains_key(url));
+    let file = |key: &str| match art(images, card[key].as_str()) {
+        Art::File(file) => Some(file),
+        _ => None,
+    };
+    let face = file("picture");
+    let behind = file("banner");
+    // Its room is kept while it is on its way.
+    let pictured = !matches!(art(images, card["banner"].as_str()), Art::Gone);
     // With no banner of their own the band is only as tall as the face needs (no empty stripe).
     let mut banner = div()
         .relative()
@@ -1840,7 +1858,7 @@ pub(super) fn card_body(
         .overflow_hidden()
         .rounded_t(theme.radius_lg)
         .bg(theme.muted);
-    if let Some(file) = card["banner"].as_str().and_then(|url| images.get(url)) {
+    if let Some(file) = behind {
         banner = banner.child(
             img(file.clone())
                 .id("card-banner")
@@ -2009,12 +2027,15 @@ pub(super) fn card_body(
         .items_center()
         .gap(px(SPACE_XS))
         .min_h(px(HEADER_ROW_HEIGHT));
-    for badge in card["badges"].as_array().into_iter().flatten() {
-        badges = badges.child(badge_icon(
-            badge,
-            images.get(badge["url"].as_str().unwrap_or_default()),
-            22.,
-        ));
+    for (badge_at, badge) in card["badges"].as_array().into_iter().flatten().enumerate() {
+        let label = badge["label"].as_str().unwrap_or_default().to_owned();
+        badges = badges.child(
+            div()
+                .id(("card-badge", badge_at))
+                .flex_shrink_0()
+                .child(badge_icon(badge, images, 22., cx))
+                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx)),
+        );
     }
     let groups = card["groups"].as_array().cloned().unwrap_or_default();
     let named: Vec<String> = groups
@@ -2120,7 +2141,12 @@ pub(super) fn card_body(
         );
     }
     for (at, message) in messages.iter().enumerate() {
-        said = said.child(div().flex().child(line_content(message, images, 900_000 + at, &[], cx)));
+        said = said.child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .child(line_content(message, images, 900_000 + at, &[], cx)),
+        );
     }
     // What actions get for them: a click copies the value.
     let copied = card["copied"].as_str().unwrap_or_default().to_owned();
@@ -2261,25 +2287,68 @@ pub(super) fn card_body(
         )
 }
 
-fn badge_icon(badge: &Value, file: Option<&PathBuf>, size: f32) -> AnyElement {
-    match file {
-        Some(file) => super::picture::picture(file.clone(), px(size))
-            .square()
-            .into_any_element(),
-        None if badge["url"].as_str().is_some_and(|url| !url.is_empty()) => {
-            div().w(px(size)).h(px(size)).flex_shrink_0().into_any_element()
-        }
-        None if badge["art"].is_string() => img(format!("badges/{}.svg", badge["art"].as_str().unwrap_or_default()))
-            .w(px(size))
-            .h(px(size))
-            .flex_shrink_0()
-            .into_any_element(),
-        None => Icon::empty()
-            .path(format!("icons/{}.svg", badge["icon"].as_str().unwrap_or("award")))
-            .size(px(size))
-            .flex_shrink_0()
-            .into_any_element(),
+/// A badge at `size`: its picture, its words in the platform's own colours, or both. A picture on its way keeps
+/// its place; the ones that have none have a drawing or an icon.
+fn badge_icon(badge: &Value, images: &HashMap<String, PathBuf>, size: f32, cx: &App) -> AnyElement {
+    let has = |key: &str| badge[key].as_str().filter(|value| !value.is_empty());
+    let (text, back, edge) = (has("text"), has("back"), has("edge"));
+    let label = text.is_some() || back.is_some();
+    // Beside words the picture leaves a rim of the colour around it.
+    let side = if label { size - 2. } else { size };
+    let picture: Option<AnyElement> = match art(images, has("url")) {
+        Art::File(file) => Some(
+            super::picture::picture(file.clone(), px(side))
+                .square()
+                .into_any_element(),
+        ),
+        Art::Waiting => Some(super::picture::placeholder(px(side), px(side), cx).into_any_element()),
+        Art::Gone if text.is_some() => None,
+        Art::Gone => Some(match has("art") {
+            Some(art) => img(format!("badges/{art}.svg"))
+                .size(px(side))
+                .flex_shrink_0()
+                .into_any_element(),
+            None => Icon::empty()
+                .path(format!("icons/{}.svg", has("icon").unwrap_or("award")))
+                .size(px(side))
+                .flex_shrink_0()
+                .into_any_element(),
+        }),
+    };
+    if !label {
+        return picture.unwrap_or_else(|| div().into_any_element());
     }
+    let theme = cx.theme();
+    div()
+        .h(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .gap(px(2.))
+        .rounded(px(size / 2.))
+        .bg(back.map_or(theme.muted, |hex| color(hex, theme.muted)))
+        .when_some(edge, |pill, hex| pill.border_1().border_color(color(hex, theme.border)))
+        .when(picture.is_some() && text.is_some(), |pill| {
+            pill.pl(px(1.)).pr(px(size * 0.35))
+        })
+        .when(picture.is_none(), |pill| pill.px(px(size * 0.4)))
+        .when(picture.is_some() && text.is_none(), |pill| pill.w(px(size)))
+        .children(picture)
+        .when_some(text, |pill, text| {
+            pill.child(
+                div()
+                    .max_w(px(size * 6.))
+                    .truncate()
+                    .text_size(px((size * 0.66).round()))
+                    .line_height(px(size - 2.))
+                    .font_weight(FontWeight::BOLD)
+                    // The platform's colours are made for white words, on any theme.
+                    .text_color(gpui_kit::white())
+                    .child(text.to_owned()),
+            )
+        })
+        .into_any_element()
 }
 
 /// The one open picture preview. The tooltip owns it, so a closed preview cannot request more files.
@@ -2458,29 +2527,34 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
             );
         }
     }
-    for (index, badge) in line["badges"].as_array().into_iter().flatten().enumerate() {
-        let file = badge["url"].as_str().and_then(|url| images.get(url));
-        let uid = at.wrapping_mul(32).wrapping_add(index);
-        let art = badge["art"].as_str().filter(|_| file.is_none()).map(str::to_owned);
+    let badges: Vec<&Value> = line["badges"].as_array().into_iter().flatten().collect();
+    let badge = |index: usize, badge: &Value| {
+        let file = badge["url"].as_str().and_then(|url| match art(images, Some(url)) {
+            Art::File(file) => Some(file.clone()),
+            _ => None,
+        });
+        let drawn = badge["art"].as_str().filter(|_| file.is_none()).map(str::to_owned);
         let label = badge["label"]
             .as_str()
             .filter(|label| !label.is_empty())
             .unwrap_or_else(|| badge["key"].as_str().unwrap_or_default())
             .to_owned();
-        let tip_file = file.cloned();
-        body = body.child(
-            div()
-                .id(("badge-tip", uid))
-                .h(px(LINE_BODY))
-                .flex()
-                .items_center()
-                .flex_shrink_0()
-                .child(badge_icon(badge, file, 16.))
-                .tooltip(move |_, cx| {
-                    cx.new(|_| PictureTip::new(tip_file.clone(), art.clone(), label.clone(), 48.))
-                        .into()
-                }),
-        );
+        div()
+            .id(("badge-tip", at.wrapping_mul(32).wrapping_add(index)))
+            .h(px(LINE_BODY))
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .child(badge_icon(badge, images, 16., cx))
+            .tooltip(move |_, cx| {
+                cx.new(|_| PictureTip::new(file.clone(), drawn.clone(), label.clone(), 48.))
+                    .into()
+            })
+    };
+    // Some platforms put a few of them after the name.
+    let after = badges.iter().any(|badge| badge["after"] == true);
+    for (index, shown) in badges.iter().enumerate().filter(|(_, badge)| badge["after"] != true) {
+        body = body.child(badge(index, shown));
     }
     let name = line["user"].as_str().unwrap_or_default().to_owned();
     let clickable = line["userId"].as_str().is_some_and(|id| !id.is_empty());
@@ -2489,7 +2563,8 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         .font_weight(FontWeight::BOLD)
         .text_color(name_color)
         .when(clickable, |name| name.cursor_pointer())
-        .child(format!("{name}:"))
+        .child(if after { name.clone() } else { format!("{name}:") })
+        .aria_label(name)
         .test_support()
         .when(clickable, |name| {
             name.on_click(move |_, _, _| {
@@ -2513,6 +2588,9 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
             })
         });
     body = body.child(user);
+    for (index, shown) in badges.iter().enumerate().filter(|(_, badge)| badge["after"] == true) {
+        body = body.child(badge(index, shown));
+    }
     let tint = accent.unwrap_or(theme.primary);
     if let Some(icon) = line["icon"].as_str().filter(|icon| !icon.is_empty()) {
         body = body.child(
@@ -2538,7 +2616,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
             .font_weight(FontWeight::BOLD);
         match line["costIcon"].as_str().filter(|icon| !icon.is_empty()) {
             Some(url) if url.starts_with("http") => {
-                price = price.child(picture(images.get(url), 16.));
+                price = price.children(picture(art(images, Some(url)), 16., 1., cx));
             }
             Some(icon) => {
                 price = price.child(Icon::empty().path(format!("icons/{icon}.svg")).size(px(14.)));
@@ -2548,10 +2626,8 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         body = body.child(price.child(cost.to_string()));
     }
     // The picture an event brings (a reward's emote, a giant one drawn big).
-    if let Some(file) = line["picture"].as_str().and_then(|url| images.get(url)) {
-        let height = if line["huge"] == true { 72. } else { 28. };
-        body = body.child(picture(Some(file), height));
-    }
+    let height = if line["huge"] == true { 72. } else { 28. };
+    body.extend(picture(art(images, line["picture"].as_str()), height, 1., cx));
     let action = line["action"] == true;
     let look = Look {
         color: if action { name_color } else { text_color },
@@ -2612,13 +2688,17 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         } else if let Some(emote) = part["e"].as_str() {
             let size = if part["big"] == true { 72. } else { 24. };
             let url = part["u"].as_str().unwrap_or_default();
-            let file = images.get(url);
+            let ratio = part["w"].as_f64().unwrap_or(1.) as f32;
+            let file = art(images, Some(url));
             let mods = super::picture::Mods::from_json(&part["mods"]);
             let overlays: Vec<PathBuf> = part["over"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|over| over["u"].as_str().and_then(|u| images.get(u).cloned()))
+                .filter_map(|over| match art(images, over["u"].as_str()) {
+                    Art::File(file) => Some(file.clone()),
+                    _ => None,
+                })
                 .collect();
             let bits = part["bits"].as_u64();
             let cheer_color = part["color"]
@@ -2627,7 +2707,31 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                 .unwrap_or(tint);
             emotes += 1;
             body = body.child(match file {
-                Some(file) => {
+                Art::Waiting => {
+                    let wide = if mods.is_wide() { 2. } else { 1. };
+                    let name = emote.to_owned();
+                    let place = div()
+                        .id(("emote-tip", at.wrapping_mul(128).wrapping_add(emotes)))
+                        .aria_label(name.clone())
+                        .flex()
+                        .items_start()
+                        .gap(px(SPACE_XS))
+                        .flex_shrink_0()
+                        .child(super::picture::placeholder(px(size * ratio * wide), px(size), cx))
+                        .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx));
+                    match bits {
+                        Some(bits) => place
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(cheer_color)
+                                    .child(bits.to_string()),
+                            )
+                            .into_any_element(),
+                        None => place.into_any_element(),
+                    }
+                }
+                Art::File(file) => {
                     let tip_file = file.clone();
                     let tip_name = emote.to_owned();
                     let tip_platform = line["platform"].as_str().unwrap_or_default().to_owned();
@@ -2635,6 +2739,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                     let emote_uid = at.wrapping_mul(128).wrapping_add(emotes);
                     let fallback_name = emote.to_owned();
                     let base = super::picture::picture(file.clone(), px(size))
+                        .ratio(ratio)
                         .mods(mods)
                         .fallback(move || div().text_color(muted).child(fallback_name.clone()).into_any_element());
                     let visual: AnyElement = if overlays.is_empty() {
@@ -2683,7 +2788,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                     }
                     wrap.into_any_element()
                 }
-                None => match bits {
+                Art::Gone => match bits {
                     Some(_) => div()
                         .font_weight(FontWeight::BOLD)
                         .text_color(cheer_color)
@@ -2694,10 +2799,15 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
             });
         }
     }
-    if let Some(file) = line["gif"].as_str().and_then(|url| images.get(url)) {
-        body = body.child(picture(Some(file), 96.));
+    // Its shape is known only once it is here: as wide as most until then, and as tall as it will be.
+    match art(images, line["gif"].as_str()) {
+        Art::File(file) => body = body.child(super::picture::picture(file.clone(), px(96.)).max_width(px(240.))),
+        waiting => body.extend(picture(waiting, 96., 1.25, cx)),
     }
-    content.child(body).into_any_element()
+    content
+        .child(body)
+        .children(super::link_card::cards(line, images, at, cx))
+        .into_any_element()
 }
 
 impl ChatView {
@@ -4255,7 +4365,7 @@ impl ChatView {
                                 .gap(px(SPACE_SM))
                                 .items_center()
                                 .when_some(row["url"].as_str(), |item, url| {
-                                    item.child(picture(self.images.get(url), 20.))
+                                    item.children(picture(art(self.images.files(), Some(url)), 20., 1., cx))
                                 })
                                 .child(
                                     div()
@@ -4673,6 +4783,15 @@ mod tests {
 
         let legacy = json!({"label": "Legacy", "votes": 4, "share": 0.25, "best": false});
         assert_eq!(poll_choice_stat(&legacy, false), (false, "25% (4)".to_owned()));
+    }
+
+    #[test]
+    fn preview_artwork_is_requested_for_chat_and_the_user_card() {
+        let line = json!({"links":[{"thumb":""},{"thumb":"https://i.ytimg.com/cover.jpg"}]});
+        let mut urls = Vec::new();
+        for_each_line_url(&line, |url| urls.push(url.to_owned()));
+        assert_eq!(urls, ["https://i.ytimg.com/cover.jpg"]);
+        assert_eq!(super::ChatView::card_urls(&json!({"messages":[line]})), urls);
     }
 
     #[test]

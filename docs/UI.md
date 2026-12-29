@@ -14,6 +14,7 @@ family and Lucide.
 | Editable entity lists, singleton settings, selection, filtering and actions | `controls/list.rs` |
 | Virtualized tables, cell rendering and matching context menus | `controls/rows.rs` |
 | Schema forms and masked secrets | `controls/form.rs` |
+| Key combinations in forms and settings | `controls/shortcut.rs` |
 | Input, confirmation, choice and report prompts | `controls/prompt.rs` |
 | Validation messages | `controls/notice.rs` |
 | Connection and file health | `controls/health.rs` |
@@ -127,6 +128,7 @@ new that others could use, add it to the right module (or a new one) first, then
 | A list of things to add, edit and delete | `list.rs` (`List`: selection, filter, buttons, right-click menu, form dialogs) | a table and buttons wired by hand |
 | A table | `rows.rs` (`Rows`: virtualised, one action list for buttons and the right-click menu) | a table of its own |
 | A tree (actions, groups, files) | `tree.rs` (`TreePane`: search, button bar, right-click menu, logos) | nested rows drawn by hand |
+| A grid of equal buttons under a list or tree | `grid.rs` (`grid`: measures the words, wraps, folds; `List` and `TreePane` use it) | equal-width buttons sized by a guess |
 | A page of settings or platforms | `sections.rs` (labelled rows, `"card": true` cards) from a core model | a page laid out by hand |
 | A form | `form.rs` (schema fields, placeholders, Browse, secrets with an eye), validated by the core | fields placed by hand, checks in the window |
 | Picking one item of a tree with its description | `picker.rs` (`Picker`) | a list with a separate description |
@@ -250,9 +252,10 @@ writing "disabled" in a column. A list of connections shows each one's live stat
 disconnects the selected one, not only all of them. Give an empty list a useful hint that
 explains what belongs there or how to add it. Use search when it helps users find items in a long list.
 
-Put related actions together in the list's button rows (`controls/list.rs`), which fill the available width
-and fold to icons when narrow.
-On a wide page, a long button row wraps to two rows before folding. A grid folds as one: every button
+Put related actions together in the list's button rows (`controls/list.rs`), which fill the available width.
+They are a grid (`controls/grid.rs`) that measures its longest label: when the page's columns can't hold it
+whole, it takes fewer, evenly filled, on up to three lines (more if the page asks for more), and past that
+folds to icons. A label is never cut. A grid folds as one: every button
 shows its words, or every one only its icon, never a mix. Keep each button's label on the widget when
 it shows only an icon, keep any explanation tooltip while folded, and dim both its text and icon when
 unavailable. Related actions in the same grid need distinct icons when their meaning differs.
@@ -388,6 +391,12 @@ OK). Ask the least: one field per thing asked, its icon and hint saying what goe
 only as they're needed (a list of answers shows two, then one more as the last is filled). Show choices
 with their logos or icons, and grey out with a reason what can't be picked now. A platform picker uses
 the shared select. Put the platform logo to the left of the name in both the selected value and the menu.
+
+For a shortcut, show one keyboard button with the current combination or Record shortcut. A click takes
+the next key with its held modifiers, before dialog or app commands, and swallows its repeats until it is
+let go. Escape, clicking away and losing focus cancel. Keep Clear and a searchable manual list beside it.
+When a key cannot be identified, leave the previous value alone and explain how to pick it. A pair of
+fields keeps its original edit indexes.
 
 A value is set with the control made for it, never typed in a code: a colour is picked (the field's widget
 `color`: a swatch that opens a palette and sliders for hue, saturation, lightness and opacity, with the
@@ -712,7 +721,7 @@ Edit JSON are at the title. At a narrow size the head is above the settings, and
   `DISPLAY=:99 python3 -P dev/ui-smoke.py` visits every page with isolated settings; its disconnected memory
   sample is separate from the live integration budget. The smoke fails when anything on a page or in the
   TikTok setup dialog is cut off sideways (the dev `overflow` command: a painted button, field or box only
-  partly inside its clip); run it in Portuguese too (`--locale pt_BR`), whose words are the longest.
+  partly inside its clip, or a button too narrow for its words); run it in Portuguese too (`--locale pt_BR`), whose words are the longest.
 - Show failures as a `StreamerzError` (`docs/ERRORS.md`): a title, what happened and what to try, never a
   bare string. What a page's action failed with is a red notification (`controls::notice::raise`); it never
   pushes the page down with a card. What a person typed is never "Unexpected error": a refused save says which field and

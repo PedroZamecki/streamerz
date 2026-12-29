@@ -11,6 +11,7 @@ pub const MAX_PENDING: usize = 512;
 
 /// Bounded cache of downloaded image files and pending HTTP(S) picture URLs.
 pub struct Pictures {
+    /// The file of each picture; an empty path is one that won't come.
     files: HashMap<String, PathBuf>,
     unasked: VecDeque<String>,
     asked: VecDeque<String>,
@@ -38,9 +39,10 @@ impl Pictures {
     }
 
     pub fn get(&self, url: &str) -> Option<&PathBuf> {
-        self.files.get(url)
+        self.files.get(url).filter(|file| !file.as_os_str().is_empty())
     }
 
+    /// Every answer had so far, to look into with [`art`].
     pub fn files(&self) -> &HashMap<String, PathBuf> {
         &self.files
     }
@@ -55,7 +57,8 @@ impl Pictures {
 
     /// Queue a picture URL the core can give a file for if it is neither cached nor already queued.
     pub fn want(&mut self, url: &str) {
-        if !askable(url) || self.files.contains_key(url) || self.pending.contains(url) {
+        // One that didn't come is asked for again when something new shows it.
+        if !askable(url) || self.get(url).is_some() || self.pending.contains(url) {
             return;
         }
         while self.unasked.len() + self.asked.len() >= self.max_pending {
@@ -159,7 +162,7 @@ impl Pictures {
         self.asking = false;
         let mut resolved = false;
         for (url, file) in reply["files"].as_object().into_iter().flatten() {
-            if let Some(file) = file.as_str() {
+            if let Some(file) = file.as_str().or((*file == false).then_some("")) {
                 self.files.insert(url.clone(), PathBuf::from(file));
                 if self.pending.remove(url) {
                     resolved = true;
@@ -192,6 +195,27 @@ impl Pictures {
     }
 }
 
+/// Where a picture is at: what is drawn in its place depends on it.
+pub enum Art<'a> {
+    File(&'a PathBuf),
+    /// On its way: its place is kept.
+    Waiting,
+    /// There is none, or it won't come.
+    Gone,
+}
+
+/// The state of the picture at `url` among `files` (a `Pictures`' own, or a copy of some of them).
+pub fn art<'a>(files: &'a HashMap<String, PathBuf>, url: Option<&str>) -> Art<'a> {
+    let Some(url) = url.filter(|url| askable(url)) else {
+        return Art::Gone;
+    };
+    match files.get(url) {
+        Some(file) if file.as_os_str().is_empty() => Art::Gone,
+        Some(file) => Art::File(file),
+        None => Art::Waiting,
+    }
+}
+
 /// A picture the core has a file for: one on the web, or one the program has on the overlay server's
 /// built-in folder (TikTok's smileys).
 fn askable(url: &str) -> bool {
@@ -200,7 +224,7 @@ fn askable(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{askable, Pictures};
+    use super::{art, askable, Art, Pictures};
     use serde_json::json;
     use std::collections::HashSet;
     use std::path::PathBuf;
@@ -243,6 +267,31 @@ mod tests {
             pictures.next_batch(),
             Some(vec!["https://a/1".to_owned(), "https://a/2".to_owned()])
         );
+    }
+
+    #[test]
+    fn a_picture_that_will_not_come_is_told_from_one_on_its_way() {
+        let mut pictures = Pictures::new("chat:images", 4, 10, 10);
+        pictures.want_all(["https://a/1", "https://a/2"]);
+        let _ = pictures.next_batch();
+        assert!(matches!(art(pictures.files(), Some("https://a/1")), Art::Waiting));
+        let _ = pictures.apply_reply(&json!({"files": {"https://a/1": false}}), HashSet::new);
+        assert!(matches!(art(pictures.files(), Some("https://a/1")), Art::Gone));
+        assert!(matches!(art(pictures.files(), Some("https://a/2")), Art::Waiting));
+        assert!(matches!(art(pictures.files(), Some("")), Art::Gone));
+        assert_eq!(pictures.get("https://a/1"), None);
+        pictures.mark_arrived();
+        assert_eq!(
+            pictures.next_batch(),
+            Some(vec!["https://a/2".to_owned()]),
+            "it isn't asked for in a loop"
+        );
+        // A new line with it asks once more.
+        let _ = pictures.apply_reply(&json!({"files": {}}), HashSet::new);
+        pictures.want("https://a/1");
+        assert_eq!(pictures.next_batch(), Some(vec!["https://a/1".to_owned()]));
+        let _ = pictures.apply_reply(&json!({"files": {"https://a/1": "/tmp/1.png"}}), HashSet::new);
+        assert_eq!(pictures.get("https://a/1"), Some(&PathBuf::from("/tmp/1.png")));
     }
 
     #[test]

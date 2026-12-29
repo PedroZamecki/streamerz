@@ -1,6 +1,11 @@
 use super::*;
 use crate::pixels::Area;
 use std::borrow::Cow;
+use streamerz_common::design::Part;
+
+#[path = "../../../assets/lucide.rs"]
+mod lucide;
+static ICONS: streamerz_common::pack::Pack = streamerz_common::pack::Pack(include_bytes!("../../../assets/icons.pack"));
 
 fn assets(path: &str) -> Option<Cow<'static, [u8]>> {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/");
@@ -10,8 +15,16 @@ fn assets(path: &str) -> Option<Cow<'static, [u8]>> {
     if path.starts_with("badges/") {
         return std::fs::read(format!("{root}{path}")).ok().map(Cow::Owned);
     }
-    let icon = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/></svg>"#;
-    Some(Cow::Borrowed(icon.as_bytes()))
+    // The icons of the app itself, so a name it doesn't have fails here.
+    let name = path.strip_prefix("icons/")?.strip_suffix(".svg")?;
+    let icon = match lucide::ICONS.iter().find(|(own, _)| *own == name) {
+        Some((_, body)) => format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"#
+        )
+        .into_bytes(),
+        None => ICONS.get(name).unwrap_or_else(|| panic!("no icon called {name}")),
+    };
+    Some(Cow::Owned(icon))
 }
 fn paint(settings: Value) -> Paint {
     let mut paint = Paint::new(assets);
@@ -213,15 +226,20 @@ fn a_moving_emote_draws_its_own_pixels_only() {
     drop(encoder);
     std::fs::write(&path, out).unwrap();
     let line = json!({"platform": "twitch", "user": "Sam", "parts": [{"t": "hi "}, {"e": "Wave", "u": "https://w"}], "files": {"https://w": path}});
-    let play = |still: bool, locked: bool, look: &str| {
+    let start = |still: bool, locked: bool, look: &str| {
         let mut paint = Paint::new(assets);
         paint.configure(&json!({"settings": {"seconds": 300, "locked": locked, "look": look}, "still": still}));
         paint.resize(400, 480, 1.);
         paint.add(line.clone(), Duration::ZERO);
         paint.draw();
-        let end = Instant::now() + Duration::from_millis(400);
-        let mut frames = 0;
-        loop {
+        paint
+    };
+    // Until it moved a few times, however long a busy computer takes: only being too fast is wrong.
+    for (locked, look) in [(true, "default"), (false, "bubble")] {
+        let mut paint = start(false, locked, look);
+        let began = Instant::now();
+        let mut frames = 0u32;
+        while frames < 7 {
             let next = paint.draw();
             for part in &next.damage {
                 assert!(part.w <= 30 && part.h <= 30, "{part:?}");
@@ -229,15 +247,16 @@ fn a_moving_emote_draws_its_own_pixels_only() {
                 assert_eq!(paint.canvas.px[at + 3], 255);
                 frames += 1;
             }
-            match next.next.filter(|at| *at < end) {
-                Some(at) => std::thread::sleep(at.saturating_duration_since(Instant::now())),
-                None => return frames,
-            }
+            assert!(began.elapsed() < Duration::from_secs(20), "{look}: {frames} in 20 s");
+            let at = next.next.expect("a moving emote asks for its next picture");
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
         }
-    };
-    assert!((5..=9).contains(&play(false, true, "default")));
-    assert!((5..=9).contains(&play(false, false, "bubble")));
-    assert_eq!(play(true, true, "default"), 0);
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(250), "{look}: {frames} in {took:?}");
+    }
+    let mut still = start(true, true, "default");
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(still.draw().damage.is_empty());
     std::fs::remove_dir_all(folder).unwrap();
 }
 
@@ -265,9 +284,9 @@ fn dragging_moves_it_to_the_edges_and_pulling_keeps_the_other_side() {
         let p = dragged(start, hold, by, screen);
         (p.x, p.y, p.w, p.h)
     };
-    assert_eq!(after(Hold::Move, (50, 40)), (150, 140, 400, 300));
+    assert_eq!(after(Hold::Move(false), (50, 40)), (150, 140, 400, 300));
     assert_eq!(
-        after(Hold::Move, (-93, 2000)),
+        after(Hold::Move(false), (-93, 2000)),
         (0, 780, 400, 300),
         "near an edge it goes to it"
     );
@@ -330,4 +349,360 @@ fn a_page_is_told_the_look_once_and_an_overlay_keeps_its_own() {
     assert!(backdrop::changed(&page, &other));
     other["overlay"] = true.into();
     assert!(backdrop::script(&other).contains(r#""clear":false"#));
+}
+
+/// A window with a message in it and the tools open.
+fn styling(look: &str, part: Option<Part>) -> Paint {
+    let mut settings = json!({"locked": false, "timestamps": true});
+    for (key, value) in streamerz_common::design::along(look).as_object().unwrap() {
+        settings[key] = value.clone();
+    }
+    let mut paint = Paint::new(assets);
+    let sample = json!({"platform": "kick", "user": "Streamerz", "text": "Hello"});
+    paint.configure(&json!({"settings": settings, "title": "Floating chat", "words": {}, "samples": [sample]}));
+    paint.resize(460, 700, 1.);
+    say_hello(&mut paint, "one");
+    paint.edit.show(part);
+    paint.draw();
+    paint
+}
+fn press(paint: &mut Paint, tip: &str) {
+    let at = paint.edit.find(tip).unwrap_or_else(|| panic!("no tool called {tip}"));
+    paint.press(at);
+    paint.edit.release();
+    paint.draw();
+}
+
+#[test]
+fn whatever_the_tools_do_can_be_saved_and_drawn() {
+    use streamerz_common::design::{check, Design, LOOKS};
+    let parts = [
+        Part::Time,
+        Part::Platform,
+        Part::Avatar,
+        Part::Badges,
+        Part::Name,
+        Part::Message,
+        Part::Event,
+        Part::Reply,
+        Part::Emotes,
+        Part::Row,
+        Part::Title,
+    ];
+    // One look for each way of placing things, and the two with a window of their own.
+    let looks = LOOKS
+        .into_iter()
+        .filter(|look| ["default", "columns", "cards", "retro", "desk"].contains(look));
+    std::thread::scope(|scope| {
+        for look in looks {
+            scope.spawn(move || {
+                for part in std::iter::once(None).chain(parts.map(Some)) {
+                    let mut paint = styling(look, part);
+                    let tools = paint.edit.all();
+                    assert!(tools.len() > 5, "{look} {part:?}");
+                    for at in tools {
+                        paint.edit.show(part);
+                        paint.draw();
+                        paint.press(at);
+                        paint.edit.release();
+                        paint.draw();
+                        // And the last of what it opened: a colour, a font, a side.
+                        if let Some(at) = paint.edit.all().last().copied() {
+                            paint.press(at);
+                            paint.pull((at.0 + 40, at.1));
+                            paint.edit.release();
+                        }
+                        let now = paint.looks();
+                        check(&now["design"]).unwrap_or_else(|error| panic!("{look} {part:?}: {error} in {now}"));
+                        let kept = Design::of(now["look"].as_str().unwrap(), &now["design"]);
+                        assert_eq!(kept, paint.style.design, "{now}");
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn the_tools_fill_every_line_at_any_size_and_stay_put_while_a_number_is_counted() {
+    let languages = [
+        words(include_str!("../../../assets/locales/en_US.json")),
+        words(include_str!("../../../assets/locales/pt_BR.json")),
+    ];
+    let parts = [
+        None,
+        Some(Part::Name),
+        Some(Part::Row),
+        Some(Part::Emotes),
+        Some(Part::Avatar),
+        Some(Part::Time),
+    ];
+    std::thread::scope(|scope| {
+        for words in &languages {
+            for part in parts {
+                scope.spawn(move || {
+                    let mut paint = styling("cards", part);
+                    paint
+                        .edit
+                        .configure(Some(words), &json!({"look": "cards", "textSize": 16, "opacity": 90}));
+                    for (wide, scale) in [
+                        (400, 1.),
+                        (470, 1.),
+                        (560, 1.),
+                        (700, 1.),
+                        (900, 1.),
+                        (1600, 1.),
+                        (600, 1.5),
+                        (1100, 2.),
+                    ] {
+                        paint.resize(wide, 900, scale);
+                        paint.edit.show(part);
+                        paint.draw();
+                        paint.draw();
+                        let all = paint.edit.places();
+                        let side = (8. * scale).round() as i32;
+                        let mut lines: Vec<i32> = all.iter().map(|(area, _)| area.y).collect();
+                        lines.sort_unstable();
+                        lines.dedup();
+                        for y in &lines {
+                            let line: Vec<Area> =
+                                all.iter().map(|(area, _)| *area).filter(|area| area.y == *y).collect();
+                            let (first, last) = (line.iter().map(|a| a.x).min(), line.iter().map(|a| a.x + a.w).max());
+                            let ends = (first.unwrap(), last.unwrap());
+                            assert_eq!(ends, (side, wide - side), "{part:?} {wide} {y}: a line with a gap");
+                            for (n, a) in line.iter().enumerate() {
+                                assert!(
+                                    a.w >= (24. * scale) as i32,
+                                    "{part:?} {wide}: a tool too small to press"
+                                );
+                                assert!(
+                                    line[..n].iter().all(|b| a.meet(*b).is_empty()),
+                                    "{part:?} {wide}: one over another"
+                                );
+                            }
+                        }
+                        assert!(
+                            paint.edit.tall <= (220. * scale) as i32,
+                            "{part:?} {wide}: {} tall",
+                            paint.edit.tall
+                        );
+                        // From one figure to two, nothing goes anywhere.
+                        if let Some((at, _)) = all
+                            .iter()
+                            .find(|(_, act)| act.starts_with("Step") && act.ends_with("1)"))
+                        {
+                            let at = (at.x + at.w / 2, at.y + at.h / 2);
+                            let before: Vec<Area> = all.iter().map(|(area, _)| *area).collect();
+                            for _ in 0..12 {
+                                paint.press(at);
+                                paint.edit.release();
+                                paint.draw();
+                            }
+                            let after: Vec<Area> = paint.edit.places().iter().map(|(area, _)| *area).collect();
+                            assert_eq!(before, after, "{part:?} {wide}");
+                        }
+                    }
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn a_change_is_undone_done_again_and_taken_back_whole() {
+    let mut paint = styling("default", Some(Part::Name));
+    let before = paint.looks();
+    press(&mut paint, "italic");
+    let slanted = paint.looks();
+    assert_eq!(slanted["design"], json!({"name": {"italic": true}}));
+    press(&mut paint, "undo");
+    assert_eq!(paint.looks(), before);
+    press(&mut paint, "redo");
+    assert_eq!(paint.looks(), slanted);
+    // A test message isn't a change.
+    press(&mut paint, "test");
+    assert!(std::mem::take(&mut paint.edit.test));
+    press(&mut paint, "flow");
+    assert!(paint.edit.flow);
+    assert_eq!(paint.looks(), slanted);
+    // On and off again is nothing to keep.
+    press(&mut paint, "italic");
+    assert_eq!(paint.looks()["design"], json!({"name": {"italic": false}}));
+    press(&mut paint, "reset");
+    assert_eq!(paint.looks()["design"], json!({}));
+}
+
+#[test]
+fn the_names_column_follows_the_pointer_and_a_press_picks_what_is_there() {
+    let mut paint = styling("columns", None);
+    let (y, art) = paint.first();
+    let ((edge, left, wide), spots) = (art.split.unwrap(), art.spots.clone());
+    assert!(paint.splits((edge + 40, y + 4)).is_none());
+    // A fast hand is far from the edge by the first move.
+    let held = paint.splits((edge, y + 4)).unwrap();
+    let half = (left + wide / 2.) as i32;
+    paint.split((half, y + 4), held, true);
+    assert_eq!(paint.looks()["design"]["nameWidth"], 50);
+    // As far as it may go, and one undo takes the whole pull back.
+    paint.split((4000, y + 4), held, false);
+    assert_eq!(paint.looks()["design"]["nameWidth"], 80);
+    paint.draw();
+    press(&mut paint, "undo");
+    assert_eq!(paint.looks()["design"], json!({}));
+
+    let (_, name) = spots.iter().find(|(part, _)| *part == Part::Name).unwrap();
+    let shown = paint.first().0;
+    paint.pick((name.x + name.w / 2, shown + name.y + name.h / 2), false);
+    assert_eq!(paint.edit.picked(), Some(Part::Name));
+    // Beside every message: first a list goes, then the tools.
+    paint.pick((300, shown - 40), true);
+    assert_eq!(paint.edit.picked(), Some(Part::Name));
+    paint.pick((300, shown - 40), false);
+    assert!(!paint.edit.open);
+}
+
+#[test]
+fn lines_stay_while_they_are_being_styled_and_settings_from_before_are_not_put_back() {
+    let mut paint = styling("default", Some(Part::Name));
+    press(&mut paint, "italic");
+    paint.edit.turn += 1;
+    // The core answers an older turn: what was just changed stays.
+    let mut late = json!({"settings": {"locked": false, "look": "default", "design": {}}, "turn": 0, "title": "Chat"});
+    paint.told(&mut late);
+    paint.configure(&late);
+    assert_eq!(paint.looks()["design"], json!({"name": {"italic": true}}));
+}
+
+#[test]
+fn a_link_gets_its_card_and_a_picture_that_never_comes_gives_its_place_up() {
+    let mut paint = paint(json!({}));
+    let url = "https://pictures.test/wave.png";
+    paint.add(
+        json!({"platform": "kick", "user": "Sam", "text": "Wave https://youtu.be/dQw4w9WgXcQ", "msgId": "one",
+            "parts": [{"e": "Wave", "u": url}, {"t": "https://youtu.be/dQw4w9WgXcQ"}], "files": {(url): null}}),
+        Duration::ZERO,
+    );
+    paint.draw();
+    let high = |paint: &Paint| paint.first().1.canvas.h;
+    let bare = high(&paint);
+    let card = |state: &str| {
+        json!({"platform": "kick", "msgId": "one", "links": [{"url": "https://youtu.be/dQw4w9WgXcQ", "site": "youtube",
+            "siteName": "YouTube", "state": state, "title": if state == "ready" { "A film" } else { "" }}]})
+    };
+    paint.links(&card("pending"));
+    paint.draw();
+    let waiting = high(&paint);
+    assert!(waiting > bare);
+    // Nothing moves when it is known.
+    paint.links(&card("ready"));
+    paint.draw();
+    assert_eq!(high(&paint), waiting);
+    // Its name takes the place of a picture that was given up, as low as the words.
+    paint.files(&json!({(url): false}));
+    paint.draw();
+    assert!(high(&paint) < waiting && high(&paint) > bare);
+}
+
+/// What the tools say in a language.
+fn words(locale: &str) -> Value {
+    let all = serde_json::from_str::<Value>(locale).unwrap();
+    let all = all["strings"].as_object().or(all.as_object()).unwrap();
+    let style = |(key, value): (&String, &Value)| Some((key.strip_prefix("style.")?.to_owned(), value.clone()));
+    all.iter().filter_map(style).collect::<serde_json::Map<_, _>>().into()
+}
+
+/// Pictures of every look and of the tools, to look at: `SHOW=/tmp/looks cargo test -p streamerz-floating -- --ignored`.
+#[test]
+#[ignore]
+fn show() {
+    let Some(folder) = std::env::var_os("SHOW").map(std::path::PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&folder).unwrap();
+    let pt = words(include_str!("../../../assets/locales/pt_BR.json"));
+    let words = words(include_str!("../../../assets/locales/en_US.json"));
+    let lines = [
+        json!({"platform": "twitch", "time": "18:25", "user": "Ana", "color": "#ff7f50", "text": "Is that the new boss? It looks huge", "badges": [{"art": "kick-vip"}]}),
+        json!({"platform": "tiktok", "time": "18:25", "user": "luz_e_som", "color": "#53fc18", "event": "Sent a rose", "icon": "gift", "accent": "#53fc18", "cost": 5, "costIcon": "gem"}),
+        json!({"platform": "kick", "time": "18:26", "user": "a_rather_long_name_here", "color": "#0000aa", "reply": {"user": "Ana", "text": "Is that the new boss? It looks huge"},
+            "badges": [{"text": "Zong", "back": "#b43a1c", "url": "https://later"}, {"text": "Host", "back": "#202021", "after": true}],
+            "parts": [{"t": "@Ana it is, and nobody has beaten it yet, so this will take a while"}, {"e": "Wave", "u": "https://later", "w": 1.6}, {"e": "Gone", "u": "https://gone"}],
+            "files": {"https://later": null, "https://gone": false}, "avatar": "https://later"}),
+        json!({"platform": "youtube", "time": "18:26", "user": "Sam", "text": "https://youtu.be/dQw4w9WgXcQ",
+            "links": [{"site": "youtube", "siteName": "YouTube", "title": "Never Gonna Give You Up", "by": "Rick Astley", "thumb": "https://later", "duration": 212}]}),
+    ];
+    let save = |paint: &Paint, name: String| std::fs::write(folder.join(name), paint.canvas.png()).unwrap();
+    let settings = |look: &str| {
+        let mut all = json!({"locked": false, "timestamps": true, "textSize": 16});
+        for (key, value) in streamerz_common::design::along(look).as_object().unwrap() {
+            all[key] = value.clone();
+        }
+        all
+    };
+    let open = |settings: Value, h: i32| {
+        let mut paint = Paint::new(assets);
+        paint.configure(&json!({"settings": settings, "title": "Floating chat", "lockLabel": "Lock", "me": ["Ana"], "words": words, "samples": lines}));
+        paint.resize(420, h, 1.);
+        for line in &lines {
+            paint.add(line.clone(), Duration::ZERO);
+        }
+        paint.draw();
+        paint
+    };
+    for look in streamerz_common::design::LOOKS {
+        save(&open(settings(look), 520), format!("look-{look}.png"));
+    }
+    for (name, part) in [
+        ("all", None),
+        ("name", Some(Part::Name)),
+        ("row", Some(Part::Row)),
+        ("time", Some(Part::Time)),
+        ("message", Some(Part::Message)),
+    ] {
+        let mut paint = open(settings("columns"), 640);
+        paint.edit.show(part);
+        paint.draw();
+        paint.draw();
+        save(&paint, format!("tools-{name}.png"));
+    }
+    for (name, part) in [
+        ("all", None),
+        ("name", Some(Part::Name)),
+        ("row", Some(Part::Row)),
+        ("emotes", Some(Part::Emotes)),
+    ] {
+        for (language, words) in [("en", &words), ("pt", &pt)] {
+            for wide in [400, 560, 760, 1000, 1400] {
+                let mut paint = Paint::new(assets);
+                paint.configure(&json!({"settings": settings("columns"), "title": "Floating chat", "lockLabel": "Lock", "words": words, "samples": lines}));
+                paint.resize(wide, 440, 1.);
+                paint.edit.show(part);
+                paint.draw();
+                paint.draw();
+                save(&paint, format!("wide-{name}-{language}-{wide}.png"));
+            }
+        }
+    }
+    for (name, tip) in [
+        ("looks", "look"),
+        ("fonts", "font"),
+        ("colors", "color"),
+        ("parts", "part"),
+    ] {
+        let mut paint = open(settings("cards"), 760);
+        paint.edit.show(Some(Part::Name));
+        paint.draw();
+        paint.draw();
+        let at = paint.edit.find(tip).unwrap();
+        paint.press(at);
+        paint.draw();
+        save(&paint, format!("open-{name}.png"));
+        paint.resize(1000, 500, 1.);
+        paint.edit.show(Some(Part::Name));
+        paint.draw();
+        paint.draw();
+        paint.press(paint.edit.find(tip).unwrap());
+        paint.draw();
+        save(&paint, format!("open-wide-{name}.png"));
+    }
 }

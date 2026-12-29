@@ -1,5 +1,6 @@
 //! Shared schema-driven forms. Validation and type conversion stay in the core.
 use super::gallery::Gallery;
+use super::shortcut::{Changed, Shortcut};
 use super::slot::Slot;
 use crate::theme::{CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, LINE_BODY, LINE_CAPTION, SPACE_MD, SPACE_SM, SPACE_XS};
 use crate::{
@@ -37,12 +38,24 @@ impl SelectItem for ChoiceItem {
 
     fn display_title(&self) -> Option<AnyElement> {
         let brand = self.brand.as_deref()?;
+        // "icon:<name>" for one without a logo, so the names of a list stay in line.
+        let picture = match brand.strip_prefix("icon:") {
+            Some(icon) => gpui_kit::component::Icon::empty()
+                .path(format!("icons/{icon}.svg"))
+                .size_4()
+                .flex_shrink_0()
+                .into_any_element(),
+            None => img(format!("brands/{brand}.svg"))
+                .size_4()
+                .flex_shrink_0()
+                .into_any_element(),
+        };
         Some(
             div()
                 .flex()
                 .items_center()
                 .gap(px(SPACE_XS))
-                .child(img(format!("brands/{brand}.svg")).size_4().flex_shrink_0())
+                .child(picture)
                 .child(self.title())
                 .into_any_element(),
         )
@@ -179,6 +192,9 @@ enum Field {
     /// Several small controls for one value (a position, a text style): a form of its own, drawn
     /// inline. Its value is theirs, by key.
     Parts(Entity<Form>),
+    Shortcut(Entity<Shortcut>),
+    /// A paired mask keeps its field index for the existing edit protocol.
+    ShortcutMask(Entity<Shortcut>),
     /// One of nine places on a page, picked on a 3 by 3 grid: its value is the place's number.
     Anchor {
         at: usize,
@@ -363,6 +379,7 @@ impl Form {
             })
             .and_then(|r| <[usize; 3]>::try_from(r).ok())
             .map(|[w, h, _]| [w, h]);
+        let mut paired = None;
         let fields: Vec<Field> = model["fields"]
             .as_array()
             .into_iter()
@@ -371,6 +388,18 @@ impl Form {
             .map(|(index, field)| {
                 let value = &field["value"];
                 let kind = field["widget"]["kind"].as_str().unwrap_or_default();
+                if let Some(shortcut) = paired.take() {
+                    return Field::ShortcutMask(shortcut);
+                }
+                let spec = &field["widget"]["shortcut"];
+                if spec.is_object() {
+                    let shortcut = cx.new(|cx| Shortcut::new(spec, cx));
+                    if spec["masks"].is_array() {
+                        paired = Some(shortcut.clone());
+                    }
+                    subscriptions.push(cx.subscribe(&shortcut, |_, _, _: &Changed, cx| cx.emit(Edited)));
+                    return Field::Shortcut(shortcut);
+                }
                 if field["gallery"].is_object() {
                     let route = sub_route(&route, &format!("gallery:{index}"));
                     let gallery = cx.new(|cx| Gallery::new(field, route, window, cx));
@@ -799,6 +828,8 @@ impl Form {
                 | Field::Bool(_)
                 | Field::Checks { .. }
                 | Field::Parts(_)
+                | Field::Shortcut(_)
+                | Field::ShortcutMask(_)
                 | Field::Anchor { .. }
                 | Field::Button(_) => {}
             }
@@ -909,6 +940,10 @@ impl Form {
                 gpui_kit::component::slider::SliderValue::Range(a, b) => json!([tidy(a), tidy(b)]),
                 single => json!(tidy(single.start())),
             },
+            Field::Shortcut(shortcut) | Field::ShortcutMask(shortcut) => shortcut.read(cx).value(
+                &self.model["fields"][index]["value"],
+                matches!(self.fields[index], Field::ShortcutMask(_)),
+            ),
             Field::Parts(parts) => Value::Object(parts.read(cx).by_key(cx)),
             Field::Anchor { at, .. } => json!(at),
             Field::Button(_) => return None,
@@ -1488,6 +1523,7 @@ impl Render for Form {
                 let insertable = has_variables && matches!(self.fields[index], Field::Text(_) | Field::Multi(_));
                 let height = if insertable { height.max(54.0_f32) } else { height };
                 let owner = cx.entity().downgrade();
+                let grows = matches!(self.fields[index], Field::Shortcut(_));
                 body = body.child(
                     div()
                         .flex()
@@ -1495,7 +1531,8 @@ impl Render for Form {
                         // Beside a long list, a label in the middle is out of view.
                         .when(height > 100., |row| row.items_start())
                         .gap(px(SPACE_SM))
-                        .h(px(height))
+                        // The shortcut grows when it shows guidance or the manual picker, under its button.
+                        .map(|row| if grows { row.items_start() } else { row.h(px(height)) })
                         .flex_shrink_0()
                         .child({
                             let label_tip = about.unwrap_or_else(|| label.clone());
@@ -1505,6 +1542,7 @@ impl Render for Form {
                                 .flex_shrink_0()
                                 .flex()
                                 .flex_col()
+                                .when(grows, |label| label.h(px(CONTROL_HEIGHT)).justify_center())
                                 .gap(px(SPACE_XS))
                                 .child(div().truncate().child(label))
                                 .when(insertable, |label| {
@@ -2014,6 +2052,10 @@ impl Form {
                     CONTROL_HEIGHT,
                 )
             }
+            Field::Shortcut(shortcut) | Field::ShortcutMask(shortcut) => (
+                div().w_full().child(shortcut.clone()).into_any_element(),
+                CONTROL_HEIGHT,
+            ),
             Field::Parts(parts) => {
                 let height = parts.read(cx).inline_height(cx);
                 (div().w_full().child(parts.clone()).into_any_element(), height)

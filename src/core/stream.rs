@@ -24,6 +24,7 @@
 use super::accounts::same_account as same;
 use super::view::{button, buttons, state};
 use crate::oauth::token_ready;
+use crate::tiktok_bridge::SendError;
 use crate::{
     automation::schema::{F, W},
     engine::Engine,
@@ -430,6 +431,8 @@ impl Seen {
 
 thread_local! {
     static SEEN: RefCell<Seen> = RefCell::default();
+    static OBS_READ: Cell<u64> = const {Cell::new(0)};
+    static OUTPUT_READ_PENDING: Cell<bool> = const {Cell::new(false)};
     static ASKED: Cell<Option<Instant>> = const { Cell::new(None) };
     static OPENED: Cell<bool> = const { Cell::new(false) };
     /// When YouTube was last successfully read (it costs quota).
@@ -1450,7 +1453,15 @@ async fn look(e: &Rc<Engine>, platform: usize, ready: bool) -> Info {
 }
 
 pub(super) async fn refresh_inventory(engine: &Rc<Engine>) {
+    let read = OBS_READ.get().wrapping_add(1);
+    OBS_READ.set(read);
     let (obs, inventories) = look_obs(engine).await;
+    if OBS_READ.get() != read {
+        return;
+    }
+    for (_, inv) in &inventories {
+        super::outputs::seen_outputs(engine, &inv.connection_id, inv);
+    }
     SEEN.with_borrow_mut(|seen| {
         seen.obs = obs;
         seen.obs_inventories = inventories;
@@ -1506,8 +1517,7 @@ async fn look_obs(e: &Rc<Engine>) -> (Vec<ObsState>, Vec<(String, crate::core::o
     .await;
     let mut out = Vec::with_capacity(results.len());
     let mut inventories = Vec::with_capacity(results.len());
-    for (id, name, found, fallback) in results {
-        let conn_id = id.as_deref().unwrap_or("default");
+    for (_, name, found, fallback) in results {
         match found {
             Ok(mut inv) => {
                 if let Some(st) = inv.stream_status {
@@ -1521,7 +1531,7 @@ async fn look_obs(e: &Rc<Engine>) -> (Vec<ObsState>, Vec<(String, crate::core::o
                     });
                 }
                 crate::core::outputs::apply_prefs(&mut inv, &prefs);
-                crate::core::outputs::seen_outputs(e, conn_id, &inv);
+
                 inventories.push((name, inv));
             }
             Err(_) => {
@@ -1643,12 +1653,12 @@ fn ask_inner(engine: &Rc<Engine>, steps: Vec<Step>, force: bool, clear_note: boo
                 }
             }
         };
-        let (i0, i1, i2, i3, (obs, obs_inventories), ()) = tokio::join!(
+        let (i0, i1, i2, i3, (), ()) = tokio::join!(
             read(TWITCH),
             read(KICK),
             read(YOUTUBE),
             read(TIKTOK),
-            look_obs(&e),
+            refresh_inventory(&e),
             async {
                 if super::obs_studio::active() {
                     super::obs_studio::refresh(&e).await;
@@ -1679,8 +1689,7 @@ fn ask_inner(engine: &Rc<Engine>, steps: Vec<Step>, force: bool, clear_note: boo
                     None => seen.info[platform] = Info::default(),
                 }
             }
-            seen.obs = obs;
-            seen.obs_inventories = obs_inventories;
+
             seen.access = access;
             nothing_to_change(&mut seen);
             if !notes.is_empty() {
@@ -1814,6 +1823,23 @@ pub fn tiktok_paused(paused: bool) {
     }
 }
 
+/// libobs can signal stop before its encoder has drained and cleared the
+/// active bit. Coalesce the plugin and module events into one settled read.
+/// Do not wait for any of the platform requests to finish.
+pub(crate) fn outputs_changed(engine: &Rc<Engine>) {
+    super::outputs::OUTPUT_CHANGED.notify_waiters();
+    if OUTPUT_READ_PENDING.replace(true) {
+        return;
+    }
+    let e = engine.clone();
+    tokio::task::spawn_local(async move {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        OUTPUT_READ_PENDING.set(false);
+        refresh_inventory(&e).await;
+        crate::host::changed();
+    });
+}
+
 /// OBS connected, disconnected, or changed stream state: refresh OBS status next time the page reads.
 pub fn obs_changed() {
     ASKED.set(None);
@@ -1822,30 +1848,47 @@ pub fn obs_changed() {
     }
 }
 
-/// A TikTok live started: the title saved for it off air is set now, through the browser extension.
-/// The extension may need a moment after the chat joins, so it's tried a few times, then given up.
+/// Either the live or the signed-in browser can be first. Keep the title on disk until it
+/// succeeds and remember which room was waiting, even across a reconnect to the same live.
 pub fn tiktok_live_started(e: &Rc<Engine>) {
     let title = e.config().tiktok.next_title.trim().to_owned();
-    if title.is_empty() {
+    *e.tiktok_bridge.pending_title.borrow_mut() = e
+        .tiktok()
+        .and_then(|t| t.room_id())
+        .filter(|_| !title.is_empty())
+        .map(|room| (room, title));
+    tiktok_title_ready(e);
+}
+
+pub(crate) fn tiktok_title_ready(e: &Rc<Engine>) {
+    let b = &e.tiktok_bridge;
+    if b.pending_title.borrow().is_none()
+        || !e.tiktok_connected()
+        || b.logged_in() != Some(true)
+        || !access(e).ready[TIKTOK]
+    {
         return;
     }
     let e = e.clone();
-    crate::core::stream_studio::note_tiktok_title_state("applying", None, None);
-    crate::host::changed();
     tokio::task::spawn_local(async move {
-        let mut error = String::new();
-        for attempt in 0..TIKTOK_TITLE_TRIES {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            }
-            if !e.tiktok_connected() {
-                return;
-            }
-            if !access(&e).ready[TIKTOK] {
-                error = access(&e).why[TIKTOK].clone();
-                continue;
-            }
-            match crate::tiktok_bridge::set_stream_title(&e, &title).await {
+        let b = &e.tiktok_bridge;
+        if !e.tiktok_connected() || b.logged_in() != Some(true) || !access(&e).ready[TIKTOK] {
+            return;
+        }
+        // Claimed before sending: an answer lost after this point must never cause another POST.
+        let Some((room, title)) = b.pending_title.borrow_mut().take() else {
+            return;
+        };
+        if e.tiktok().and_then(|t| t.room_id()).as_deref() != Some(room.as_str())
+            || e.config().tiktok.next_title.trim() != title
+        {
+            return;
+        }
+        crate::core::stream_studio::note_tiktok_title_state("applying", None, None);
+        crate::host::changed();
+        let mut tries = 0;
+        let why = loop {
+            match crate::tiktok_bridge::set_saved_title(&e, &title).await {
                 Ok(()) => {
                     crate::webcast::room_titled(&title);
                     e.change(|c| {
@@ -1859,19 +1902,37 @@ pub fn tiktok_live_started(e: &Rc<Engine>) {
                     crate::host::changed();
                     return;
                 }
-                Err(why) => error = why,
+                Err(SendError::Unknown(why)) => break why,
+                Err(failed) => {
+                    tries += 1;
+                    if tries >= TIKTOK_TITLE_TRIES {
+                        break failed.reason().to_owned();
+                    }
+                }
             }
-        }
-        crate::core::stream_studio::note_tiktok_title_state("failed", Some(error.clone()), None);
-        crate::host::changed();
+            tokio::time::sleep(TIKTOK_TITLE_WAIT).await;
+            if e.tiktok().and_then(|t| t.room_id()).as_deref() != Some(room.as_str())
+                || e.config().tiktok.next_title.trim() != title
+            {
+                return;
+            }
+            // Nothing was set and the browser or the live went: the next one that is ready takes it.
+            if !e.tiktok_connected() || b.logged_in() != Some(true) || !access(&e).ready[TIKTOK] {
+                b.pending_title.borrow_mut().get_or_insert((room, title));
+                return;
+            }
+        };
+        crate::core::stream_studio::note_tiktok_title_state("failed", Some(why.clone()), None);
         crate::error(format!(
-            "TikTok: couldn't set the title saved for this live ({error}). It stays saved for the next one."
+            "TikTok: couldn't confirm the saved title ({why}). It stays saved for the next live."
         ));
+        crate::host::changed();
     });
 }
 
-/// How many times the title saved for a TikTok live is tried once the live starts, 10 seconds apart.
+/// How many times TikTok is asked for the saved title when it says no, and the wait between two.
 const TIKTOK_TITLE_TRIES: u32 = 6;
+const TIKTOK_TITLE_WAIT: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 10_000 });
 
 /// A live started or ended on `platform`: the page says so at once (a read follows, with the rest).
 pub fn live_changed(platform: &str, live: bool) {
@@ -2733,18 +2794,19 @@ fn obs_outputs_section(seen: &Seen) -> Option<Value> {
     } else {
         String::new()
     };
+    let stop_why = if seen.busy { tr("stream.working") } else { "" };
     let mut rows = vec![json!({
         "about": tr("preflight.outputs_hint"),
         "control": buttons(vec![
             off_unless(button("obs.start_all", tr("stream.obs_start_all"), "play"), &control_why),
-            off_unless(button("obs.stop_all", tr("stream.obs_stop_all"), "square"), &control_why),
+            off_unless(button("obs.stop_all", tr("stream.obs_stop_all"), "square"), stop_why),
             companion_button(),
         ]),
     })];
     let last = crate::core::preflight::last_report();
     for (conn_name, inv) in &seen.obs_inventories {
         for o in &inv.outputs {
-            let base_name = if o.source == "main" {
+            let base_name = if matches!(o.source.as_str(), "main" | "obs") {
                 tr("stream.obs_main_output").to_owned()
             } else {
                 o.name.clone()
@@ -2755,7 +2817,7 @@ fn obs_outputs_section(seen: &Seen) -> Option<Value> {
                 base_name
             };
             let source_label = match o.source.as_str() {
-                "main" => "OBS Studio",
+                "obs" | "main" => "OBS Studio",
                 "aitum-stream-suite" => "Aitum Stream Suite",
                 "aitum-multistream" => "Aitum Multistream",
                 "aitum-vertical" => "Aitum Vertical",
@@ -2763,16 +2825,12 @@ fn obs_outputs_section(seen: &Seen) -> Option<Value> {
                 other => other,
             };
             let active_label = match (o.active, o.reconnecting) {
-                (_, Some(true)) => tr("stream.state_paused"),
+                (_, Some(true)) => tr("conns.reconnecting"),
                 (Some(true), _) => tr("stream.state_live"),
                 (Some(false), _) => tr("preflight.state_standby"),
-                (None, _) => "",
+                (None, _) => tr("studio.unknown"),
             };
-            let about = if active_label.is_empty() {
-                source_label.to_owned()
-            } else {
-                format!("{source_label} · {active_label}")
-            };
+            let about = format!("{source_label} · {active_label}");
             let matched = last
                 .as_ref()
                 .and_then(|r| r.outputs.iter().find(|item| item.id == o.id));
@@ -2934,6 +2992,9 @@ pub async fn act_async(engine: &Rc<Engine>, req: &Value, private_pipe: bool) -> 
         return super::obs_studio::run(engine, action, item_id, &req["value"], origin).await;
     }
     if super::stream_studio::handles(action) {
+        if matches!(action, "everywhere.review" | "everywhere.confirm") {
+            refresh_inventory(engine).await;
+        }
         let mut now = seen();
         now.viewers = engine.chat_viewers();
         let ctx = stream_context(engine, &now);
@@ -2976,19 +3037,37 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
     if matches!(action, "obs.start_all" | "obs.stop_all") {
         let start = action == "obs.start_all";
         let config = engine.config();
-        let targets: Vec<(String, Vec<String>)> = now
-            .obs_inventories
-            .iter()
-            .filter_map(|(_, inv)| {
-                let ids: Vec<String> = inv
-                    .outputs
-                    .iter()
-                    .filter(|o| o.controllable && o.required_by(&inv.connection_id, &config.obs_output_prefs))
-                    .map(|o| o.id.clone())
-                    .collect();
-                (!ids.is_empty()).then(|| (inv.connection_id.clone(), ids))
-            })
-            .collect();
+        let targets: Vec<(String, Vec<String>)> = if !start {
+            let obs = engine.obs().ok_or_else(|| tr("studio.failed").to_owned())?;
+            let mut connections: Vec<_> = config
+                .obs
+                .connections
+                .iter()
+                .map(crate::obs::ObsConnInfo::from_obj)
+                .filter(|c| obs.is_connected(Some(&c.id)))
+                .map(|c| (c.id, Vec::new()))
+                .collect();
+            if config.obs.connections.is_empty() && obs.is_connected(None) {
+                connections.push(("default".into(), Vec::new()));
+            }
+            if connections.is_empty() {
+                return Err(tr("studio.failed").into());
+            }
+            connections
+        } else {
+            now.obs_inventories
+                .iter()
+                .filter_map(|(_, inv)| {
+                    let ids: Vec<String> = inv
+                        .outputs
+                        .iter()
+                        .filter(|o| o.controllable && o.required_by(&inv.connection_id, &config.obs_output_prefs))
+                        .map(|o| o.id.clone())
+                        .collect();
+                    (!ids.is_empty()).then(|| (inv.connection_id.clone(), ids))
+                })
+                .collect()
+        };
         drop(config);
         if targets.is_empty() {
             return Err(tr("preflight.state_ignored").into());
@@ -3005,7 +3084,7 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
                     Ok(value) => {
                         for item in value["results"].as_array().into_iter().flatten() {
                             if item["state"] == "error" {
-                                let id = item["id"].as_str().unwrap_or("output");
+                                let id = item["name"].as_str().or_else(|| item["id"].as_str()).unwrap_or("OBS");
                                 let err = item["error"].as_str().unwrap_or("failed");
                                 errors.push(format!("{id}: {err}"));
                             }

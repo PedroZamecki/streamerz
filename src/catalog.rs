@@ -28,10 +28,21 @@ pub fn set(key: &'static str, mut items: Vec<(String, String)>) {
     }
 }
 
+#[cfg(test)]
+pub fn forget(key: &str) {
+    LISTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.0 != key);
+}
+
 /// The list found for `key` (empty when nothing connected yet), by name.
 pub fn get(key: &str) -> Vec<(String, String)> {
     let l = LISTS.lock().unwrap_or_else(|e| e.into_inner());
-    l.iter().find(|x| x.0 == key).map(|x| x.1.clone()).unwrap_or_default()
+    let found = l.iter().find(|x| x.0 == key).map(|x| x.1.clone());
+    drop(l);
+    match found {
+        Some(items) => items,
+        None if key == "obs.face_looks" => crate::core::face::known_looks(),
+        None => Items::new(),
+    }
 }
 
 /// The id of what `text` names: an id of the list as it is, else the one whose name it is (any case).

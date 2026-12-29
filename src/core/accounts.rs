@@ -1450,6 +1450,8 @@ fn sending_state(config: &crate::Config, bridge: &crate::tiktok_bridge::Bridge) 
         }
     } else if !connected && !refused.is_empty() {
         ("down", refused)
+    } else if let Some(why) = bridge.sending_warning() {
+        ("attention", why.into())
     } else if !connected {
         ("standby", tr("accounts.tiktok_sending.waiting").to_string())
     } else if bridge.login_required() {
@@ -1698,6 +1700,8 @@ fn tiktok_sending(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
         )
     } else if !bridge.refused().is_empty() {
         ("down", bridge.refused())
+    } else if let Some(why) = bridge.sending_warning() {
+        ("attention", why.into())
     } else if let Some((browser, version)) = old_store_copy.clone() {
         // A store copy older than 1.3.0 has no way to learn where Streamerz is: it waits forever.
         (
@@ -1831,6 +1835,7 @@ const TIKTOK_ADVANCED: &[F] = &[
     ("sendGap", "accounts.field.tiktok_send_gap", Int),
     ("extensionFeed", "accounts.field.tiktok_extension_feed", Bool),
     ("browserFeed", "accounts.field.tiktok_browser_feed", Bool),
+    ("browserReopen", "accounts.field.tiktok_browser_reopen", Bool),
 ];
 const KICK_ADVANCED: &[F] = &[
     ("clientId", "accounts.field.client_id", Text),
@@ -1893,6 +1898,7 @@ fn advanced_item(config: &crate::Config, p: P) -> Value {
             item["sendGap"] = (config.tiktok.send_gap().as_millis() as u64).into();
             item["extensionFeed"] = (!config.tiktok.extension_feed_off).into();
             item["browserFeed"] = config.tiktok.browser_feed.into();
+            item["browserReopen"] = (!config.tiktok.browser_reopen_off).into();
         }
     }
     item
@@ -2156,6 +2162,9 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
             }
             if let Some(on) = on("browserFeed") {
                 config.tiktok.browser_feed = on;
+            }
+            if let Some(on) = on("browserReopen") {
+                config.tiktok.browser_reopen_off = !on;
             }
         }
     });
@@ -2871,6 +2880,9 @@ fn sending(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
                         &[("browser", b.name), ("error", &error.to_string())],
                     )
                 })?;
+            if !bridge.is_connected() {
+                engine.change(|c| c.tiktok.bridge_browser = b.name.to_owned());
+            }
             if let Ok(mut picked) = PICKED.lock() {
                 *picked = Some(b.name.to_owned());
             }
@@ -2940,6 +2952,9 @@ fn sending(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
                 let page = crate::tiktok_bridge::write_setup_page(b.name, b.extensions_page, &folder, &setup)?;
                 b.open_setup(&page, &crate::tiktok_bridge::pairing(&engine.config()))
                     .map_err(cant_open)?;
+            }
+            if !bridge.is_connected() {
+                engine.change(|c| c.tiktok.bridge_browser = b.name.to_owned());
             }
             if let Ok(mut picked) = PICKED.lock() {
                 *picked = Some(b.name.to_owned());
@@ -3345,10 +3360,11 @@ mod tests {
             assert_eq!(tiktok["fields"][0]["value"], "2000");
             assert_eq!(tiktok["fields"][1]["value"], true);
             assert_eq!(tiktok["fields"][2]["value"], false);
+            assert_eq!(tiktok["fields"][3]["value"], true);
             let save = |item: Value| save_external(&engine, "account_tiktok", item.as_object().unwrap().clone());
-            save(json!({"sendGap": 3500, "extensionFeed": false, "browserFeed": true}));
+            save(json!({"sendGap": 3500, "extensionFeed": false, "browserFeed": true, "browserReopen": false}));
             let config = engine.config().tiktok.clone();
-            assert!(config.extension_feed_off && config.browser_feed);
+            assert!(config.extension_feed_off && config.browser_feed && config.browser_reopen_off);
             assert_eq!(config.send_gap(), std::time::Duration::from_millis(3500));
             // Faster than half a second is too fast; the default is kept as no setting at all.
             save(json!({"sendGap": "10"}));

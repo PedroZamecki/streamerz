@@ -10,6 +10,16 @@ include!(concat!(env!("OUT_DIR"), "/docs.rs"));
 static GUIDES_PACK: streamerz_common::pack::Pack =
     streamerz_common::pack::Pack(include_bytes!(concat!(env!("OUT_DIR"), "/guides.pack")));
 
+static PORTUGUESE: streamerz_common::pack::Pack =
+    streamerz_common::pack::Pack(include_bytes!(concat!(env!("OUT_DIR"), "/pt-BR.pack")));
+
+fn translation(path: &str) -> Option<String> {
+    if crate::i18n::active() != "pt_BR" {
+        return None;
+    }
+    String::from_utf8(PORTUGUESE.get(path)?).ok()
+}
+
 /// One trigger's or sub-action's page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
@@ -67,31 +77,48 @@ fn index(kind: &str, code: u32) -> Option<usize> {
 }
 
 /// The text of the page at `at` in [`REFERENCE`].
-fn text_at(at: usize) -> &'static str {
+fn english_at(at: usize) -> &'static str {
     let (_, _, file, start, end) = REFERENCE[at];
     &DOCS[file].1[start..end]
 }
 
+// Match by the stable code, so a missing section falls back independently.
+fn section(page: &str, code: u32) -> Option<&str> {
+    let marker = format!("\n- Código: {code}\n");
+    let start = page[..page.find(&marker)?].rfind("\n## ")? + 1;
+    page[start..].split("\n## ").next()
+}
+
+fn text_at(at: usize) -> std::borrow::Cow<'static, str> {
+    let (_, code, file, _, _) = REFERENCE[at];
+    if let Some(page) = translation(DOCS[file].0) {
+        if let Some(section) = section(&page, code) {
+            return section.to_owned().into();
+        }
+    }
+    english_at(at).into()
+}
+
 /// The page at `at` in [`REFERENCE`].
-fn entry_at(at: usize) -> Option<Entry> {
+fn entry_at(at: usize, text: &str) -> Entry {
     let (kind, code, file, _, _) = REFERENCE[at];
-    let text = text_at(at);
-    Some(Entry {
+    Entry {
         kind,
         code,
-        title: text.lines().next()?.trim_start_matches("## ").into(),
+        title: text.lines().next().unwrap().trim_start_matches("## ").into(),
         file: DOCS[file].0,
-        text: text.into(),
-    })
+        text: text.to_owned(),
+    }
 }
 
 /// The page of a `kind` ("subaction" or "trigger") by its code.
 pub fn entry(kind: &str, code: u32) -> Option<Entry> {
-    entry_at(index(kind, code)?)
+    let at = index(kind, code)?;
+    Some(entry_at(at, &text_at(at)))
 }
 
-/// Borrow compiled reference text without parsing or allocating the other pages.
-pub fn text(kind: &str, code: u32) -> Option<&'static str> {
+/// Read only the page needed for this form.
+pub fn text(kind: &str, code: u32) -> Option<std::borrow::Cow<'static, str>> {
     Some(text_at(index(kind, code)?))
 }
 
@@ -102,6 +129,26 @@ pub struct HelpDoc {
     pub title: String,
     pub meta: Vec<(String, String)>,
     pub body: String,
+}
+
+/// A line under a page's title under its English name, which the window knows it by and words itself,
+/// whatever language the page is in.
+fn english_meta(key: &str, value: &str) -> (String, String) {
+    let key = match key {
+        "Classe" => "Kind",
+        "Código" => "Code",
+        "Tipo" => "Type",
+        "Categoria" => "Category",
+        "Requisitos" => "Needs",
+        other => other,
+    };
+    let value = match (key, value) {
+        ("Kind", "gatilho") => "trigger",
+        ("Kind", "subação") => "sub-action",
+        ("Needs", "nada") => "nothing",
+        _ => value,
+    };
+    (key.to_owned(), value.to_owned())
 }
 
 pub fn help(kind: &str, code: u32) -> Option<HelpDoc> {
@@ -118,7 +165,7 @@ pub fn help(kind: &str, code: u32) -> Option<HelpDoc> {
     while let Some(&line) = lines.peek() {
         if let Some(rest) = line.strip_prefix("- ") {
             if let Some((key, value)) = rest.split_once(':') {
-                meta.push((key.trim().to_owned(), value.trim().to_owned()));
+                meta.push(english_meta(key.trim(), value.trim()));
                 lines.next();
                 continue;
             }
@@ -149,7 +196,7 @@ pub fn help(kind: &str, code: u32) -> Option<HelpDoc> {
     })
 }
 
-pub fn summary(kind: &str, code: u32) -> Option<&'static str> {
+pub fn summary(kind: &str, code: u32) -> Option<String> {
     let t = text(kind, code)?;
     let paras = if t.contains("\r\n\r\n") {
         t.split("\r\n\r\n")
@@ -159,13 +206,13 @@ pub fn summary(kind: &str, code: u32) -> Option<&'static str> {
     paras
         .skip(1)
         .find(|p| !p.starts_with('-') && !p.starts_with('#') && !p.trim().is_empty())
+        .map(str::to_owned)
 }
 
 /// What a field holds, from the reference's table of fields (`| Label | `key` | What it holds |`).
-pub fn field_tip(kind: &str, code: u32, key: &str) -> Option<&'static str> {
+pub fn field_tip<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("| `{key}` |");
-    text(kind, code)?
-        .lines()
+    text.lines()
         .find(|line| line.starts_with('|') && line.contains(&needle))
         .and_then(|line| line.trim_end().trim_end_matches('|').rsplit('|').next())
         .map(str::trim)
@@ -174,7 +221,7 @@ pub fn field_tip(kind: &str, code: u32, key: &str) -> Option<&'static str> {
 
 /// The arguments a trigger gives its action, as its reference lists them (`user`, `giftId`...), in order.
 pub fn arguments(kind: &str, code: u32) -> Vec<&'static str> {
-    let Some(text) = text(kind, code) else {
+    let Some(text) = index(kind, code).map(english_at) else {
         return Vec::new();
     };
     let Some(start) = text.find("### Arguments") else {
@@ -226,11 +273,11 @@ pub fn guide(name: &str) -> Option<String> {
     let want = want.trim_end_matches(".md");
     let wanted = |path: &str| path.to_lowercase().trim_end_matches(".md") == want;
     if let Some(name) = GUIDES.iter().find(|name| wanted(name)) {
-        return String::from_utf8(GUIDES_PACK.get(name)?).ok();
+        return translation(name).or_else(|| String::from_utf8(GUIDES_PACK.get(name)?).ok());
     }
     DOCS.iter()
         .find(|(path, _)| wanted(path))
-        .map(|(_, text)| (*text).to_owned())
+        .map(|(path, text)| translation(path).unwrap_or_else(|| (*text).to_owned()))
 }
 
 /// Entries whose title or text has every word of `query`, best first (title matches before text).
@@ -239,14 +286,22 @@ pub fn search(query: &str) -> Vec<Entry> {
     if words.is_empty() {
         return Vec::new();
     }
-    // From the index: only the pages found are copied out.
+    // From the index: only the pages found are copied out. A translated file is unpacked once for the
+    // run of its entries.
+    let mut page = (usize::MAX, None);
     let mut found: Vec<(usize, Entry)> = (0..REFERENCE.len())
         .filter_map(|at| {
-            let text = text_at(at).to_lowercase();
+            let (_, code, file, _, _) = REFERENCE[at];
+            if page.0 != file {
+                page = (file, translation(DOCS[file].0));
+            }
+            let found = page.1.as_deref().and_then(|page| section(page, code));
+            let found = found.unwrap_or_else(|| english_at(at));
+            let text = found.to_lowercase();
             if !words.iter().all(|w| text.contains(w)) {
                 return None;
             }
-            let e = entry_at(at)?;
+            let e = entry_at(at, found);
             let title = e.title.to_lowercase();
             let in_title = words.iter().filter(|w| title.contains(w.as_str())).count();
             Some((words.len() - in_title, e))
@@ -277,7 +332,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         for name in guides() {
             let file = match *name {
-                "README.md" | "CHAT.md" | "PLUGINS.md" => root.join(name),
+                "README.md" | "CHAT.md" | "PLUGINS.md" | "LOCALIZATION.md" => root.join(name),
                 _ => root.join("docs").join(name.trim_start_matches("docs/")),
             };
             assert_eq!(guide(name), std::fs::read_to_string(file).ok(), "{name}");
@@ -428,9 +483,10 @@ mod tests {
 
     #[test]
     fn a_field_tip_is_its_line_in_the_reference_table() {
-        let tip = field_tip("subaction", 581, "messageId").unwrap();
+        let page = text("subaction", 581).unwrap();
+        let tip = field_tip(&page, "messageId").unwrap();
         assert!(!tip.is_empty() && !tip.contains('|'), "{tip}");
-        assert_eq!(field_tip("subaction", 581, "nothing"), None);
+        assert_eq!(field_tip(&page, "nothing"), None);
     }
 
     #[test]
@@ -465,6 +521,81 @@ mod tests {
             );
             assert!(!doc.body.trim().is_empty(), "{} {} has empty body", e.kind, e.code);
         }
+    }
+
+    /// The window words a page's metadata itself, by the English names.
+    #[test]
+    fn a_translated_page_gives_its_metadata_under_the_english_names() {
+        crate::i18n::set("pt_BR");
+        for entry in entries() {
+            let meta = help(entry.kind, entry.code).unwrap().meta;
+            for (key, value) in &meta {
+                assert!(
+                    ["Kind", "Code", "Type", "Category", "Needs"].contains(&key.as_str()),
+                    "{}: {key}",
+                    entry.title
+                );
+                assert!(
+                    key != "Kind" || ["trigger", "sub-action"].contains(&value.as_str()),
+                    "{}: {value}",
+                    entry.title
+                );
+                assert!(value != "nada", "{}", entry.title);
+            }
+        }
+        crate::i18n::set("en_US");
+    }
+
+    #[test]
+    fn portuguese_covers_the_published_docs() {
+        let link = regex_lite::Regex::new(r"\]\(([^)]+)\)").unwrap();
+        let shape = |page: &str| {
+            let mut fenced = false;
+            let mut parts = Vec::new();
+            for line in page.lines() {
+                if line.trim_start().starts_with("```") {
+                    fenced = !fenced;
+                    parts.push(line.to_owned());
+                } else if fenced {
+                    parts.push(line.to_owned());
+                } else if line.starts_with('#') {
+                    parts.push(line.split_once(' ').unwrap().0.to_owned());
+                }
+                for hit in link.captures_iter(line) {
+                    let target = &hit[1];
+                    let target = if target.starts_with("https://") || target.starts_with("http://") {
+                        target.to_owned()
+                    } else {
+                        target.split('#').next().unwrap().replace(".pt-BR.md", ".md")
+                    };
+                    parts.push(target);
+                }
+            }
+            assert!(!fenced);
+            parts
+        };
+        crate::i18n::set("pt_BR");
+        for name in GUIDES.iter().copied().chain(DOCS.iter().map(|d| d.0)) {
+            let pt = translation(name).unwrap_or_else(|| panic!("missing translation for {name}"));
+            let en = DOCS
+                .iter()
+                .find(|d| d.0 == name)
+                .map(|d| d.1.to_owned())
+                .unwrap_or_else(|| String::from_utf8(GUIDES_PACK.get(name).unwrap()).unwrap());
+            assert!(!pt.contains(['\u{2013}', '\u{2014}']), "{name}");
+            assert_eq!(shape(&en), shape(&pt), "{name}");
+            assert_eq!(guide(name).as_deref(), Some(pt.as_str()), "{name}");
+        }
+        for &(kind, code, ..) in REFERENCE {
+            let page = text(kind, code).unwrap();
+            assert!(
+                page.contains("### Campos") && page.contains("### Argumentos"),
+                "{kind} {code}"
+            );
+        }
+        assert!(search("mensagem").iter().any(|e| e.text.contains("mensagem")));
+        assert!(help("subaction", 581).unwrap().body.contains("### Campos"));
+        crate::i18n::set("en_US");
     }
 
     #[test]

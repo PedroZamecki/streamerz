@@ -576,7 +576,7 @@ fn tool_fields(kind: u64) -> Option<&'static [F]> {
         99770 => &[
             ("connectionId", "field.connection_empty_any", ObsConnection),
             ("sourceName", "face.camera_empty", Suggest("obs.sources")),
-            ("look", "face.look", Expression(crate::core::face::IDS)),
+            ("look", "face.look", Suggest("obs.face_looks")),
             ("alone", "face.alone", Bool),
             ("file", "face.file_or", Text),
             ("place", "face.place", Expression(crate::core::face::PLACES)),
@@ -590,7 +590,7 @@ fn tool_fields(kind: u64) -> Option<&'static [F]> {
         99771 => &[
             ("connectionId", "field.connection_empty_any", ObsConnection),
             ("sourceName", "face.camera_empty", Suggest("obs.sources")),
-            ("look", "face.look_empty", Expression(crate::core::face::IDS)),
+            ("look", "face.look_empty", Suggest("obs.face_looks")),
         ],
         99772 => &[
             ("connectionId", "field.connection_empty_any", ObsConnection),
@@ -600,7 +600,7 @@ fn tool_fields(kind: u64) -> Option<&'static [F]> {
         99773 => &[
             ("connectionId", "field.connection_empty_any", ObsConnection),
             ("sourceName", "face.camera_empty", Suggest("obs.sources")),
-            ("look", "face.look", Expression(crate::core::face::IDS)),
+            ("look", "face.look", Suggest("obs.face_looks")),
             ("seconds", "face.seconds_for", Text),
             ("file", "face.file_or", Text),
             ("place", "face.place", Expression(crate::core::face::PLACES)),
@@ -610,6 +610,17 @@ fn tool_fields(kind: u64) -> Option<&'static [F]> {
             ("angle", "face.angle", Text),
             ("opacity", "face.opacity", Text),
             ("color", "face.color", Text),
+        ],
+        99794 => &[
+            ("connectionId", "field.connection_empty_any", ObsConnection),
+            ("sourceName", "face.camera_empty", Suggest("obs.sources")),
+            ("effect", "face.effect", Suggest("obs.face_effects")),
+            ("size", "face.size", Text),
+            ("speed", "face.effect.speed", Text),
+        ],
+        99795 => &[
+            ("connectionId", "field.connection_empty_any", ObsConnection),
+            ("sourceName", "face.camera_empty", Suggest("obs.sources")),
         ],
         99780 => &[
             ("input", "tools.td_input", Multi),
@@ -2181,6 +2192,19 @@ pub fn trigger_fields(kind: u64) -> Option<&'static [F]> {
         701 => &[("timerId", "field.timer", Timer)],
         99302 => &[("device", "field.sound_device_any", Suggest("sound.devices"))],
         99886 => &[("window", "windows.name", Text)],
+        99343 => &[
+            ("words", "field.gather_words", Lines),
+            ("questions", "field.gather_questions", Bool),
+            ("mentions", "field.gather_mentions", Bool),
+            ("wait", "field.gather_wait", Num),
+            ("most", "field.gather_most", Int),
+            ("pause", "field.gather_pause", Num),
+            ("viewerPause", "field.gather_viewer", Num),
+            PLATFORMS_ANY_FIELD,
+            ("skipCommands", "field.speech_skip_commands", Bool),
+            ("streamer", "field.chat_streamer", Bool),
+            ("skipUsers", "field.chat_skip_users", Lines),
+        ],
         99320 | 99321 | 99882 => &[],
         702 | 706 | 99300 | 99301 | 99700..=99703 | 99804..=99809 | 99825..=99826 | 99830..=99842 | 99940..=99955 => {
             &[]

@@ -24,9 +24,9 @@ As atualizações do combo trazem quantidades acumuladas. Para evitar contagem r
 
 Os seletores mostram nomes de objetos e armazenam seus identificadores. Nomes iguais aparecem como opções distintas. Você pode manter um objeto indisponível ou digitar seu identificador.
 
-Inserir valor oferece dados de gatilhos, etapas anteriores e configurações de grupo. Alguns valores existem só em determinado evento ou ramificação. Posicione o cursor onde o valor deve ficar e escolha em Inserir valor. Você ainda pode editar a variável diretamente.
+Inserir valor oferece dados de gatilhos, etapas anteriores e configurações de grupo. Alguns valores existem só em determinado evento ou ramificação. Posicione o cursor onde o valor deve ficar e escolha em Inserir valor. Você ainda pode editar a variável `%variable%` diretamente.
 
-O campo de duração aceita valores como 10s, 5m, 1:30 ou 1h 20m. Um número simples representa segundos. Expressões usam a unidade armazenada pela operação. Por exemplo, uma pausa pode usar milissegundos e um tempo limite pode usar segundos. Confira a unidade na Ajuda. Um valor importado mantém seu tipo e sua representação até ser alterado.
+O campo de duração aceita valores como `10s`, `5m`, `1:30` ou `1h 20m`. Um número simples representa segundos. Expressões usam a unidade armazenada pela operação. Por exemplo, uma pausa pode usar milissegundos e um tempo limite pode usar segundos. Confira a unidade na Ajuda. Um valor importado mantém seu tipo e sua representação até ser alterado.
 
 ## Começar com um modelo editável
 

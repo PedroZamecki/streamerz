@@ -242,8 +242,12 @@ Decided 2026-12-22 to 24.
 - It goes on by itself after a lost connection, a usage limit, a crash or an agent that went silent. Chats are on disk.
 - Compared with T3 Code's chat, left out: several agents at once, git, terminals, schedules, titles made by a model (they
   cost quota), voice, more MCP servers.
-- AI inside actions is three general steps (Get Recent Chat, Ask AI, For Each), not one feature. Only agents that can be
-  kept from every tool (Claude Code, Codex) read what viewers wrote.
+- AI inside actions is three general steps (Get Recent Chat, Ask AI, For Each) and one trigger (Chat Gathered), not one
+  feature. Only agents that can be kept from every tool (Claude Code, Codex) and AI services read what viewers wrote.
+- AI services (2026-12-29): the streamer's own key, or a model on this computer, asked over HTTP with no program to start.
+  Each has a limit an hour and a day, on by default. A key only goes in: no page, tool or log gives it back.
+- Chat is answered by gathering, not message by message: filtered here first, then one question for several messages. The
+  template **AI answers chat** has every part of it as a setting.
 - OBS's picture goes to the window alone, never to MCP or an assistant: assistants get the scene drawn from its layout.
 
 ### Recovery, parts and updates
@@ -388,6 +392,30 @@ For every item:
 - Hidden RSS and idle CPU are measured, written in the PR description, and within budget.
 - README (user-facing) and DEVELOPING.md (dev notes) are updated, and the item is ticked here.
 
+## 1.17.1
+
+- [x] Face filters work without Streamerz: looks, layers and timed effects are picked and played in OBS (filter
+  properties, hotkeys, obs-websocket requests any program can send) and kept in the scene collection. Streamerz is
+  a remote: its sub-actions send the requests and keep no rules of their own.
+- [x] Timed face effects (a hammer that goes BONK, and more): played once, data made of JSON and 3D shapes or GLB
+  models, played and created from scratch by sub-actions and MCP.
+- [x] Add-ons install and update with OBS open, then say to restart OBS.
+- [x] More overlay sets (Liner Notes, Mission Control, Night Market).
+- [x] Every set draws the platform icons in its own style.
+- [x] Overlays show only once everything in them is loaded.
+- [x] The floating window is styled in itself, like a page in Word: press a name, a message or a box and change its font,
+  size, colour, side, outline and box; columns with a dragged edge; ten looks to start from, a window of the nineties
+  among them; undo. Only the changes are saved (`design`), and MCP sets the same.
+- [x] Its tools fill the window's width at any size. Made-up messages try a window on its own: a button, one after another,
+  the ones of a form, or an assistant's by MCP, which can also style, undo and look at the result.
+- [x] Cards for links of known sites (Twitch, YouTube, Spotify, Kick, TikTok, SoundCloud) in Chat, user cards and floating
+  windows, each site with its switch.
+- [x] Each platform's own badges, up to 3 for each person (or as many as wanted) and all of them on the user card.
+- [x] Pictures keep their place while they load, in Chat, floating windows and overlays.
+- [x] TikTok's own smileys in the emote picker. A fan club's stickers can't be offered: TikTok tells no page which a person has.
+- [x] Website: new sample streamers (none reused from Departures), widgets that really work (music, camera, hype
+  train), the sound button on the overlay preview, previews shown when loaded, smooth on phones.
+
 ## Open items
 
 ### Face filters (1.17.0)
@@ -512,6 +540,11 @@ Spotify and music:
 - [ ] Expand Spotify triggers and sub-actions, with Spotify under Integrations and countdown actions
   under Core/Timers. On Windows, read local Spotify media sessions without an API login and make the
   local-only limitations clear. API-dependent operations require an authorized account.
+
+### Chat
+
+- [x] Show up to two previews of trusted links in Chat and in recent messages on the user card.
+  Choose sites in Chat options. See [Chat](docs/CHAT.md#link-previews).
 
 ### Moderation
 

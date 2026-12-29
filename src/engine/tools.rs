@@ -527,7 +527,7 @@ impl Engine {
             99600..=99649 => self.kick_tool(ctx, o, kind).await,
             99650..=99699 => self.youtube_tool(ctx, o, kind).await,
             99740..=99749 => self.discord_tool(ctx, o, kind).await,
-            99750..=99779 => self.obs_tool(ctx, o, kind).await,
+            99750..=99779 | 99794 | 99795 => self.obs_tool(ctx, o, kind).await,
             99720..=99734 => {
                 self.every_platform(ctx, o, kind).await;
                 Ok(())
@@ -537,7 +537,7 @@ impl Engine {
         if let Err(e) = r {
             let platform = match kind {
                 99740..=99749 => "Discord",
-                99750..=99779 => "OBS",
+                99750..=99779 | 99794 | 99795 => "OBS",
                 99500..=99599 | 203 | 209..=212 | 520..=531 => "Twitch",
                 99600..=99649 | 35104 | 35109..=35112 => "Kick",
                 99650..=99699 => "YouTube",

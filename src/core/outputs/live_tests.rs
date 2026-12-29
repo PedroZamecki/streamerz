@@ -95,6 +95,162 @@ fn state<'a>(inventory: &'a Value, id: &Value) -> &'a Value {
         .unwrap()
 }
 
+/// The port each output of `all_outputs` sends to.
+const PORTS: [u16; 5] = [19450, 19451, 19452, 19453, 19454];
+
+fn cached_row(id: &Value) -> Output {
+    let cached = crate::core::stream::cached_obs_inventories();
+    cached[0].1.outputs.iter().find(|o| id == &o.id).unwrap().clone()
+}
+
+/// How long the page's copy takes to say an output is live or stopped, read by nobody.
+async fn shown_as(id: &Value, active: bool) -> Duration {
+    let asked = tokio::time::Instant::now();
+    while cached_row(id).active != Some(active) {
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "Not shown within a second: {id}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    asked.elapsed()
+}
+
+async fn all_outputs(e: &Rc<Engine>, obs: &dyn ObsPort, initial: &Value, module: bool) {
+    let version = vendor(obs, "verification", "streamerz", "version", json!({})).await;
+    assert_eq!(version.is_ok(), module, "{version:?}");
+    let outputs = initial["outputs"].as_array().unwrap();
+    let names = [
+        "Main stream",
+        "YouTube horizontal",
+        "TikTok test",
+        "Kick test",
+        "YouTube vertical",
+        "Refused",
+    ];
+    let ids: Vec<_> = names
+        .iter()
+        .map(|name| {
+            outputs
+                .iter()
+                .find(|o| o["name"] == *name)
+                .unwrap_or_else(|| panic!("Missing {name}: {initial}"))["id"]
+                .clone()
+        })
+        .collect();
+    assert_eq!(outputs.len(), ids.len());
+    for (index, id) in ids.iter().enumerate().skip(1) {
+        let row = state(initial, id);
+        assert_eq!(row["source"], MULTI);
+        assert_eq!(row["vertical"], matches!(index, 2 | 4 | 5));
+    }
+    // Ignore a live destination for preflight. Stop all must still close its receiver.
+    e.change(|c| {
+        c.obs_output_prefs.push(ObsOutputPref {
+            connection_id: "verification".into(),
+            source: MULTI.into(),
+            key: "Kick test".into(),
+            required: false,
+            platform: None,
+        })
+    });
+    crate::core::stream::refresh_inventory(e).await;
+    let mut receivers: Vec<_> = PORTS.map(Receiver::start).into();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    command(e, "start", &ids).await;
+    for receiver in &mut receivers {
+        receiver.frames().await;
+    }
+    let active = list(e).await;
+    for id in &ids[..5] {
+        assert_eq!(state(&active, id)["active"], true, "{active}");
+    }
+    assert_eq!(state(&active, &ids[5])["active"], false, "{active}");
+    // Inspect the same cache the page reads, without requesting a refresh.
+    let cached = crate::core::stream::cached_obs_inventories();
+    let shown = cached[0].1.outputs.iter().filter(|o| o.active == Some(true)).count();
+    println!("Live destinations shown before stop: {shown}");
+    // Changed in OBS itself, the page's own copy follows without anyone asking for a read. Speak to
+    // OBS and the plugin directly, one output of each kind.
+    for (index, runtime) in [
+        (1, "aitum_multi_output_YouTube horizontal"),
+        (4, "vertical_canvas_stream_YouTube vertical"),
+    ] {
+        ask(obs, "verification", "StopOutput", json!({"outputName":runtime}))
+            .await
+            .unwrap();
+        receivers[index].closed().await;
+        println!(
+            "{} shown stopped {:?} after it closed",
+            names[index],
+            shown_as(&ids[index], false).await
+        );
+        receivers[index] = Receiver::start(PORTS[index]);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        vendor(obs, "verification", MULTI, "start_output", json!({"name":names[index]}))
+            .await
+            .unwrap();
+        receivers[index].frames().await;
+        println!(
+            "{} shown live {:?} after its first frames",
+            names[index],
+            shown_as(&ids[index], true).await
+        );
+    }
+    if module {
+        // Only the module says that an extra output lost its server.
+        receivers[3].child.kill().await.unwrap();
+        let asked = tokio::time::Instant::now();
+        while cached_row(&ids[3]).reconnecting != Some(true) {
+            assert!(
+                asked.elapsed() < Duration::from_secs(12),
+                "The lost connection was never shown"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        println!(
+            "{} shown reconnecting {:?} after its server went",
+            names[3],
+            asked.elapsed()
+        );
+        // Left like this on purpose: stop all has to end one that is reconnecting too.
+    }
+    if module {
+        let review = crate::core::stream::act_async(e, &json!({"action":"everywhere.review"}), true)
+            .await
+            .unwrap();
+        assert_eq!(review["everywhere"]["operation"], "stop", "{review}");
+        assert_eq!(review["everywhere"]["outputs"].as_array().unwrap().len(), 5, "{review}");
+        let confirmed = crate::core::stream::act_async(
+            e,
+            &json!({"action":"everywhere.confirm","reviewId":review["reviewId"]}),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(confirmed["phase"], "done", "{confirmed}");
+    } else {
+        crate::core::stream::act(e, "obs.stop_all").unwrap();
+    }
+    for (index, receiver) in receivers.iter_mut().enumerate() {
+        if !(module && index == 3) {
+            receiver.closed().await;
+        }
+    }
+    let stopped = list(e).await;
+    for id in &ids {
+        assert_eq!(state(&stopped, id)["active"], false, "{stopped}");
+    }
+    assert_eq!(shown, 5);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let cached = crate::core::stream::cached_obs_inventories();
+    assert!(
+        cached[0].1.outputs.iter().all(|o| o.active == Some(false)),
+        "{cached:?}"
+    );
+    println!("PASS main, two horizontal, two vertical receivers closed, one refusal, module={module}");
+}
+
 #[test]
 #[ignore = "needs isolated OBS and FFmpeg; dev/test-obs-outputs.py prepares them"]
 fn stream_lifecycle_through_backend() {
@@ -179,6 +335,13 @@ fn stream_lifecycle_through_backend() {
             rtmp_id = Some(id);
         }
         let initial = list(&e).await;
+        if let Ok(case) = std::env::var("STREAMERZ_TEST_OBS_CASE") {
+            if matches!(case.as_str(), "multi-all" | "multi-module") {
+                all_outputs(&e, obs.as_ref(), &initial, case == "multi-module").await;
+                obs.disconnect(Some("verification"));
+                return;
+            }
+        }
         let mut canvas_ids = HashSet::new();
         for canvas in initial["canvases"].as_array().unwrap() {
             let id = canvas["canvasUuid"]
@@ -301,6 +464,25 @@ fn stream_lifecycle_through_backend() {
             assert_eq!(state(&inventory, &main)["active"], true);
             assert_eq!(state(&inventory, &main)["reconnecting"], false);
             println!("PASS main reconnection: receiver replaced, state confirmed, no duplicate start");
+        }
+        if std::env::var("STREAMERZ_TEST_OBS_CASE").as_deref() == Ok("stock-multitrack") {
+            let list = ask(obs.as_ref(), "verification", "GetOutputList", json!({}))
+                .await
+                .unwrap();
+            let live: Vec<_> = list["outputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|o| o["outputActive"] == true)
+                .map(|o| o["outputName"].as_str().unwrap())
+                .collect();
+            assert_eq!(live, ["rtmp multitrack video"], "{list}");
+            crate::core::stream::act(&e, "obs.stop_all").unwrap();
+            main_receiver.closed().await;
+            println!("main shown stopped {:?} after it closed", shown_as(&main, false).await);
+            obs.disconnect(Some("verification"));
+            println!("PASS enhanced broadcasting: the main stream shows live and stop all closed it");
+            return;
         }
         command(&e, "stop", std::slice::from_ref(&main)).await;
         main_receiver.closed().await;

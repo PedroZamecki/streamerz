@@ -6,6 +6,7 @@ pub mod addons;
 pub mod ai_assistant;
 pub mod ai_context;
 pub mod ai_runtime;
+pub mod ai_service;
 pub mod chat;
 pub mod clipboard;
 pub mod cloud;
@@ -19,6 +20,7 @@ pub mod fonts;
 pub mod frontend;
 pub mod images;
 pub mod integrations;
+mod links;
 pub mod log;
 pub mod login;
 pub mod look;
@@ -75,6 +77,7 @@ mod twitch_settings;
 pub mod undo;
 pub mod view;
 pub mod voices;
+pub mod wait;
 
 /// Submit an engine operation to its existing single-thread runtime.
 pub fn submit(

@@ -48,20 +48,9 @@ pub fn with_body(button: Button, icon: Option<&str>, label: Option<String>, cx: 
 pub fn filled(button: Button, icon: Option<&str>, label: Option<String>, primary: bool, cx: &App) -> Button {
     let icon_only = label.is_none();
     let body = body_in(icon, label, Some(button_tone(primary, cx)));
-    // Unit tests see every inside its button cuts off (`clipped_bodies`); other builds have no probe.
-    #[cfg(all(test, feature = "test-support"))]
-    let body = body.relative().child(
-        canvas(
-            |_, _, _| {},
-            |bounds, _, window, _| {
-                if bounds.intersect(&window.content_mask().bounds) != bounds {
-                    CLIPPED.with(|clipped| clipped.borrow_mut().push(bounds));
-                }
-            },
-        )
-        .absolute()
-        .size_full(),
-    );
+    // Tests and dev builds see every inside its button cuts off (`clipped`); other builds have no probe.
+    #[cfg(feature = "test-support")]
+    let body = body.relative().child(probe(0.).absolute().size_full());
     button
         .when(icon_only, |button| {
             button.w(px(crate::theme::CONTROL_HEIGHT)).px(px(0.))
@@ -69,13 +58,29 @@ pub fn filled(button: Button, icon: Option<&str>, label: Option<String>, primary
         .child(body)
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 thread_local! {
     static CLIPPED: std::cell::RefCell<Vec<Bounds<Pixels>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The button insides cut off since the last call (test builds).
-#[cfg(all(test, feature = "test-support"))]
+/// Paints nothing: it notes its place when it is partly cut off sideways, or narrower than `needed`.
+#[cfg(feature = "test-support")]
+pub fn probe(needed: f32) -> Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let seen = bounds.intersect(&window.content_mask().bounds);
+            let shown = seen.size.width > px(0.) && seen.size.height > px(0.);
+            let cut = seen.size.width + px(0.5) < bounds.size.width;
+            if shown && (cut || f32::from(bounds.size.width) + 0.5 < needed) {
+                CLIPPED.with(|clipped| clipped.borrow_mut().push(bounds));
+            }
+        },
+    )
+}
+
+/// The buttons cut off, or too narrow for their words, in what was drawn since the last call.
+#[cfg(feature = "test-support")]
 pub fn clipped_bodies() -> Vec<Bounds<Pixels>> {
     CLIPPED.with(|clipped| std::mem::take(&mut *clipped.borrow_mut()))
 }

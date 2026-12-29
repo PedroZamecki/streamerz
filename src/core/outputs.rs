@@ -31,7 +31,7 @@ pub(crate) fn reset_connection(connection: &str) {
 pub(crate) fn observe(connection: &str, event: &str, data: &Value) {
     if matches!(event, "CurrentProfileChanged" | "CurrentSceneCollectionChanged") {
         reset_connection(connection);
-    } else if event == "VendorEvent" && data["vendorName"] == MULTI {
+    } else if event == "VendorEvent" && (data["vendorName"] == MULTI || data["vendorName"] == "streamerz") {
         let active = match text(data, "eventType") {
             "output_started" => true,
             "output_stopped" => false,
@@ -130,21 +130,6 @@ pub(crate) fn forget_streaming(connection: &str) {
     });
 }
 
-/// Reads again what a connection streams to (after OBS said a stream started or stopped, or it
-/// connected), and wakes the TikTok and YouTube monitors when a platform began.
-pub(crate) async fn refresh_streaming(engine: Rc<Engine>, connection: String) {
-    let Some(obs) = engine.obs() else {
-        return;
-    };
-    match discover(obs.as_ref(), &connection).await {
-        Ok(mut inventory) => {
-            apply_prefs(&mut inventory, &engine.config().obs_output_prefs);
-            seen_outputs(&engine, &connection, &inventory);
-        }
-        Err(_) => forget_streaming(&connection),
-    }
-}
-
 /// Outputs read for any reason (the Stream page too) also say what is streamed.
 pub(crate) fn seen_outputs(engine: &Engine, connection: &str, inventory: &Inventory) {
     if set_streaming(connection, inventory, std::time::Instant::now()) {
@@ -192,6 +177,21 @@ pub struct Output {
 }
 
 impl Output {
+    pub(super) fn live(&self) -> bool {
+        self.active == Some(true) || self.reconnecting == Some(true)
+    }
+
+    // Generic outputs with a possible vendor owner must never be started twice.
+    // Stopping a uniquely named live instance is safe even in that case, and Multistream names
+    // the horizontal and the vertical one apart even when the person gave both the same name.
+    pub(super) fn can_stop(&self) -> bool {
+        self.controllable || (matches!(self.source.as_str(), "obs-output" | MULTI) && self.live())
+    }
+
+    fn same(&self, other: &Output) -> bool {
+        self.id == other.id && (self.vertical == Some(true)) == (other.vertical == Some(true))
+    }
+
     fn preference<'a>(&self, connection: &str, prefs: &'a [ObsOutputPref]) -> Option<&'a ObsOutputPref> {
         prefs
             .iter()
@@ -221,6 +221,8 @@ pub struct Inventory {
     pub capabilities: Vec<Value>,
     #[serde(skip)]
     pub stream_status: Option<StreamStatus>,
+    #[serde(skip)]
+    pub runtime_known: bool,
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -312,6 +314,48 @@ async fn vendor(port: &dyn ObsPort, conn: &str, source: &str, kind: &str, data: 
     Ok(data.clone())
 }
 
+/// What Multistream (or Vertical, for its canvas) puts before the name it gives OBS.
+fn multi_prefix(o: &Output) -> &'static str {
+    if o.vertical == Some(true) {
+        "vertical_canvas_stream_"
+    } else {
+        "aitum_multi_output_"
+    }
+}
+
+fn main_output(name: &str) -> bool {
+    matches!(name, "simple_stream" | "adv_stream" | "rtmp multitrack video")
+}
+
+/// The module subscribes before taking its snapshot. With older or absent modules,
+/// use the built-in list and only ask for reconnect state on live services.
+async fn services(port: &dyn ObsPort, conn: &str) -> Result<Vec<Value>, String> {
+    if let Ok(mut snapshot) = vendor(port, conn, "streamerz", "outputs", json!({})).await {
+        if snapshot["state"] == "ready" {
+            if let Value::Array(rows) = snapshot["outputs"].take() {
+                return Ok(rows);
+            }
+        }
+    }
+    let mut list = ask(port, conn, "GetOutputList", json!({})).await?;
+    let Value::Array(mut rows) = list["outputs"].take() else {
+        return Err("OBS did not return an output list".into());
+    };
+    rows.retain(|item| item["outputFlags"]["OBS_OUTPUT_SERVICE"] == true);
+    futures_util::future::join_all(rows.iter_mut().map(|row| async move {
+        let name = text(row, "outputName");
+        if row["outputActive"] == true && !main_output(name) && name != "multi-output" {
+            if let Ok(status) = ask(port, conn, "GetOutputStatus", json!({"outputName":name})).await {
+                if let Some(value) = status["outputReconnecting"].as_bool() {
+                    row["outputReconnecting"] = value.into();
+                }
+            }
+        }
+    }))
+    .await;
+    Ok(rows)
+}
+
 /// Nothing is connected or started as a side effect of discovery.
 pub async fn discover(port: &dyn ObsPort, conn: &str) -> Result<Inventory, String> {
     if !port.is_connected(Some(conn)) {
@@ -343,7 +387,7 @@ pub async fn discover(port: &dyn ObsPort, conn: &str) -> Result<Inventory, Strin
         vendor(port, conn, MULTI, "get_outputs", json!({})),
         vendor(port, conn, RTMP, "list_targets", json!({})),
         vendor(port, conn, VERTICAL, "status", json!({})),
-        ask(port, conn, "GetOutputList", json!({})),
+        services(port, conn),
     );
     let mut inventory = Inventory {
         connection_id: conn.into(),
@@ -354,8 +398,8 @@ pub async fn discover(port: &dyn ObsPort, conn: &str) -> Result<Inventory, Strin
         Ok(s) => {
             main.active = s["outputActive"].as_bool();
             main.reconnecting = s["outputReconnecting"].as_bool();
-            inventory.stream_status = Some(StreamStatus {
-                active: s["outputActive"].as_bool() == Some(true),
+            inventory.stream_status = main.active.map(|active| StreamStatus {
+                active,
                 reconnecting: s["outputReconnecting"].as_bool() == Some(true),
                 congestion: s["outputCongestion"].as_f64().unwrap_or(0.0),
                 skipped_frames: s["outputSkippedFrames"].as_u64().unwrap_or(0),
@@ -445,7 +489,7 @@ pub async fn discover(port: &dyn ObsPort, conn: &str) -> Result<Inventory, Strin
             if source == MULTI {
                 o.active =
                     MULTI_STATE.with_borrow(|states| states.get(conn).and_then(|outputs| outputs.get(name)).copied());
-                o.limitation = Some("State is unknown until OBS creates this output. Shared encoders may require the main stream first.".into());
+                o.limitation = Some("Shared encoders may require the main stream first.".into());
             }
             inventory.outputs.push(o);
         }
@@ -467,13 +511,26 @@ pub async fn discover(port: &dyn ObsPort, conn: &str) -> Result<Inventory, Strin
     }
     // OBS also exposes instantiated outputs from plugins without a vendor API. Service outputs
     // exclude recordings and virtual cameras. Do not duplicate outputs owned by the adapters above.
-    if let Ok(data) = output_list {
-        for item in data["outputs"].as_array().into_iter().flatten() {
-            if item["outputFlags"]["OBS_OUTPUT_SERVICE"] != true {
+    if let Ok(rows) = output_list {
+        inventory.runtime_known = true;
+        let mut listed = HashSet::new();
+        let mut unmatched = false;
+        for item in &rows {
+            let name = text(item, "outputName");
+            if name.is_empty() {
                 continue;
             }
-            let name = text(item, "outputName");
-            if name.is_empty() || name == "simple_stream" || name == "adv_stream" {
+            if main_output(name) {
+                // OBS exposes the enhanced broadcasting output as well as the
+                // standard encoder. Both belong to StopStream.
+                let main = &mut inventory.outputs[0];
+                if item["outputActive"] == true {
+                    main.active = Some(true);
+                    main.reconnecting = item["outputReconnecting"].as_bool().or(main.reconnecting);
+                    let status = inventory.stream_status.get_or_insert_default();
+                    status.active = true;
+                    status.reconnecting = main.reconnecting == Some(true);
+                }
                 continue;
             }
             // Multi-RTMP uses the same internal name for every target. Its ID-based vendor list
@@ -487,12 +544,12 @@ pub async fn discover(port: &dyn ObsPort, conn: &str) -> Result<Inventory, Strin
                 continue;
             }
             if let Some(o) = inventory.outputs.iter_mut().find(|o| {
-                (o.source == MULTI
-                    && (name == format!("aitum_multi_output_{}", o.name)
-                        || (o.vertical == Some(true) && name == format!("vertical_canvas_stream_{}", o.name))))
+                (o.source == MULTI && name == format!("{}{}", multi_prefix(o), o.name))
                     || (o.source == SUITE && name == format!("Aitum Stream Suite Output {}", o.name))
             }) {
                 o.active = item["outputActive"].as_bool();
+                o.reconnecting = item["outputReconnecting"].as_bool().or(o.reconnecting);
+                listed.insert((o.id.clone(), o.vertical));
                 continue;
             }
             // Some plugins use internal names unrelated to their configured destination names.
@@ -500,13 +557,25 @@ pub async fn discover(port: &dyn ObsPort, conn: &str) -> Result<Inventory, Strin
             let ambiguous_owner = inventory.capabilities.iter().any(|c| c["available"] == true);
             let mut o = output(conn, "obs-output", name, name);
             o.active = item["outputActive"].as_bool();
+            o.reconnecting = item["outputReconnecting"].as_bool();
             o.controllable = !ambiguous_owner;
             o.limitation = Some(if ambiguous_owner {
                 "This runtime output may belong to a listed plugin destination. Use the plugin control to avoid starting it twice."
             } else {
                 "Only instantiated outputs are visible through the generic OBS API."
             }.into());
+            unmatched |= o.live();
             inventory.outputs.push(o);
+        }
+        // Multistream makes an output when it starts and frees it when it stops, so one that OBS
+        // doesn't list isn't running. A live output nobody claims may be it under another name.
+        if !unmatched {
+            for o in &mut inventory.outputs {
+                if o.source == MULTI && !listed.contains(&(o.id.clone(), o.vertical)) {
+                    o.active = Some(false);
+                    o.reconnecting = None;
+                }
+            }
         }
     }
     MULTI_STATE.with_borrow_mut(|states| {
@@ -535,7 +604,7 @@ pub async fn discover(port: &dyn ObsPort, conn: &str) -> Result<Inventory, Strin
 }
 
 async fn control(port: &dyn ObsPort, conn: &str, o: &Output, start: bool) -> Result<Value, String> {
-    if !o.controllable {
+    if !o.controllable && (start || !o.can_stop()) {
         return Err(o.limitation.clone().unwrap_or_default());
     }
     if (start && o.reconnecting == Some(true)) || (o.active == Some(start) && o.reconnecting != Some(true)) {
@@ -552,6 +621,17 @@ async fn control(port: &dyn ObsPort, conn: &str, o: &Output, start: bool) -> Res
                 conn,
                 if start { "StartOutput" } else { "StopOutput" },
                 json!({"outputName": o.key}),
+            )
+            .await?;
+        }
+        MULTI if !start && o.active == Some(true) => {
+            // Aitum stop_output queues a toggle of the dock button. An active
+            // instance can be stopped directly, even if the button disagrees.
+            ask(
+                port,
+                conn,
+                "StopOutput",
+                json!({"outputName":format!("{}{}", multi_prefix(o), o.key)}),
             )
             .await?;
         }
@@ -707,6 +787,88 @@ impl Drop for OutputEvents<'_> {
     }
 }
 
+/// End a reviewed selection, or every live service for Stop all. A missing or
+/// ambiguous destination cannot prevent the others from stopping.
+pub(super) async fn stop(engine: &Engine, connection: &str, selected: Option<&[&str]>) -> Result<Value, String> {
+    let port = engine.obs().ok_or("OBS is not connected")?;
+    let inventory = discover(port.as_ref(), connection).await?;
+    stop_live(port.as_ref(), &inventory, selected).await
+}
+
+pub(super) static OUTPUT_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+async fn stop_live(port: &dyn ObsPort, inventory: &Inventory, selected: Option<&[&str]>) -> Result<Value, String> {
+    let conn = &inventory.connection_id;
+    let mut targets: Vec<_> = inventory
+        .outputs
+        .iter()
+        .filter(|o| {
+            selected.map_or_else(
+                || o.live() || (o.source == "obs" && o.active.is_none()),
+                |ids| ids.contains(&o.id.as_str()),
+            )
+        })
+        .collect();
+    targets.sort_by_key(|o| o.source == "obs");
+    let mut results = Vec::new();
+    let mut pending = Vec::new();
+    for o in targets {
+        let name = if o.source == "obs" {
+            crate::i18n::tr("stream.obs_main_output")
+        } else {
+            &o.name
+        };
+        let mut result = json!({"id":o.id,"name":name,"state":"error"});
+        if o.active == Some(false) && !o.live() {
+            result["state"] = "unchanged".into();
+        } else if !o.can_stop() || inventory.outputs.iter().filter(|other| other.same(o)).count() != 1 {
+            result["error"] = crate::i18n::tr("stream.everywhere_manual").into();
+        } else if o.source == MULTI && !o.live() {
+            result["error"] = crate::i18n::tr("studio.output_unknown").into();
+        } else {
+            if let Err(error) = control(port, conn, o, false).await {
+                result["error"] = error.into();
+            }
+            pending.push((results.len(), o));
+        }
+        results.push(result);
+    }
+    // Wait only for actual output events, with one final read for silent
+    // plugins. A lost acknowledgement never leads to a second stop request.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !pending.is_empty() {
+        let changed = OUTPUT_CHANGED.notified();
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let last = tokio::time::Instant::now() >= deadline;
+        let Ok(next) = discover(port, conn).await else { break };
+        pending.retain(|(index, old)| {
+            let current = next.outputs.iter().find(|o| o.same(old));
+            let stopped = match current {
+                Some(o) => o.active == Some(false) && !o.live(),
+                None => old.source == "obs-output" && next.runtime_known,
+            };
+            if stopped {
+                let name = results[*index]["name"].take();
+                results[*index] = json!({"id":old.id,"name":name,"state":"confirmed","active":false});
+            }
+            !stopped
+        });
+        if last || pending.is_empty() {
+            break;
+        }
+        let _ = tokio::time::timeout_at(deadline, changed).await;
+    }
+    for (index, _) in pending {
+        if results[index]["error"].is_null() {
+            results[index]["error"] = crate::i18n::tr("stream.stop_unconfirmed").into();
+        }
+    }
+    if selected.is_none() && !inventory.runtime_known {
+        results.push(json!({"state":"error","name":"OBS","error":crate::i18n::tr("studio.output_unknown")}));
+    }
+    Ok(json!({"results":results}))
+}
+
 pub(super) async fn change_required(
     engine: &Engine,
     connection: &str,
@@ -714,6 +876,9 @@ pub(super) async fn change_required(
     start: bool,
 ) -> Result<Value, String> {
     let port = engine.obs().ok_or("OBS is not connected")?;
+    if !start {
+        return stop(engine, connection, None).await;
+    }
     let inventory = discover(port.as_ref(), connection).await?;
     change(engine, port.as_ref(), &inventory, ids, start, true).await
 }
@@ -1057,6 +1222,12 @@ mod tests {
                 "aitum-multistream/get_outputs",
                 json!({"success": true, "outputs": [{"name": "Offline destination"}]}),
             );
+            assert_eq!(discover(&obs, "a").await.unwrap().outputs[1].active, Some(false));
+            // A live output nobody claims may be that destination under another name.
+            obs.reply(
+                "GetOutputList",
+                json!({"outputs": [{"outputName": "Plugin stream", "outputActive": true, "outputFlags": {"OBS_OUTPUT_SERVICE": true}}]}),
+            );
             let inventory = discover(&obs, "a").await.unwrap();
             assert_eq!(inventory.outputs[1].active, None);
             assert_eq!(inventory.outputs.len(), 3);
@@ -1083,6 +1254,156 @@ mod tests {
     }
 
     #[test]
+    fn stop_all_uses_live_services_even_when_ignored_and_checks_the_result() {
+        crate::engine::tests::run(async {
+            let obs = Obs::default();
+            obs.reply("GetStreamStatus", json!({"outputActive":false}));
+            obs.reply("GetOutputList", json!({"outputs":[]}));
+            obs.reply("StopOutput", json!({}));
+            obs.reply("StopStream", json!({}));
+            let mut extra = output("studio", "obs-output", "live", "live");
+            extra.active = Some(true);
+            extra.required = false;
+            extra.controllable = false;
+            let main = Output {
+                active: Some(true),
+                ..output("studio", "obs", "main", "Main")
+            };
+            let inv = Inventory {
+                connection_id: "studio".into(),
+                runtime_known: true,
+                outputs: vec![main, extra],
+                ..Default::default()
+            };
+            let reply = stop_live(&obs, &inv, None).await.unwrap();
+            assert_eq!(obs.calls.borrow()[0].0, "StopOutput");
+            assert_eq!(obs.calls.borrow()[1].0, "StopStream");
+            assert_eq!(reply["results"][0]["name"], "live");
+            assert!(reply["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["state"] == "confirmed"));
+        });
+    }
+
+    #[test]
+    fn a_horizontal_and_a_vertical_output_with_one_name_both_stop() {
+        crate::engine::tests::run(async {
+            let obs = Obs::default();
+            let row = |name: &str, on: bool| json!({"outputName":name,"outputActive":on,"outputFlags":{"OBS_OUTPUT_SERVICE":true}});
+            let list = |on| json!({"outputs":[row("vertical_canvas_stream_YouTube", on), row("aitum_multi_output_YouTube", on)]});
+            obs.reply("GetStreamStatus", json!({"outputActive":false}));
+            obs.reply(
+                "aitum-multistream/get_outputs",
+                json!({"outputs":[{"name":"YouTube","vertical":false},{"name":"YouTube","vertical":true}]}),
+            );
+            obs.reply("GetOutputList", list(true));
+            obs.reply("GetOutputStatus", json!({"outputReconnecting":false}));
+            obs.reply("StopOutput", json!({}));
+            let inventory = discover(&obs, "same").await.unwrap();
+            assert_eq!(inventory.outputs.len(), 3);
+            assert!(inventory.outputs[1..]
+                .iter()
+                .all(|o| o.active == Some(true) && !o.controllable && o.can_stop()));
+            obs.reply("GetOutputList", list(false));
+            let reply = stop_live(&obs, &inventory, None).await.unwrap();
+            let stopped: Vec<_> = obs
+                .calls
+                .borrow()
+                .iter()
+                .filter(|(kind, _)| kind == "StopOutput")
+                .map(|(_, data)| text(data, "outputName").to_owned())
+                .collect();
+            assert_eq!(
+                stopped,
+                ["aitum_multi_output_YouTube", "vertical_canvas_stream_YouTube"]
+            );
+            assert!(
+                reply["results"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r["state"] == "confirmed"),
+                "{reply}"
+            );
+        });
+    }
+
+    #[test]
+    fn an_ambiguous_or_unknown_service_has_a_named_error() {
+        crate::engine::tests::run(async {
+            let obs = Obs::default();
+            let row = Output {
+                active: Some(true),
+                controllable: false,
+                ..output("a", "obs-output", "duplicate", "Duplicate")
+            };
+            let inv = Inventory {
+                connection_id: "a".into(),
+                outputs: vec![row.clone(), row],
+                ..Default::default()
+            };
+            let result = stop_live(&obs, &inv, None).await.unwrap();
+            assert_eq!(result["results"][0]["name"], "Duplicate");
+            assert_eq!(result["results"][0]["state"], "error");
+            assert_eq!(result["results"][2]["name"], "OBS");
+            assert!(obs.calls.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn multitrack_uses_the_main_control_and_module_states_override_old_events() {
+        crate::engine::tests::run(async {
+            let obs = Obs::default();
+            obs.reply("GetStreamStatus", json!({"outputActive":false}));
+            obs.reply(
+                "aitum-multistream/get_outputs",
+                json!({"outputs":[{"name":"Kick","vertical":false}]}),
+            );
+            obs.reply(
+                "streamerz/outputs",
+                json!({"state":"ready","outputs":[
+                    {"outputName":"rtmp multitrack video","outputActive":true},
+                    {"outputName":"aitum_multi_output_Kick","outputActive":true,"outputReconnecting":true}
+                ]}),
+            );
+            let inv = discover(&obs, "enhanced").await.unwrap();
+            assert_eq!(inv.outputs.len(), 2);
+            assert!(inv.stream_status.unwrap().active);
+            assert_eq!(inv.outputs[0].active, Some(true));
+            assert_eq!(inv.outputs[1].reconnecting, Some(true));
+            obs.reply("StopStream", json!({}));
+            control(&obs, "enhanced", &inv.outputs[0], false).await.unwrap();
+            assert_eq!(obs.calls.borrow().last().unwrap().0, "StopStream");
+            assert!(!obs.calls.borrow().iter().any(|(kind, _)| kind == "GetOutputList"));
+        });
+    }
+
+    #[test]
+    fn reconnecting_vertical_is_discovered_without_previous_events_or_module() {
+        crate::engine::tests::run(async {
+            let obs = Obs::default();
+            obs.reply(
+                "aitum-multistream/get_outputs",
+                json!({"outputs":[{"name":"Vertical","vertical":true}]}),
+            );
+            obs.reply("GetOutputList",json!({"outputs":[{"outputName":"vertical_canvas_stream_Vertical","outputActive":true,"outputFlags":{"OBS_OUTPUT_SERVICE":true}}]}));
+            obs.reply("GetOutputStatus", json!({"outputReconnecting":true}));
+            let inv = discover(&obs, "vertical").await.unwrap();
+            assert_eq!(inv.outputs[0].active, None);
+            assert!(inv.stream_status.is_none());
+            assert_eq!(inv.outputs[1].reconnecting, Some(true));
+            obs.reply("StopOutput", json!({}));
+            control(&obs, "vertical", &inv.outputs[1], false).await.unwrap();
+            assert_eq!(
+                obs.calls.borrow().last().unwrap().1["outputName"],
+                "vertical_canvas_stream_Vertical"
+            );
+        });
+    }
+
+    #[test]
     fn multistream_states_follow_events_runtime_names_and_connection_lifetime() {
         crate::engine::tests::run(async {
             reset_connection("a");
@@ -1098,8 +1419,15 @@ mod tests {
                 3,
                 "runtime vertical output must not be duplicated"
             );
-            assert_eq!(initial.outputs[1].active, None);
+            assert_eq!(
+                initial.outputs[1].active,
+                Some(false),
+                "OBS lists every output, so one it doesn't list is stopped"
+            );
             assert_eq!(initial.outputs[2].active, Some(true));
+            // Without the list only the events are left, and what they never said is unknown.
+            obs.replies.borrow_mut().remove("GetOutputList");
+            assert_eq!(discover(&obs, "a").await.unwrap().outputs[1].active, None);
             observe(
                 "a",
                 "VendorEvent",

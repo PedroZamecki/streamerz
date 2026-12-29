@@ -568,7 +568,7 @@ fn editor(config: &crate::Config, action: &Action, ready: &super::requirements::
         "searchHint": tr("actions.search_subactions"),
         "detail": {"title": group, "text": trf("actions.action_details_desc", &[("triggers", &action.triggers.len().to_string()), ("subactions", &action.sub_actions.len().to_string())])},
         "triggers": {"title": tr("actions.triggers_heading"), "empty": tr("actions.empty_triggers"), "perRow": 6, "nodes": triggers, "buttons": trigger_buttons},
-        "subs": {"title": tr("actions.subactions_heading"), "searchHint": tr("actions.search_subactions"), "empty": tr("actions.empty_subactions"), "perRow": 7, "nodes": subs, "buttons": sub_buttons}})
+        "subs": {"title": tr("actions.subactions_heading"), "searchHint": tr("actions.search_subactions"), "empty": tr("actions.empty_subactions"), "perRow": 8, "nodes": subs, "buttons": sub_buttons}})
 }
 
 /// `StreamerzCoreView` for `actions` (the tree and the open action's editor) and `actions_picker`.
@@ -734,6 +734,7 @@ fn plugin_entries(engine: &Rc<Engine>, trigger: bool) -> Vec<Entry> {
 }
 
 fn picker_model(engine: &Rc<Engine>, which: &str) -> Result<Value, String> {
+    super::face::for_pickers(engine);
     let (title, entries) = match which {
         "trigger" => {
             let mut entries: Vec<Entry> = picker::trigger_pick_items()
@@ -907,8 +908,17 @@ pub(crate) fn add_template(
     )
 }
 
-/// [`add_template`], choosing what an update of Song requests may do; with `preview` only says
-/// what it would do (`plan`).
+/// The settings form of what a template makes, when it has settings its own form didn't ask for: it opens once
+/// the template is added.
+fn settings_after(made: &crate::templates::Made) -> Option<String> {
+    let (group, _) = made.groups.iter().find(|(_, meta)| {
+        meta.variables
+            .iter()
+            .any(|def| !TEMPLATE_FIELDS.iter().any(|(key, ..)| *key == def.name))
+    })?;
+    Some(kind_of(&["act".into(), "group_settings".into(), group.clone()]))
+}
+
 /// Says that the template's actions are already here: a second copy answers everything twice.
 fn had_already(config: &crate::Config, made: &crate::templates::Made) -> Option<String> {
     let action = made.actions.iter().find(|made| {
@@ -921,6 +931,8 @@ fn had_already(config: &crate::Config, made: &crate::templates::Made) -> Option<
     Some(trf("automation.recipe_had", &[("name", &action.name)]))
 }
 
+/// [`add_template`], choosing what an update of Song requests may do; with `preview` only says
+/// what it would do (`plan`).
 pub(crate) fn add_template_with(
     engine: &Rc<Engine>,
     template: &crate::templates::Template,
@@ -1010,12 +1022,13 @@ pub(crate) fn add_template_with(
             }
         }
     }
+    let settings = settings_after(&made).filter(|_| !updating_songs);
     if let Some(spec) = template.song_spec() {
         let mut result = Err(String::new());
         engine.change(|config| result = crate::templates::songs::install_with_of(config, made, update, spec));
         let (first, plan) = result?;
         return Ok(
-            json!({"accepted": true, "saved": format!("a:{first}"), "plan": plan.to_value(), "notes": plan.lines()}),
+            json!({"accepted": true, "saved": format!("a:{first}"), "thenForm": settings, "plan": plan.to_value(), "notes": plan.lines()}),
         );
     }
     let first = made.actions.first().map(|a| format!("a:{}", a.id)).unwrap_or_default();
@@ -1033,7 +1046,7 @@ pub(crate) fn add_template_with(
     if timers {
         engine.timers();
     }
-    Ok(json!({"accepted": true, "saved": first, "created": created, "notes": notes}))
+    Ok(json!({"accepted": true, "saved": first, "thenForm": settings, "created": created, "notes": notes}))
 }
 
 fn shown(label: &'static str) -> &'static str {
@@ -1179,6 +1192,9 @@ fn form_fields(config: &crate::Config, fields: &[F], item: &Obj) -> Vec<Value> {
             let (label, placeholder) = label_hint(shown(label));
             let mut value = json!({"key": key, "label": label, "widget": widget, "holds": widget.about(),
                 "value": edits::shown(widget, item.get(*key))});
+            if matches!(widget, W::Bool) && edits::follows(item.get(*key)) {
+                value["widget"] = json!({"kind": "text"});
+            }
             if let Some(placeholder) = placeholder {
                 // A box of check boxes has no empty box to show what blank means: it goes in the tip.
                 if matches!(widget, W::Checks(_)) {
@@ -1432,6 +1448,12 @@ fn automation_form(
     {
         out["okLabel"] = tr("btn.add").into();
     }
+    if !trigger && edit::kind(&item) == 1012 {
+        let name = field(&item, "key");
+        let flags = item.get("modifiers").and_then(Value::as_i64).unwrap_or_default();
+        out["fields"][0]["widget"]["shortcut"] = crate::hotkeys::shortcut::keyboard(name, flags);
+        out["fields"][1]["hidden"] = true.into();
+    }
     if edit::kind(&item) == 99886 {
         let field = &mut out["fields"][0];
         field["choices"] = super::floating::choices(engine).into();
@@ -1532,11 +1554,11 @@ fn automation_form(
         out["notes"] = json!(notes);
     }
     // Each field says what it holds, as its reference does.
-    let doc = if trigger { "trigger" } else { "subaction" };
+    let doc = crate::docs::text(if trigger { "trigger" } else { "subaction" }, kind);
     for field in out["fields"].as_array_mut().into_iter().flatten() {
         if field.get("tip").is_none() {
             let key = field["key"].as_str().unwrap_or_default();
-            if let Some(tip) = crate::docs::field_tip(doc, kind, key) {
+            if let Some(tip) = doc.as_deref().and_then(|text| crate::docs::field_tip(text, key)) {
                 field["tip"] = tip.into();
             }
         }
@@ -1552,6 +1574,7 @@ fn automation_form(
 
 /// The form for a button of this page, with its current values.
 pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
+    super::face::for_pickers(engine);
     {
         let parts = context(request);
         let form = parts.get(1).map(String::as_str).unwrap_or_default();
@@ -1654,8 +1677,18 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
                 }
             }
             form["okLabel"] = tr("btn.add").into();
-            let mut notes = vec![tr("automation.recipe_draft_hint").to_owned()];
-            notes.splice(0..0, had_already(&config, &made));
+            let asks = form["fields"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|field| field["hidden"] != true && field["key"] != "enable");
+            let mut notes: Vec<String> = had_already(&config, &made).into_iter().collect();
+            if asks {
+                notes.push(tr("automation.recipe_draft_hint").into());
+            }
+            if settings_after(&made).is_some() {
+                notes.push(tr("automation.recipe_settings_next").into());
+            }
             form["notes"] = json!(notes);
             crate::automation::entities::activation_buttons(&mut form);
             Ok(form)
@@ -1786,8 +1819,7 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
                 };
                 let title = labels::trigger_title(edit::kind(&item));
                 let hint = crate::docs::summary("trigger", edit::kind(&item) as u32)
-                    .unwrap_or(tr("actions.trigger_hint"))
-                    .to_owned();
+                    .unwrap_or_else(|| tr("actions.trigger_hint").to_owned());
                 (item, title, hint)
             } else {
                 let mut item = match plugin_pick(code) {
@@ -1824,9 +1856,7 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             let at = trigger_index(action, part(3)).ok_or_else(item_gone)?;
             let item = action.triggers[at].clone();
             let code = edit::kind(&item) as u32;
-            let hint = crate::docs::summary("trigger", code)
-                .unwrap_or(tr("actions.trigger_hint"))
-                .to_owned();
+            let hint = crate::docs::summary("trigger", code).unwrap_or_else(|| tr("actions.trigger_hint").to_owned());
             let mut out = automation_form(
                 engine,
                 &config,
@@ -1860,7 +1890,7 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             let code = edit::kind(&item);
             let title = labels::sub_title(code);
             // What it does, as its reference says it (the fields are right below, by name).
-            let hint = crate::docs::summary("subaction", code as u32).map_or_else(|| title.clone(), str::to_string);
+            let hint = crate::docs::summary("subaction", code as u32).unwrap_or_else(|| title.clone());
             Ok(automation_form(engine, &config, &parts, false, item, title, hint))
         }
         other => Err(format!("no form {other}")),
@@ -2160,7 +2190,16 @@ fn save_form(engine: &Rc<Engine>, parts: &[String], item: Obj) -> Result<Value, 
 // Group settings: the description and the values by form, the definitions, files and members as JSON.
 
 pub(super) fn group_settings_form(config: &crate::Config, group: &str) -> Value {
-    group_settings_form_with(config, group, &Obj::new())
+    let mut form = group_settings_form_with(config, group, &Obj::new());
+    form["okLabel"] = tr("btn.save").into();
+    // Whoever installed a template reads what it does; how groups keep settings is for who makes one.
+    let meta = crate::groups::meta(config, group);
+    if crate::groups::is_template(&meta) {
+        form["title"] = group.into();
+        form["hint"] = meta.description.into();
+        form["fields"][0]["hidden"] = true.into();
+    }
+    form
 }
 
 fn chat_like_field(name: &str) -> Option<(&'static str, &'static str)> {
@@ -2348,6 +2387,22 @@ pub(super) fn group_settings_form_with(config: &crate::Config, group: &str, over
                     "holds": format!("rows, one per line: {cells}"),
                     "tip": trf("forms.list.tip", &[("columns", &cells)]),
                     "value": def.show(&value)})
+            }
+            // One of the AIs connected, or a model of theirs.
+            crate::groups::Kind::Text if !def.accept.is_empty() => {
+                crate::core::ai_assistant::once::list(config, &def.accept);
+                let models = def.accept == "ai.models";
+                let known = crate::catalog::choices(&def.accept);
+                let default = (!models).then(|| (String::new(), tr("answers.default").to_owned()));
+                let choices: Vec<Value> = default
+                    .into_iter()
+                    .chain(known)
+                    .map(|(id, label)| json!({"id": id, "label": label}))
+                    .collect();
+                json!({"key": def.name, "label": label, "widget": {"kind": "text"}, "choices": choices,
+                    "strict": !models, "allowEmpty": false, "placeholder": if models { tr("answers.model_hint") } else { "" },
+                    "holds": "one of the ids listed (the catalog tool has them), or empty for the default one",
+                    "value": value.as_str().unwrap_or_default()})
             }
             kind => json!({"key": def.name, "label": label, "widget": {"kind": "text"}, "holds": kind.name(),
                 "value": kind.show(&value)}),
@@ -3703,6 +3758,47 @@ mod tests {
     }
 
     #[test]
+    fn a_template_with_settings_leads_to_them_and_one_without_does_not() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let next = tr("automation.recipe_settings_next");
+            let install = |name: &str| {
+                let form = ask(
+                    &engine,
+                    json!({"request": "StreamerzEntityForm", "kind": format!("act:template_add::{}", enc(name))}),
+                );
+                let done = ask(
+                    &engine,
+                    json!({"request": "StreamerzEditEntity", "kind": form["kind"], "itemId": "", "changes": []}),
+                );
+                assert_eq!(done["status"], "ok", "{done}");
+                (form["notes"].clone(), done["thenForm"].clone())
+            };
+            let (notes, then) = install(crate::templates::answers::GROUP);
+            // It has nothing to fill in here, so it only says what comes next.
+            assert_eq!(notes, json!([next]));
+            let settings = ask(&engine, json!({"request": "StreamerzEntityForm", "kind": then}));
+            let fields = settings["fields"].as_array().unwrap();
+            assert!(fields.iter().any(|field| field["key"] == "words"), "{settings}");
+            // It says what the template does, and not how groups keep their settings.
+            assert_eq!(settings["title"], crate::templates::answers::GROUP);
+            assert_eq!(settings["hint"], tr("automation.recipe_answers_about"));
+            assert_eq!(fields[0]["hidden"], true);
+            // Which AI is picked from what is connected, with the default one first.
+            let agent = fields.iter().find(|field| field["key"] == "agent").unwrap();
+            assert_eq!(
+                (&agent["strict"], &agent["choices"][0]["id"]),
+                (&json!(true), &json!(""))
+            );
+            // The form of a gift's thanks asks for its only setting, the reply, already.
+            let (notes, then) = install("automation.template_gifts");
+            assert!(!notes.as_array().unwrap().contains(&json!(next)), "{notes}");
+            assert_eq!(then, Value::Null);
+        });
+    }
+
+    #[test]
     fn export_and_import_round_trip_and_the_import_asks_before_it_changes_anything() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         crate::engine::tests::run(async {
@@ -4279,12 +4375,12 @@ mod tests {
         );
         assert_eq!(form["status"], "ok", "{form}");
         let hint = form["hint"].as_str().unwrap();
-        assert_eq!(Some(hint), crate::docs::summary("subaction", 581));
+        assert_eq!(Some(hint), crate::docs::summary("subaction", 581).as_deref());
         assert!(!hint.contains("messageId"), "{hint}");
         let message = &form["fields"][field(&form, "messageId")];
         assert_eq!(
             message["tip"].as_str(),
-            crate::docs::field_tip("subaction", 581, "messageId")
+            crate::docs::field_tip(&crate::docs::text("subaction", 581).unwrap(), "messageId")
         );
         assert_eq!(form["fix"]["go"], "Accounts", "{form}");
     }

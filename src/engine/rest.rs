@@ -418,6 +418,11 @@ impl Engine {
 
     /// Dev mode: keep a chat line instead of sending it. Whether it was kept.
     pub fn dev_out(&self, platform: &str, text: &str, bot: bool) -> bool {
+        self.dev_reply(platform, text, bot, None)
+    }
+
+    /// The same for an answer to the message `reply`.
+    pub fn dev_reply(&self, platform: &str, text: &str, bot: bool, reply: Option<&str>) -> bool {
         let mut st = self.st.borrow_mut();
         let Some(out) = st.dev_out.as_mut() else {
             return false;
@@ -425,7 +430,11 @@ impl Engine {
         if out.len() >= 500 {
             out.remove(0); // ponytail: dev only, a VecDeque if this ever matters
         }
-        out.push(json!({"platform": platform, "text": text, "bot": bot}));
+        let mut kept = json!({"platform": platform, "text": text, "bot": bot});
+        if let Some(reply) = reply {
+            kept["replyTo"] = reply.into();
+        }
+        out.push(kept);
         true
     }
 
@@ -450,6 +459,18 @@ impl Engine {
         text: &str,
         extra: &Value,
     ) -> Result<usize, String> {
+        Ok(self.chat(&Self::made_chat(platform, user, user_id, role, text, extra)?))
+    }
+
+    /// A chat message nobody wrote, as `platform` would send it.
+    pub fn made_chat(
+        platform: &str,
+        user: &str,
+        user_id: &str,
+        role: &str,
+        text: &str,
+        extra: &Value,
+    ) -> Result<Chat, String> {
         // `extra`: the request's "badges" and "args" (what else the message carries), if any.
         let badges = extra.get("badges").cloned();
         let with = extra.get("args");
@@ -479,7 +500,7 @@ impl Engine {
         for (k, v) in with.and_then(Value::as_object).into_iter().flatten() {
             args.insert(k.clone(), v.clone());
         }
-        Ok(self.chat(&Chat {
+        Ok(Chat {
             platform: platform.into(),
             source,
             user_id: id.into(),
@@ -529,7 +550,7 @@ impl Engine {
             },
             args,
             ..Default::default()
-        }))
+        })
     }
 
     /// Add one to a command counter; the new count.
@@ -886,7 +907,7 @@ impl Engine {
                 let fallback = b(o, "fallback", false);
                 for (i, chunk) in crate::twitch::split_chat_message(&text).into_iter().enumerate() {
                     let parent = (i == 0).then(|| reply_id.clone());
-                    if self.dev_out("twitch", &chunk, use_bot) {
+                    if self.dev_reply("twitch", &chunk, use_bot, parent.as_deref()) {
                     } else if let Some(tw) = self.twitch() {
                         if let Err(e) = tw.send_message(chunk, parent, use_bot, fallback).await {
                             crate::error(e);
@@ -4464,7 +4485,7 @@ impl Engine {
                 let reply_id = self.expand(ctx, s(o, "replyId"));
                 let use_bot = b(o, "useBot", false);
                 let fallback = b(o, "fallback", false);
-                if !self.dev_out("kick", &text, use_bot) {
+                if !self.dev_reply("kick", &text, use_bot, Some(&reply_id)) {
                     let kick = self.kick_start();
                     if let Err(e) = kick.reply_message(&text, &reply_id, use_bot, fallback).await {
                         crate::error(e);

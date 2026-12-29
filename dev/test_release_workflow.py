@@ -56,6 +56,17 @@ class ReleaseVersion(unittest.TestCase):
         self.commit("refactor(packaging)!: change the layout")
         self.assertEqual(self.version()["tag"], "v3.0.0")
 
+    def test_a_version_chosen_by_hand_wins_until_it_is_released(self):
+        self.commit("docs: baseline")
+        self.git("tag", "v1.17.0")
+        (self.repo / "packaging").mkdir()
+        (self.repo / "packaging" / "next-version").write_text("1.17.1\n")
+        self.commit("feat: something new")
+        self.assertEqual(self.version()["tag"], "v1.17.1")
+        self.git("tag", "v1.17.1")
+        self.commit("feat: something newer")
+        self.assertEqual(self.version()["tag"], "v1.18.0")
+
     def test_merge_subject_and_side_branch_tags_do_not_change_version(self):
         self.commit("docs: baseline")
         self.git("tag", "v1.2.3")

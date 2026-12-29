@@ -2,6 +2,7 @@
 //! The only long-lived state when hidden is the user's saved choices.
 pub mod options;
 pub mod page;
+mod trial;
 mod web;
 mod windows;
 use crate::{
@@ -73,9 +74,13 @@ pub struct Settings {
     text_size: u32,
     seconds: u32,
     look: String,
+    /// What was changed of the look: `streamerz_common::design`.
+    design: Value,
     timestamps: bool,
     badges: bool,
     avatars: bool,
+    /// The cards of the links in a message.
+    links: bool,
     events: bool,
     newest_first: bool,
     twitch: bool,
@@ -136,9 +141,11 @@ impl Default for Settings {
             text_size: 16,
             seconds: 30,
             look: "default".into(),
+            design: json!({}),
             timestamps: false,
             badges: true,
             avatars: false,
+            links: true,
             events: true,
             newest_first: false,
             twitch: true,
@@ -193,7 +200,13 @@ impl Settings {
     fn feed(&self) -> impl PartialEq + '_ {
         (
             [self.twitch, self.youtube, self.kick, self.tiktok, self.events],
-            [self.hide_commands, self.hide_bots, self.badges, self.avatars],
+            [
+                self.hide_commands,
+                self.hide_bots,
+                self.badges,
+                self.avatars,
+                self.links,
+            ],
             self.hidden.as_str(),
             (
                 &self.content,
@@ -207,45 +220,71 @@ impl Settings {
         )
     }
     fn accepts(&self, line: &Value) -> bool {
-        let shown = match line["platform"].as_str() {
-            Some("twitch") => self.twitch,
-            Some("youtube") => self.youtube,
-            Some("kick") => self.kick,
-            Some("tiktok") => self.tiktok,
-            _ => false,
+        self.refuses(line).is_none()
+    }
+    /// The setting that keeps a line out, if one does.
+    fn refuses(&self, line: &Value) -> Option<&'static str> {
+        let (platform, shown) = match line["platform"].as_str() {
+            Some("twitch") => ("twitch", self.twitch),
+            Some("youtube") => ("youtube", self.youtube),
+            Some("kick") => ("kick", self.kick),
+            Some("tiktok") => ("tiktok", self.tiktok),
+            _ => ("platform", false),
         };
         let name = line["user"].as_str().unwrap_or_default().trim_start_matches('@');
         let is = |s: &str| name.eq_ignore_ascii_case(s.trim().trim_start_matches('@'));
-        shown
-            && self.matches(line)
-            && line["deleted"] != true
-            && (self.events || (!line["event"].is_string() && !line["kind"].is_string()))
-            && !(self.hide_commands
-                && line["text"]
-                    .as_str()
-                    .is_some_and(|s| s.trim_start().starts_with(['!', '/'])))
-            && !(self.hide_bots
-                && (line["isBot"] == true
-                    || [
-                        "nightbot",
-                        "streamelements",
-                        "streamlabs",
-                        "moobot",
-                        "fossabot",
-                        "botrix",
-                        "sery_bot",
-                    ]
-                    .into_iter()
-                    .any(is)))
-            && !self.hidden.split(',').filter(|s| !s.trim().is_empty()).any(is)
+        let command = || {
+            line["text"]
+                .as_str()
+                .is_some_and(|s| s.trim_start().starts_with(['!', '/']))
+        };
+        let robot = || {
+            line["isBot"] == true
+                || [
+                    "nightbot",
+                    "streamelements",
+                    "streamlabs",
+                    "moobot",
+                    "fossabot",
+                    "botrix",
+                    "sery_bot",
+                ]
+                .into_iter()
+                .any(is)
+        };
+        if !shown {
+            Some(platform)
+        } else if let Some(filter) = self.filtered(line) {
+            Some(filter)
+        } else if line["deleted"] == true {
+            Some("deleted")
+        } else if !self.events && (line["event"].is_string() || line["kind"].is_string()) {
+            Some("events")
+        } else if self.hide_commands && command() {
+            Some("hideCommands")
+        } else if self.hide_bots && robot() {
+            Some("hideBots")
+        } else if self.hidden.split(',').filter(|s| !s.trim().is_empty()).any(is) {
+            Some("hidden")
+        } else {
+            None
+        }
     }
 }
 
+enum Ask {
+    /// A picture of it (`shot`), or the fonts it can write with (`fonts`).
+    Tell(&'static str, oneshot::Sender<Value>),
+    /// Opens the tools that change how it looks.
+    Look,
+    /// Shows lines nobody wrote.
+    Try(Vec<Value>),
+}
 pub struct Live {
     listener: u64,
     _task: crate::emote_events::Abort,
     settings: watch::Sender<Settings>,
-    shot: mpsc::Sender<oneshot::Sender<Value>>,
+    ask: mpsc::Sender<Ask>,
     info: Value,
     /// What to install for sound and video in pages, where they have none.
     no_media: Option<&'static str>,
@@ -402,6 +441,7 @@ fn previewed(saved: Settings, patch: &serde_json::Map<String, Value>) -> Setting
         "template",
         "font",
         "look",
+        "design",
         "width",
         "height",
         "timestamps",
@@ -439,7 +479,7 @@ fn start(e: &Rc<Engine>, options: Settings) -> Live {
     let id = options.id.clone();
     let key = error_key(&id);
     let (settings, mut changes) = watch::channel(options);
-    let (shot, mut shots) = mpsc::channel(1);
+    let (ask, mut asks) = mpsc::channel(8);
     let engine = e.clone();
     let task = tokio::task::spawn_local(async move {
         let mut retries = 0;
@@ -453,7 +493,7 @@ fn start(e: &Rc<Engine>, options: Settings) -> Live {
         }
         loop {
             let start = std::time::Instant::now();
-            let result = session(&engine, &mut changes, &mut shots, &queue, &mut recent).await;
+            let result = session(&engine, &mut changes, &mut asks, &queue, &mut recent).await;
             if let Some(live) = engine.floating.borrow_mut().get_mut(&id) {
                 live.info = if result.is_ok() {
                     json!({"stopped":true})
@@ -497,7 +537,7 @@ fn start(e: &Rc<Engine>, options: Settings) -> Live {
         listener,
         _task: crate::emote_events::Abort(task),
         settings,
-        shot,
+        ask,
         info: Value::Null,
         no_media: None,
     }
@@ -581,13 +621,13 @@ impl Recent {
     }
     /// A message, all of a person's or all of a platform's, as the removal says.
     fn remove(&mut self, gone: &Value) {
-        let ids = ["msgId", "userId"].map(|key| (key, gone[key].as_str().unwrap_or_default()));
-        let all = ids.iter().all(|(_, id)| id.is_empty());
-        self.0.retain(|(_, line)| {
-            line["platform"] != gone["platform"]
-                || !(all || ids.iter().any(|(key, id)| !id.is_empty() && line[*key] == *id))
-        });
+        self.0.retain(|(_, line)| !is_gone(line, gone));
     }
+}
+pub(super) fn is_gone(line: &Value, gone: &Value) -> bool {
+    let ids = ["msgId", "userId"].map(|key| (key, gone[key].as_str().unwrap_or_default()));
+    let all = ids.iter().all(|(_, id)| id.is_empty());
+    line["platform"] == gone["platform"] && (all || ids.iter().any(|(key, id)| !id.is_empty() && line[*key] == *id))
 }
 
 type Failure = Box<dyn std::error::Error>;
@@ -599,10 +639,13 @@ async fn write(pipe: &mut tokio::process::ChildStdin, msg: Value) -> Result<(), 
 }
 /// A picture arrived. Told with `notify_one`, which waits for a window that is busy writing a line.
 pub static IMAGES: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// What a link leads to was found, or won't be. Told like [`IMAGES`].
+pub static LINKS: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// The desktop has other colours. Told like [`IMAGES`].
 pub static LOOK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-fn bot(e: &Engine, line: &Value) -> bool {
+/// Whether the bot account said it.
+pub(super) fn bot(e: &Engine, line: &Value) -> bool {
     let c = e.config();
     let name = line["user"].as_str().unwrap_or_default().trim_start_matches('@');
     let is = |s: &str| !s.is_empty() && name.eq_ignore_ascii_case(s.trim_start_matches('@'));
@@ -631,11 +674,18 @@ fn pictures(line: &mut Value, opts: &Settings, missing: &mut std::collections::H
         if files.len() >= 32 || files.contains_key(url) {
             return;
         }
-        let path = super::images::lookup(url);
-        if path.is_none() && missing.len() < 128 {
-            missing.insert(url.into());
-        }
-        files.insert(url.into(), json!(path));
+        // Nothing yet: the window keeps its place. False: it won't come, and its name is written instead.
+        let file = match super::images::lookup(url) {
+            Some(path) => json!(path),
+            None if super::images::gone(url) => false.into(),
+            None => {
+                if missing.len() < 128 {
+                    missing.insert(url.into());
+                }
+                Value::Null
+            }
+        };
+        files.insert(url.into(), file);
     };
     if opts.avatars {
         add(&line["avatar"])
@@ -654,6 +704,9 @@ fn pictures(line: &mut Value, opts: &Settings, missing: &mut std::collections::H
     for picture in ["picture", "gif", "costIcon"] {
         add(&line[picture])
     }
+    for link in line["links"].as_array().into_iter().flatten() {
+        add(&link["thumb"])
+    }
     if !files.is_empty() {
         line["files"] = Value::Object(files)
     }
@@ -667,9 +720,11 @@ fn style(e: &Engine) -> Value {
         "me": super::chat::my_names(&config),
     })
 }
-fn config(s: &Settings, style: &Value, page: &Value) -> Value {
+/// `turn`: the last change made in the window that these settings have.
+fn config(s: &Settings, style: &Value, page: &Value, turn: u64) -> Value {
     let mut all = style.clone();
     all["settings"] = json!(s);
+    all["turn"] = turn.into();
     match s.beside {
         Beside::No => {}
         Beside::Form => all["editing"] = true.into(),
@@ -688,26 +743,87 @@ fn config(s: &Settings, style: &Value, page: &Value) -> Value {
     }
     // Shown while it is unlocked and nobody wrote yet: how it will look, and what to do.
     if !s.locked && !s.web() {
-        let shown = crate::engine::PLATFORMS.into_iter().zip([
-            tr(if s.content == "events" {
-                "windows.hint_alerts"
-            } else {
-                "floating.hint_chat"
-            }),
-            tr("floating.hint_move"),
-            tr("floating.hint_lock"),
-        ]);
-        all["samples"] = shown
-            .map(|(platform, text)| json!({"platform": platform, "user": "Streamerz", "text": text}))
-            .collect();
+        all["words"] = options::words();
+        all["samples"] = samples(s);
     }
     all
 }
+/// A line of each kind, so there is one of every part to press.
+fn samples(s: &Settings) -> Value {
+    if s.content == "text" {
+        return json!([{"text": tr("floating.hint_look"), "plain": true}, {"text": tr("floating.hint_lock"), "plain": true}]);
+    }
+    let time = crate::fmt::shown_clock(crate::fmt::now_ms() as i64 / 1000);
+    let said = |platform: &str, color: &str, badge: &str, text: &str| {
+        json!({"platform": platform, "user": "Streamerz", "color": color, "time": time, "text": text,
+            "badges": [{"art": badge}]})
+    };
+    let mut all = vec![
+        said("twitch", "#a970ff", "kick-moderator", tr("floating.hint_look")),
+        said("youtube", "#ff5c5c", "youtube-member", tr("floating.hint_move")),
+        json!({"platform": "tiktok", "user": "Streamerz", "color": "#25f4ee", "time": time, "event": tr("floating.hint_event"),
+            "icon": "heart", "accent": "#25f4ee", "badges": [{"art": "tiktok-friend"}]}),
+        said("kick", "#53fc18", "kick-vip", tr("floating.hint_lock")),
+    ];
+    all[3]["reply"] = json!({"user": "Streamerz", "text": tr("floating.hint_move")});
+    if s.content == "events" {
+        all.truncate(3);
+        all[1] = json!({"platform": "twitch", "user": "Streamerz", "color": "#a970ff", "time": time,
+            "event": tr("windows.hint_alerts"), "icon": "bell", "accent": "#a970ff"});
+    }
+    all.into()
+}
+/// A link that is still looked up in a line the window shows.
+struct Found {
+    platform: Value,
+    msg: Value,
+    text: String,
+    seq: u64,
+}
+impl Found {
+    /// The line's cards, and whether something of them is still to come.
+    fn cards(&self, e: &Rc<Engine>) -> (Vec<Value>, bool) {
+        let cards = super::links::cards(e, &self.text, self.seq, true);
+        let wait = cards.iter().any(|card| card["state"] == "pending");
+        (cards, wait)
+    }
+}
+/// Gives a line the cards of its links, and keeps those that will be known later.
+fn links(e: &Rc<Engine>, s: &Settings, line: &mut Value, later: &mut Vec<Found>) {
+    let Some(text) = line["text"].as_str().filter(|text| s.links && text.contains("://")) else {
+        return;
+    };
+    let found = Found {
+        platform: line["platform"].clone(),
+        msg: line["msgId"].clone(),
+        text: text.to_owned(),
+        seq: e.chat_last_seq(),
+    };
+    let (cards, wait) = found.cards(e);
+    if cards.is_empty() {
+        return;
+    }
+    line["links"] = cards.into();
+    if wait && found.msg.is_string() {
+        if later.len() >= 32 {
+            later.remove(0);
+        }
+        later.push(found);
+    }
+}
 /// A line as the window gets it, or nothing when it is hidden there.
-fn ready(e: &Engine, s: &Settings, mut line: Value, missing: &mut std::collections::HashSet<String>) -> Option<Value> {
-    if s.content == "text" || !s.accepts(&line) || (s.hide_bots && bot(e, &line)) {
+fn ready(
+    e: &Rc<Engine>,
+    s: &Settings,
+    mut line: Value,
+    missing: &mut std::collections::HashSet<String>,
+    later: &mut Vec<Found>,
+) -> Option<Value> {
+    let always = line["trial"] == "always";
+    if s.content == "text" || !always && (!s.accepts(&line) || (s.hide_bots && bot(e, &line))) {
         return None;
     }
+    links(e, s, &mut line, later);
     s.format(&mut line);
     pictures(&mut line, s, missing);
     if let Some(line) = line.as_object_mut() {
@@ -718,7 +834,7 @@ fn ready(e: &Engine, s: &Settings, mut line: Value, missing: &mut std::collectio
 async fn session(
     e: &Rc<Engine>,
     changes: &mut watch::Receiver<Settings>,
-    shots: &mut mpsc::Receiver<oneshot::Sender<Value>>,
+    asks: &mut mpsc::Receiver<Ask>,
     queue: &EventQueue,
     recent: &mut Recent,
 ) -> Result<Trouble, Failure> {
@@ -743,12 +859,17 @@ async fn session(
     let mut pipe = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut look = style(e);
-    write(&mut pipe, config(&opts, &look, &page)).await?;
+    let mut turn = 0;
+    write(&mut pipe, config(&opts, &look, &page, turn)).await?;
+    let mut later = Vec::<Found>::new();
     let mut missing = std::collections::HashSet::<String>::new();
     let mut other = e.subscribe_config();
     // What was said before it started, or while it was gone, is still worth its seconds.
     let mut again = true;
-    let mut pending: Option<oneshot::Sender<Value>> = None;
+    let mut pending: Option<(&'static str, oneshot::Sender<Value>)> = None;
+    // Which made-up line is next, and when, while they keep coming.
+    let mut round = 0;
+    let mut flow: Option<tokio::time::Instant> = None;
     let mut deadline = Some(tokio::time::Instant::now() + Duration::from_secs(8));
     loop {
         if std::mem::take(&mut again) {
@@ -762,7 +883,7 @@ async fn session(
                 if age >= u64::from(opts.duration(line)) * 1000 {
                     continue;
                 }
-                if let Some(line) = ready(e, &opts, line.clone(), &mut missing) {
+                if let Some(line) = ready(e, &opts, line.clone(), &mut missing, &mut later) {
                     write(&mut pipe, json!({"line":line,"age":age})).await?;
                 }
             }
@@ -772,7 +893,7 @@ async fn session(
             _=queue.overloaded()=>return Err("Floating chat fell behind".into()),
             line=output.next_line()=>{
                 let line=line?.ok_or("Floating chat closed")?;
-                let v:Value=serde_json::from_str(&line)?;
+                let mut v:Value=serde_json::from_str(&line)?;
                 #[cfg(target_os="linux")]
                 if v["media"]==false{
                     if let Some(w)=e.floating.borrow_mut().get_mut(&opts.id){
@@ -807,11 +928,26 @@ async fn session(
                     if let Some(live)=e.floating.borrow_mut().get_mut(&opts.id){live.info=v}
                     crate::error::clear_active(&error_key(&opts.id));
                     crate::host::changed();
+                }else if v["look"].is_object(){
+                    // Changed in the window. Settings that come back for it say which change they are of.
+                    turn=v["turn"].as_u64().unwrap_or_default();
+                    let mut patch=v["look"].take();
+                    if let Some(patch)=patch.as_object_mut(){patch.retain(|key,_|options::LOOK_KEYS.contains(&key.as_str()));}
+                    if let Err(why)=apply(e,&selected(e,&opts.id)?,&patch,true){
+                        crate::warn(why);
+                        write(&mut pipe,config(&opts,&look,&page,turn)).await?;
+                    }
                 }else if v["move"].is_object(){apply(e,&selected(e,&opts.id)?,&v["move"],true)?;}
                 else if v["lock"]==true{apply(e,&selected(e,&opts.id)?,&json!({"locked":true}),true)?;}
                 else if v["hide"]==true{apply(e,&selected(e,&opts.id)?,&json!({"enabled":false}),true)?;}
-                else if let Some(shot)=v.get("shot"){
-                    if let Some(tx)=pending.take(){let _=tx.send(shot.clone());deadline=None;}
+                else if v["test"]==true {
+                    let line=trial::next(e,&opts,&mut round);
+                    show(e,&mut pipe,&opts,recent,line,&mut missing,&mut later).await?;
+                }else if let Some(on)=v["flow"].as_bool(){flow=on.then(tokio::time::Instant::now);}
+                else if let Some((what,_))=&pending{
+                    if let Some(told)=v.get(what){
+                        if let Some((_,tx))=pending.take(){let _=tx.send(told.clone());deadline=None;}
+                    }
                 }
             }
             change=changes.changed()=>{
@@ -820,9 +956,15 @@ async fn session(
                 #[cfg(target_os="linux")]
                 if let Some(w)=e.floating.borrow().get(&next.id){w.tell_media(&next);}
                 again=next.feed()!=opts.feed();
+                if next.locked&&!opts.locked{
+                    // In use from here on: only what people wrote stays.
+                    let had=recent.0.len();
+                    recent.0.retain(|(_,line)|line["trial"].is_null());
+                    again|=had!=recent.0.len();
+                }
                 page=match web::page(e,&next){Ok(page)=>page,Err(why)=>return Ok(why)};
                 opts=next;
-                write(&mut pipe,config(&opts,&look,&page)).await?;
+                write(&mut pipe,config(&opts,&look,&page,turn)).await?;
             }
             // The app's own look, accounts or moving emotes.
             _=async{tokio::select!{_=other.changed()=>(),_=LOOK.notified()=>()}}=>{
@@ -830,19 +972,43 @@ async fn session(
                 let to=match web::page(e,&opts){Ok(page)=>page,Err(why)=>return Ok(why)};
                 if now!=look || to!=page{
                     (look,page)=(now,to);
-                    write(&mut pipe,config(&opts,&look,&page)).await?;
+                    write(&mut pipe,config(&opts,&look,&page,turn)).await?;
                 }
             }
-            Some(tx)=shots.recv(),if pending.is_none()&&deadline.is_none()=>{
-                pending=Some(tx);
-                deadline=Some(tokio::time::Instant::now()+Duration::from_secs(4));
-                write(&mut pipe,json!({"shot":true})).await?;
+            _=async {if let Some(at)=flow{tokio::time::sleep_until(at).await}},if flow.is_some()=>{
+                flow=Some(tokio::time::Instant::now()+trial::PACE);
+                let line=trial::next(e,&opts,&mut round);
+                show(e,&mut pipe,&opts,recent,line,&mut missing,&mut later).await?;
+            }
+            Some(ask)=asks.recv(),if pending.is_none()&&deadline.is_none()=>match ask{
+                Ask::Tell(what,tx)=>{
+                    pending=Some((what,tx));
+                    deadline=Some(tokio::time::Instant::now()+Duration::from_secs(4));
+                    write(&mut pipe,json!({(what):true})).await?;
+                }
+                Ask::Try(lines)=>show(e,&mut pipe,&opts,recent,lines,&mut missing,&mut later).await?,
+                Ask::Look=>write(&mut pipe,json!({"style":true})).await?,
+            },
+            _=LINKS.notified(),if !later.is_empty()=>{
+                for found in std::mem::take(&mut later){
+                    let (cards,wait)=found.cards(e);
+                    if wait{
+                        later.push(found);
+                        continue;
+                    }
+                    let mut line=json!({"platform":found.platform,"msgId":found.msg,"links":cards});
+                    pictures(&mut line,&opts,&mut missing);
+                    write(&mut pipe,json!({"links":line})).await?;
+                }
             }
             _=IMAGES.notified(),if !missing.is_empty()=>{
                 let mut files=serde_json::Map::new();
                 missing.retain(|url|{
                     if let Some(path)=super::images::lookup_on_disk(url){
                         files.insert(url.clone(),json!(path));
+                        false
+                    }else if super::images::gone(url){
+                        files.insert(url.clone(),false.into());
                         false
                     }else{true}
                 });
@@ -861,7 +1027,7 @@ async fn session(
                     write(&mut pipe,json!({"remove":line})).await?;
                     continue;
                 }
-                if let Some(line)=ready(e,&opts,line,&mut missing){
+                if let Some(line)=ready(e,&opts,line,&mut missing,&mut later){
                     write(&mut pipe,json!({"line":line})).await?;
                 }
             }
@@ -869,23 +1035,47 @@ async fn session(
     }
 }
 
-pub async fn shot(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+/// Lines nobody wrote, shown as if they had just been.
+async fn show(
+    e: &Rc<Engine>,
+    pipe: &mut tokio::process::ChildStdin,
+    opts: &Settings,
+    recent: &mut Recent,
+    lines: impl IntoIterator<Item = Value>,
+    missing: &mut std::collections::HashSet<String>,
+    later: &mut Vec<Found>,
+) -> Result<(), Failure> {
+    for line in lines {
+        recent.add(crate::fmt::now_ms(), line.clone());
+        if let Some(line) = ready(e, opts, line, missing, later) {
+            write(pipe, json!({"line": line})).await?;
+        }
+    }
+    Ok(())
+}
+
+/// What only the window itself can tell: a picture of it (`shot`), or the fonts it can write with (`fonts`).
+pub async fn told(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    let what = if req["op"] == "fonts" { "fonts" } else { "shot" };
     let (tx, rx) = oneshot::channel();
     e.floating
         .borrow()
         .get(&selected(e, req["window"].as_str().unwrap_or(CHAT))?.id)
-        .ok_or("Floating window is off")?
-        .shot
-        .try_send(tx)
-        .map_err(|_| "Floating chat is busy")?;
-    let image = timeout(Duration::from_secs(5), rx)
+        .ok_or(tr("trial.off"))?
+        .ask
+        .try_send(Ask::Tell(what, tx))
+        .map_err(|_| tr("trial.busy"))?;
+    let told = timeout(Duration::from_secs(5), rx)
         .await
         .map_err(|_| "Floating chat timed out")?
         .map_err(|_| "Floating chat closed")?;
-    if !image.is_string() {
+    if what == "fonts" {
+        return Ok(json!({"fonts": told}));
+    }
+    if !told.is_string() {
         return Err("Could not capture floating chat".into());
     }
-    Ok(json!({"inlineImage":{"mimeType":"image/png","data":image}}))
+    Ok(json!({"inlineImage":{"mimeType":"image/png","data":told}}))
 }
 
 #[cfg(test)]
@@ -905,7 +1095,7 @@ mod tests {
             for event in ["Line", "Alert", "Removed"] {
                 assert!(!e.listening("Chat", event))
             }
-            assert!(shot(&e, &Value::Null).await.is_err());
+            assert!(told(&e, &Value::Null).await.is_err());
             assert!(update(&e, &json!({"enabled":true,"seconds":301})).is_err());
             assert!(e.floating.borrow().is_empty());
             assert!(e.config().window.floating_windows.is_empty());
@@ -933,7 +1123,7 @@ mod tests {
                     listener: 0,
                     _task: crate::emote_events::Abort(tokio::task::spawn_local(async {})),
                     settings,
-                    shot: mpsc::channel(1).0,
+                    ask: mpsc::channel(1).0,
                     info: Value::Null,
                     no_media: None,
                 };
@@ -985,14 +1175,18 @@ mod tests {
 
     #[test]
     fn floating_chat_asks_for_every_picture_of_a_line() {
+        // Another test may turn Memory Saver on, and then none is asked for.
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let s = Settings::default().patch(&json!({"avatars":true})).unwrap();
-        let mut line = json!({"avatar":"a","badges":[{"url":"b"},{"url":""}],"picture":"p","gif":"g","costIcon":"c",
-            "parts":[{"t":"hi"},{"e":"One","u":"u","over":[{"e":"Two","u":"o"}]}]});
+        let at = |name: &str| format!("https://pictures.test/{name}");
+        let mut line = json!({"avatar":at("a"),"badges":[{"url":at("b")},{"url":""}],"picture":at("p"),"gif":at("g"),
+            "costIcon":at("c"),"links":[{"thumb":at("t")}],
+            "parts":[{"t":"hi"},{"e":"One","u":at("u"),"over":[{"e":"Two","u":at("o")}]}]});
         let mut missing = Default::default();
-        pictures(&mut line, &s, &mut missing);
-        let mut names: Vec<&str> = missing.iter().map(String::as_str).collect();
+        run(async { pictures(&mut line, &s, &mut missing) });
+        let mut names: Vec<_> = missing.iter().filter_map(|url| url.rsplit('/').next()).collect();
         names.sort();
-        assert_eq!(names, ["a", "b", "c", "g", "o", "p", "u"]);
+        assert_eq!(names, ["a", "b", "c", "g", "o", "p", "t", "u"]);
     }
 
     #[test]
@@ -1097,14 +1291,14 @@ mod tests {
             assert_eq!(s.patch(&patch).unwrap().feed() != s.feed(), again, "{patch}");
         }
         assert_eq!(
-            config(&s, &json!({}), &Value::Null)["samples"]
+            config(&s, &json!({}), &Value::Null, 0)["samples"]
                 .as_array()
                 .unwrap()
                 .len(),
-            3
+            4
         );
         let locked = s.patch(&json!({"locked":true})).unwrap();
-        assert!(config(&locked, &json!({}), &Value::Null)["samples"].is_null());
+        assert!(config(&locked, &json!({}), &Value::Null, 0)["samples"].is_null());
     }
 
     #[test]
@@ -1162,6 +1356,10 @@ mod tests {
                 options::set(&e, k, &v).unwrap();
             }
             assert_eq!(settings(&e).look, "compact");
+            options::set(&e, "keyCode", &json!({"keyCode":-4095,"modifierMask":10})).unwrap();
+            assert_eq!((settings(&e).key_code, settings(&e).modifier_mask), (-4095, 10));
+            assert!(options::set(&e, "keyCode", &json!({"keyCode":65,"modifierMask":16})).is_err());
+            assert_eq!((settings(&e).key_code, settings(&e).modifier_mask), (-4095, 10));
             assert!(options::set(&e, "keyCode", &json!(99999)).is_err());
             assert!(options::set(&e, "screen", &json!(99999)).is_err());
             assert!(options::set(&e, "seconds", &json!("0")).is_err());

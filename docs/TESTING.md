@@ -243,7 +243,7 @@ module otherwise. "Display" needs a hidden X display.
 | `stream-cost.py` | What the Stream page costs beside a live OBS | Real graphics card, OBS |
 | `test-lighter.py` | Overlay pages made into films and put back, and what OBS saves | OBS |
 | `test-obs-module.py` | The OBS module inside a private OBS | Display, OBS |
-| `test-obs-outputs.py` | Streaming outputs and their plugins, to receivers on this computer | Display, OBS, the plugins |
+| `test-obs-outputs.py` | Streaming outputs and their plugins, to receivers on this computer: horizontal, vertical, one refused, enhanced broadcasting, changed in OBS, and stop all, with and without the OBS module | Display, OBS, the plugins, for `multi-module` a streamerz-obs build |
 | `check-overlay-obs.py` | One overlay page inside a private OBS, pixel by pixel; the website's tests use it | Display, OBS |
 | `fake_obs.py` | A pretend OBS with its plugins, for the tests and by hand | |
 | `ui-smoke.py` | Every page, narrow and wide, in any language | Display, a `dev-ui` build |
@@ -278,354 +278,35 @@ module otherwise. "Display" needs a hidden X display.
 Commands and results of the version being worked on go here, with what couldn't be run said plainly. They go in its pull
 request, and the next version starts this section again.
 
-### 1.17.0, the clean up (833085ca)
+### 1.17.1 on Linux (i7-1355U, Iris Xe, Hyprland desktop)
 
 | What | Result |
 |---|---|
-| `python3 -P dev/check.py --windows` | 21 steps passed: format, lint, secrets, audit, locales, workflows, scripts, voice, Windows type check |
-| Rust workspace, window | 2,009 and 303 passed, 21 ignored (they need a real service) |
-| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed |
-| `dev/hidden.py`, `dev/busy.py` against 1.16.0 | In PERFORMANCE.md |
-| `dev/crash.py` on the release build | Back with OBS within 0.4 s after each crash, stays closed after the fourth |
-| Windows 11 laptop: unit tests, scenarios, `dev/ui-smoke.py` in both languages | Passed, 194 of 194 scenarios |
-| Windows 11 laptop: `dev/windows-crash.py`, `dev/windows-stream.py`, `dev/windows-cost.py` | Back in 0.4 s; the Stream page costs the same |
-
-### 1.17.0, the floating chat
-
-| What | Result |
-|---|---|
-| `python3 -P dev/check.py --windows` | 21 steps passed. The texts and errors changed after it were checked again by lint and their own tests |
-| `dev/floating-test.py` on X11 without and with a compositor, Wayland, Wayland at 150% | Passed |
-| `dev/floating-app.py`, and with `--locale pt_BR` | Passed |
-| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed |
-| `python3 -P dev/check.py --windows --fast`, `dev/crash.py`, `dev/hidden.py`, `dev/busy.py`, with floating windows and face filters in | 16 steps passed, back within 0.3 s after each crash, the same memory and times as before them |
-| `dev/journeys.py run command windows windows-kinds overlay face`, with nothing else running | Passed, first response under 200 ms, pictures judged |
-| `dev/floating-web.py` on Hyprland, Sway and X11 | Passed: clicks, typing, wheel, and a page that keeps its place when locked |
-| 195 scenarios on the release build | Passed |
-| `dev/hidden.py`, floating chat off, against the build without it | 6.4 and 6.6 MB alone, 13.1 and 13.0 MB with OBS, 0.00% idle. The program is 1.0 MB larger |
-| The Windows program under Wine | Draws, drags, and says when captures can't be kept out. Wine is not Windows |
-| Windows 11 laptop (AMD graphics, 125%): `dev/windows-floating.py`, three times | Passed, and kept out of captures |
-| Windows 11 laptop: web pages with WebView2 (clicks, keys, wheel, locked, see-through) and drags | Passed. The window trails the mouse by at most 6 points, a still one costs 0.00% |
-| Not run yet | Two scales or graphics cards, sleep, GNOME, KDE, a real game, live accounts |
-
-## Floating chat
-
-Use an offline profile. The Linux scripts create private displays and temporary home folders.
-They never send input to the current desktop. Build with `cargo build --profile fast --features dev-ui`.
-
-- `cargo test --workspace --features dev-ui floating` covers starting off, settings, actions,
-  filters, bounded rows, deletion, expiry, screenshots and placement.
-- `cargo test -p streamerz-floating` covers how lines are laid out and drawn: right-to-left words, emoji,
-  long names, moving emotes, what is drawn again, fades, removals, dragging.
-- `python3 -P dev/floating-test.py` (10 seconds) runs the real window on four private displays at once: X11
-  without a compositor, X11 with one, Wayland, and Wayland at 150%. It reads pixels, uses a mouse
-  and counts frames: see-through, clicks, focus, fades, no window when quiet, floods, a moving
-  emote, locking, dragging, another window on top, a compositor that stops, a screen that goes away. With
-  `--out FOLDER` it saves each look locked and unlocked over three backgrounds. `--only wayland` runs one.
-  For quick work on the window use `--bin target/fast/examples/floating` after `cargo build --profile fast
-  -p streamerz-floating --example floating --features streamerz-floating/test-support` (seconds, not minutes).
-  Needs Python with Pillow, GTK 4, PyGObject and Cairo, xdotool, Xvfb, Sway,
-  grim, a C compiler, wayland-scanner and headers for Wayland, X11, XComposite, XFixes and XRender.
-  The virtual pointer uses the protocol XML from Cargo's wayland-protocols-wlr sources.
-- `python3 -P dev/floating-app.py` and `python3 -P dev/floating-app.py --locale pt_BR` exercise
-  the running app, without the network. It starts with no child, checks filters, a transparent picture, the
-  lock shortcut, moving, and that killing only the window brings it back with its lines. It saves
-  `beside-LOCALE.png`, the same lines on the Chat page and in the floating chat, and the settings at both
-  widths. Then it hides the main window, sends more chat and closes the floating chat by its own button.
-- `python3 -P dev/floating.py` measures both renderers. See [Performance](PERFORMANCE.md#floating-chat).
-- `python3 -P dev/floating-motion.py` (17 seconds) drags and pulls the window with a virtual hand in a hidden Hyprland
-  at 125%, films every frame, and fails when it trails the pointer more than a native window does.
-- `python3 -P dev/floating-web.py` (a minute) uses a web page by hand on hidden Hyprland, Sway and X11 desktops:
-  see-through, a click, typing, the wheel, clicks that pass while locked, and no processor time once it is still. Then
-  pages made as the chats of Twitch, YouTube and Kick are (`dev/floating_pages.py`), one with sound and video, and the
-  preview that keeps clear of the form. `--only chats` or `--only run` does half.
-  `--costs` measures a still and a moving page. Needs WebKitGTK 4.1 and wtype.
-- The scenario runner includes `tests/scenarios/floating-chat.json`. It needs no display.
-
-### Windows check
-
-`dev/windows-floating-bundle.sh` builds both test programs here and makes `target/windows-floating`, a folder with everything the
-check needs. Take it to Windows 10 version 2004 or later with Python 3.10 or newer and WebView2. On a clear main screen, run in it:
-
-    python -X utf8 windows-floating.py floating.exe --app Streamerz.exe --out pictures
-
-Leave the mouse and keyboard alone until it says Done, in about three minutes. It opens a white window, clicks only on that and
-on the window under test, and says each step that passed: see-through, focus, clicks, fades, floods, a moving emote,
-locking, dragging, coming back above a topmost game, and whether this Windows keeps the chat out of captures. Then a web
-page: see-through, dark, a click, typing, the wheel, locked, and its processes ending with it. Then pages made as the chats
-of Twitch, YouTube and Kick are, one with sound, and the preview that keeps clear of the form. It says how many points each
-window trails the mouse, next to the best any window can do, and what each costs. At last Streamerz itself, with settings in
-a temporary folder and without the mouse: a window called Chat, a second one, a wrong address and every other mistake, the
-form with its preview, and recovery after an offline start. PowerShell stops the test page's renderer and browser
-in turn and checks that the app reloads the page each time. Finally, Quit with that page still open. `--only chat`, `web`, `chats` or `app` does one part. `pictures/result.txt` has all it said.
-
-For the hardware check use a disposable profile. Set the two displays to different scales
-(for example 100% and 150%), with one attached to each GPU if available. Choose each display
-in Chat, drag and resize, center, and click behind locked chat. Check that the game keeps its
-keyboard focus and that Alt+Tab and the taskbar omit chat. Turn on Hide from captures and
-check an actual screen capture. Turn it off and check the chat returns in the recording.
-Disconnect the selected display, reconnect, change resolution and sleep past a message's
-lifetime. Verify that chat remains reachable and old messages go away. Close the main
-window to the tray and use the shortcut and tray controls. Check that hiding floating chat
-removes its child process.
-
-### 1.17.0, four more overlay looks (Front Page, Departures, Porthole, Curtain Call)
-
-| What | Result |
-|---|---|
-| `cargo test --bin Streamerz examples::` | 5 of 5 passed: each one installs and passes the share checks |
-| `node --test dev/overlays-client.test.mjs dev/overlays-examples.test.mjs` | 102 passed |
-| `node dev/test-examples.mjs`, both parts, each with an instance of its own | Passed. It found names off the frame and a board with no words for the test: both corrected |
-| Every page wide and tall, long names, Portuguese, alerts of each kind | Pictures judged |
-
-### 1.17.0 with everything merged (b3945bf6)
-
-| What | Result |
-|---|---|
-| `python3 -P dev/check.py --windows` | 20 of 21 steps passed: 2383 tests, 21 ignored. The contracts check still asked the website for the generator it no longer has: corrected, and its 91 tests pass |
-| `dev/verify-contracts.py` with the website, extension, relay and OBS add-ons beside it | 5 of 5 passed |
-| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed, one at a time (both use the same port) |
-| `dev/journeys.py --jobs 1 run`, with the real face add-on | 14 of 14 passed |
-| `dev/mcp_smoke.py`, `dev/face-page.py` | 133 tools passed; passed |
-| `dev/hidden.py` (release build) | 6.6 MB alone, 13.6 MB with OBS, 6.7 MB with Kick only, 0.00% idle |
-| `dev/crash.py` (release build) | Back with OBS within 0.4 s, stays closed after the fourth |
-| Not run yet | `--release` packaging, the editor on Windows, live accounts, signing, GitHub-only checks |
-
-### 1.17.0 with the four looks, the camera and the floating windows in (23265655 and after)
-
-| What | Result |
-|---|---|
-| `python3 -P dev/check.py --windows` | 21 of 21 steps passed |
-| `dev/ui-smoke.py`, and with `--locale pt_BR`; `dev/mcp_smoke.py` | Passed, 12.6 MB and 0.00% idle; 133 tools. The pages were looked at |
-| `dev/crash.py`, `dev/hidden.py` and the scenarios, on the release build | Back with OBS within 0.3 s; 6.4 MB alone, 13.5 with OBS, 6.5 with Kick only, 0.00% idle; 196 of 196 |
-| `dev/journeys.py --jobs 1 run`, all 16 walks | Passed and looked at. The ones that install the add-on ran under `bwrap --dev-bind / / --unshare-pid --proc /proc`, where the OBS in use can't be seen |
-| `dev/face-page.py --no-install` in English, and in Portuguese with the light theme | Passed, looked at |
-| `dev/looks.py` | Passed. Looking at it: Front Page's chat was black ink with no paper of its own, corrected |
-| Floating windows in the way of a form | Seen in `windows-kinds`: a window made before covered the form of the next one. Unlocked ones now step aside until it closes. `windows` and `windows-kinds` again on X11 with a compositor, Sway and Hyprland: right in the pictures, slowest answers 204 to 243 ms |
-
-### Floating windows: names, mistakes, see-through chats (1.17.0), on Linux with an i7-1355U and Iris Xe
-
-| What | Result |
-|---|---|
-| `cargo test --workspace`, clippy, `cargo fmt --check`, `dev/locale.py check`, the script checks of `dev/check.py` | Passed: 2390 tests, 21 ignored |
-| `target/release/Streamerz --scenario tests/scenarios` | 196 of 196 passed |
-| `cargo xwin check --workspace --tests` | Passed |
-| `dev/floating-web.py` on Hyprland at 125%, Sway, Sway at 150%, X11 with and without a compositor | Passed. A still page costs 0 to 0.4% |
-| Public pop-out chats of Twitch, YouTube and Kick, signed out, judged by eye | See-through, readable on light and dark, and only the messages when locked. They stay so as the page changes |
-| `dev/journeys.py run windows` on the five desktops | Passed. On a quiet computer at most one answer in a walk takes over 200 ms (213 to 227), as before |
-| `dev/journeys.py run windows-kinds` and `windows-recovery` on X11, Sway and Hyprland | Passed, with more slow answers while something was compiling. Each desktop has a D-Bus of its own: no page complains about it. A computer without GStreamer's plugins gets one line saying what to install |
-| `dev/ui-smoke.py`, with `--locale pt_BR`, and `dev/mcp_smoke.py` | Passed, 133 tools |
-| `dev/windows-floating-app.py`, 6 runs, three at a time | Passed |
-| `Streamerz.exe` under stock Wine, over its WebSocket | Chat, then Chat 2, and 13 mistakes that say the field and what to do. Stock Wine can't draw the window |
-| `dev/hidden.py` (release build) before and after | 6.4 and 6.4 MB alone, 13.3 and 13.5 with OBS, 6.4 and 6.6 with Kick only, 0.00% idle |
-| `dev/crash.py` (release build) | Back with OBS within 0.5 s, stays closed after the fourth |
-| Not run yet | The Windows check with these pages, the Flatpak, chats while signed in, text inside a page's own frames. Dragging with a tablet or a virtual machine's pointer on Hyprland doesn't move a window |
-
-### Face filters (1.17.0), on Linux with an i7-1355U and Iris Xe unless it says so
-
-| Command | Result |
-|---|---|
-| `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked` | clean; 2175 passed, 21 ignored |
-| `cargo xwin check --features dev-ui` | clean |
-| `ui-smoke.py`, and with `--locale pt_BR` | passed |
-| `face-page.py`: English, Portuguese, light theme | passed |
-| `mcp_smoke.py` | 132 tools passed |
-| `test-face-module.py` | passed: a face found, a smile, a face lost, one for 2 seconds, OBS killed and back, off again with no thread left |
-| `hidden.py` (release build) | 6.7 MB alone, 13.7 MB with OBS, 0.00% idle |
-| `crash.py` (release build) | passed |
-| `ctest -R "face\|tracking\|inference"` in streamerz-obs | 9 of 9 passed |
-| Windows 11 laptop, Direct3D 11: every look, on and off, failing, memory, cost | passed, after a fix: what was in front of the face was hidden there. Drawn as on Linux (3 pixels differ) |
-| Models on the card against the processor's, `face-test card` | At most 0.0003 of a point and 0.0001 of an expression apart, on both systems |
-| What is behind a person, `face-test people` | Passed on both systems: the person whole, the room never shown while the model is missing, lost or just back |
-| `test-face-module.py` on the real graphics card, with rooms under a crown | Passed |
-| The new looks (streamerz-obs 0e9e692 and after): `ctest`, its Python tests, Windows compile, 12 shaders for Direct3D | 16 and 10 passed, clean |
-| `face-test bench 1920 1080 60 3` with Lynx, Aviators, Petals, Ember | No late picture, 0.3 to 0.8% of the processor, 1 to 7.6 ms of the card with a build running beside it |
-| The same looks on the Windows 11 laptop, Direct3D 11: every look against the saved picture, a look of one's own from a folder with accents, 1080p at 60 | Passed; no late picture, 0.1 to 0.7% of the processor, 1.4 to 3.2 ms of the card |
-| `python3 -P dev/check.py --windows --fast`, with the new looks in | 16 steps passed |
-| `face-page.py` in English and in Portuguese with the light theme, `test-face-module.py` on the real card, with the new looks in | Passed |
-
-Not run: the add-on in a whole OBS on Windows and built by Visual Studio, GitHub's own jobs, and a real camera with a person.
-
-### A look of your own (1.17.0), on Linux with an i7-1355U and Iris Xe
-
-"Before" is the release build without the try-on and the editor. The camera is drawn, in a private OBS with the real add-on
-(streamerz-obs dbbdee9).
-
-| Command | Result |
-|---|---|
-| `python3 -P dev/check.py --windows --fast` | 16 steps passed: 2378 tests, 21 ignored |
-| `ui-smoke.py`, then with `--locale pt_BR` | Passed: 35.9 MB in the fast build, 0.00% idle |
-| `face-page.py` in English and dark, in Portuguese and light: the gallery, what a look starts from and the editor, wide and narrow | Passed |
-| `test-face-module.py` on the real graphics card | Passed: OBS killed with looks on and back, off with no thread left |
-| `journeys.py --jobs 1 run make`: a .glb on the head, then on the camera, then on stream | Passed in 8 s of clicks (a minute is the limit), every answer under 200 ms |
-| `make-picture`, `make-failure` (a broken model, OBS crashing half way), `make-share` | Passed. The first walk also with two real models, a helmet and sunglasses (`STREAMERZ_GLB=FILE`) |
-| `mcp_smoke.py`, `crash.py` (release build) | 133 tools passed; came back after three crashes, stayed closed after the fourth |
-| `hidden.py` before and after (release builds) | Alone 6.7 and 6.7 MB, with OBS 13.2 and 13.6 MB, Kick only 6.7 and 6.6 MB; 0.00% idle in all. Its own memory is the same |
-| `busy.py --rounds 3` before and after | 22 and 22 us a message, 199 and 211 us with actions; start 14 and 13 ms |
-
-Measured again in turns after the merge: 205 us a message with actions, and 205 with every request taking under 4 KB
-instead of 36. The 199 and 211 above are how far runs differ.
-
-Found by these and fixed: a gallery look that couldn't be copied left a page with nothing to press; "Connect to OBS" stayed after OBS came back; the settings
-stopped above the end of the page; the start buttons went to the right when they took two lines.
-
-Fixed after it in streamerz-obs (90e3574): the shadow of a model that was moved stayed where the model had been, and a look hung
-in the air when a head left. Its 12 tests with the models passed again, in 85 s.
-
-Not run: the editor on Windows (its code is only type-checked), a real camera with a person, a real file dialog (a stand-in portal answers).
-
-### Looks that sit on the face, and a camera that stays quick (1.17.0), on Linux with an i7-1355U and Iris Xe
-
-No real camera, microphone or OBS profile was opened. Cameras are drawn or made of plain pictures, in an OBS of the
-test's own (streamerz-obs, `docs/FACE.md` has the tables). The user's own OBS was running beside it.
-
-| Command | Result |
-|---|---|
-| `face-test latency 30 automatic 30`, then 24, 20 and 15 | The nose is 1.4, 1.3, 1.4 and 1.3 to 1.8 px off in a fast turn at 640 by 480. Before: 10.8, 8.9, 10.6 and 15.2 px. No late picture |
-| The same with Always exact, Never delay and Lightest | 1.3 to 1.4 px, 1.3 px, and 10.8 px as before |
-| `face-test sync` | The sound stays where it was to 0.1 ms with the camera held back 0, 33 and 67 ms, with no click. With changed times, as first tried, it was 33.3 ms off |
-| `face-test cameras`: ten minutes made shorter, a hiccup of 0.4 s every 30 s | A buffered camera, as OBS has it, stays 466 ms behind with and without the filter. One that isn't buffered ends at 33 ms, also the same |
-| `face-test cameras hiccup`, at real speed | 399 ms behind after one hiccup, also after hiding the camera. Catch up: 33 ms. By itself: 33 ms, twice |
-| The processor during `face-test latency 30 automatic 30`, old and new in turns, three times each | 0.55, 0.43 and 0.60% of all, before 0.58, 0.60 and 0.68%. Lightest 0.47 and 0.48% |
-| `tracking-test`, `inference-test`, `face-test life`, `card`, `people`, `long`, `looks`, `python3 -m unittest tests/test_face.py` | Passed |
-| `cargo test --profile ci-test --bin Streamerz` | 1992 passed, 21 ignored. The driver of the camera is a stand-in |
-| `python3 -P dev/journeys.py --jobs 1 run camera-timing` | Passed, every answer under 200 ms. The pictures were looked at |
-| `python3 -P dev/face-page.py --camera`, then with `--locale pt_BR --theme light` | Passed, 1100 and 540 points wide, looked at |
-| `test-face-module.py`, OBS killed with looks on and back | Passed. It no longer counts the threads of Qt's pool, which answer requests and come and go |
-| `ui-smoke.py`, and with `--locale pt_BR` | Passed: 36 MB in the fast build, 0.00% idle |
-| `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check`, `dev/locale.py check` | Clean |
-| `cargo xwin check --features dev-ui` here, `clang-cl` over the add-on and its test | Clean |
-
-Found by the walks and fixed: Keep full speed asked its question without showing it; turning off "Keep the camera quick"
-after OBS had restarted left the filter on the camera; the microphone of Advanced read "(none)" where it was Automatic.
-
-Not run: a real camera in a dark room, a real microphone, the walk `face` (it rightly refuses to install the add-on
-while an OBS is open), and anything of this on Windows, where it is only type-checked.
-
-### No delay between a look and the face (1.17.0), on Linux with an i7-1355U and Iris Xe
-
-A film of a person who moves the head as fast as they can was played to the filter as a webcam would (30 pictures a second at
-720p, 313 different ones). It is a private film and is in no repository. A drawn head does the same in the tests. The add-on
-had predicted where the head would be in the window's preview, instead of waiting for the picture's own answer.
-
-| Command | Result |
-|---|---|
-| `face-test clip FILM TRUTH`, the window's preview | Every picture has its own tracking: 0.5 ms behind, 6 px at worst, 30.4 pictures a second. Before: 19 to 40 ms, 74 to 125 px, 22 to 25 a second |
-| The same on stream: Automatic, Always exact, Never delay | 317 of 317 pictures in each, 0.4 ms, 5.4 px at worst, nothing held back |
-| The same with the graphics card and the processor busy | Every picture in all three. Before, Never delay had none of its own in 302 of 317 |
-| On the processor alone | Always exact: all, 67 ms later. Automatic: all but the first 5 |
-| A private OBS on the real card with three heavy pages and the film as its camera | 150 of 150 pictures; 11 ms of 33 a picture; in one run the camera was held back 33 ms |
-| The processor in `latency 30 automatic 30`, old and new in turns, twice | 2.4 and 2.5 s, now 2.6 and 2.6 s, of 9.3 |
-| `ctest` (18, with the moving head as a webcam, on stream and in the preview), Python 10 | Passed |
-| `face-test sync`, `sync dynamic`, `cameras hiccup` | The sound moves with the picture to the sample; an old 1 of 1600 was lost. No delay before a camera's next picture |
-| `face-page.py` in English and dark, Portuguese and light, `--camera` | Passed, looked at |
-| `journeys.py run`, all 16, the ones over 200 ms again alone | Passed, looked at. OBS was open here, so they ran in a process space of their own |
-| `floating-web.py` on Hyprland, Sway, Sway at 150%, X11 with and without a compositor | Passed |
-
-The release build, hidden, by `dev/hidden.py` on Linux: 6.4 MB alone, 13.2 MB with OBS, 6.4 MB with Kick alone, 0.00% idle.
-`dev/crash.py`, twice: back in 0.3 s, three reports, closed after the fourth crash and after a quit. It had found two flaws,
-now fixed: crashes within one second shared one report, and a program still ending was taken for one still running.
-
-On Windows 11 with a Ryzen 5 5500U, Radeon graphics and the files of OBS 32.1.2, at `e940c073`:
-
-| Check | Result |
-|---|---|
-| Every picture its own tracking, on stream: Automatic, Always exact, Never delay | 184 pictures each, all with their own; 0.2 ms, 2.8 px at worst, nothing held back |
-| The same in the window's preview | 182, all with their own; 0.1 ms, 30.3 a second, 7 ms after OBS |
-| A camera at 30, 24, 20 and 15 pictures a second | On the face within 0.8 to 1.6 ms, none late. Lightest, which looks less often: 31 to 48 ms |
-| Sound with the picture, late cameras, catch up, on and off, memory, 43 looks | Passed. A look costs 0.9 to 1.1% of the processor, 0.5% with none |
-| `face-page.py` in English and in Portuguese and light | Passed, looked at |
-| `ui-smoke.py` in both languages | Passed: 7 MB hidden, 0.00% idle |
-| Unit tests of the workspace | 2205 passed, 19 ignored |
-| `looks.py` | 27 of 28: a nearly empty chat was under the size it asks for, since lowered. It showed the alert of Porthole cut off at the right, now fixed and with a test |
-
-`looks.py` had judged pages without the background they have in OBS. It now draws them over it.
-
-Again on that computer at `dfc3a325`: `cargo build --release --locked` with `STREAMERZ_VERSION=1.17.0` built in 16 minutes
-(35.4 MB); `windows-crash.py` passed (back in 0.5 s, three reports, closed after the fourth, 4.3 MB of its own hidden with
-OBS, 0.00%); `looks.py` 28 of 28, looked at. On Linux at the same commit, `check.py --fast --windows`: 16 steps passed.
-
-Not run on Windows yet: the floating windows of this code. They need the real mouse on a clear screen.
-
-### The voice with the lips (1.17.0), on Linux with an i7-1355U and Iris Xe
-
-A whole OBS of its own recorded a drawn head that opens its mouth at each second, with a beep in the microphone, while
-Streamerz put a look on and off. The recording says when each is seen and heard. The add-on at `e8c6108`:
-
-| `dev/face-sync.py` | Camera held back | The voice waited | The voice from the lips |
-|---|---|---|---|
-| Tracking on the graphics card: OBS 30 and 60, camera 30 and 24 | 0 | 0.00 ms | 0.00 ms, every beep |
-| On the processor, OBS 30 | 0 | 0.00 ms | 0.00 ms, every beep |
-| On the processor, which draws OBS too, OBS 60 | 50 ms | 50.00 ms | 0.00 ms; single pictures 17 ms late while a delay begins or ends |
-
-It also found a crash: OBS fell over when a look was taken off while its camera was being drawn. Before the fix two of four
-`--shake` runs and one recording met it. Since then none of 1,105 changes in four runs did. `face-test sync` tries it too.
-A look taken off and at once on again could leave the microphone without its delay: fixed too, with a test in
-`face-test life`. `ctest`: 18 of 18.
-
-The same on Windows 11 with a Ryzen 5 5500U, Radeon graphics and a private OBS 32.1.2:
-
-| Check | Result |
-|---|---|
-| Tracking on the card and on the processor, OBS 30 and 60 | Nothing held back, the voice 0.00 ms from the lips in every part |
-| Six processes burning the processor beside it | The voice 0.00 ms from the lips, single pictures 17 ms late. OBS moved the track without a filter by 21 ms, so a busy run is judged by the lips alone |
-| `--shake` twice, 306 changes | Each answered within 98 ms, OBS survived |
-| The add-on's own tests | Passed: 184 of 184 pictures with their own tracking in each mode |
-
-### The face and floating code cleaned (1.17.0, 222162a6), on Linux with an i7-1355U and Iris Xe
-
-| Command | Result |
-|---|---|
-| `python3 -P dev/check.py --fast --windows` | 16 steps passed: 2,400 tests, 21 ignored (they need a real service), Windows type check |
-| `floating-test.py` on X11 with and without a compositor, Wayland, Wayland at 150% | Passed. The 72 pictures of the looks are the same to the pixel as before, but for the emote that moves |
-| `floating-app.py`, `floating-web.py` on Hyprland, Sway, Sway at 150%, X11 with and without a compositor | Passed. `floating-web.py` took a program built the day before when nobody rebuilt it: it uses the fast build now |
-| `face-page.py` in English and dark, Portuguese and light | Passed, looked at |
-| `test-face-module.py`, and with `--try-on`, which now looks at the editor's drawn head too | Passed, looked at |
-| `ui-smoke.py`, and with `--locale pt_BR` | Passed. The Portuguese one missed a tab beside a release build, and passed alone |
-| 196 scenarios on the release build, `crash.py` | Passed, back in 0.3 s |
-| `hidden.py`, before and after in turns | The same: 6.6 MB alone, 13.5 to 16 MB with OBS (the swap was full), 6.6 MB with Kick alone, 0.00% idle |
-| `busy.py`, before and after | The same: a start in 14 ms, 22 us a message |
-| At `6e8ceb08`: `check.py --fast --windows`, `ui-smoke.py` | 16 steps, 2,401 tests; passed |
-
-The same code on Windows 11 with a Ryzen 5 5500U, at `97d44b9a`:
-
-| Command | Result |
-|---|---|
-| Unit tests, workspace and window | 2,055 and 303 passed, 19 ignored |
-| `face-page.py` and `ui-smoke.py`, each in both languages | Passed, looked at. Found a setup step of TikTok that named a button that isn't there, and decimals with a point in Portuguese: both fixed after it |
-| `windows-floating.py --only app` | All ten passed |
-| Both again at `6e8ceb08`: unit tests, `face-page.py` in Portuguese, `ui-smoke.py` | 2,056 and 303 passed; passed, and both fixes seen |
-| The whole `windows-floating.py`, once the firewall's prompt was closed | All passed but "a page with sound", twice: Chromium never answers `play()` for a sound with no source, so the test page could not turn green. The page is fixed |
-
-### The mannequin in the previews (1.17.0, 744d45f2)
-
-| Command | Result |
-|---|---|
-| streamerz-obs: `ctest`, the Python tests | 19 of 19, 10 of 10 |
-| All 43 previews, and heads turned, tilted and with each expression | Looked at. The rooms, the paint and the hats sit on the mannequin |
-| `check.py --fast --windows` | 16 steps passed |
-| `face-page.py`, `test-face-module.py --try-on`, the journey `make`, `ui-smoke.py` | Passed, looked at |
-| `floating-web.py --only chats` on Hyprland, Sway, Sway at 150%, X11 with and without a compositor | Passed with the new test page |
-| Windows 11 with a Ryzen 5 5500U: the add-on's tests, the 43 previews, `face-page.py` | All passed, looked at: the same pictures as on Linux |
-| Windows: `windows-floating.py` | Found the preview of a page opening on the wrong side: 3 of 3 failed. With `60c4ba12`: 3 of 3 passed, then the whole script |
-| At `60c4ba12`: `check.py --fast --windows`, the floating window's tests, `floating-web.py --only chats` on the five desktops above, `ui-smoke.py --locale pt_BR` | 16 steps, 22 tests, all passed |
-| The published OBS add-ons 1.2.0, from the release build in an empty home folder | Found, asked for in the window, downloaded and installed, both the module and the face filters. The files match the published checksums |
-| Release packaging at `6e8ceb08`: 196 scenarios, `crash.py`, the .deb, .rpm, Arch package, Flatpak and plain program | Passed, opened and looked at |
-| Not run | The AppImage (its tool wants a third download), signing, live accounts, GitHub-only checks |
-
-### After the first run on GitHub (1.17.0)
-
-`cargo audit` failed on a notice from the day before (RUSTSEC-2026-0724, zbus), and one test on Windows failed because
-another changed the language while it ran. Both are fixed: the notice by its fix in `patches/zbus`, the test by giving
-each test a language of its own.
-
-| Command | Result |
-|---|---|
-| A message with a newer flag to a running release build, on a private D-Bus | Before: it never answered on D-Bus again. After: it answers that message and the next |
-| `cargo audit` | No vulnerabilities |
-| `check.py --windows` | 21 steps passed |
-| 196 scenarios on the release build, `crash.py` | Passed |
-| `hidden.py`, before and after | The same: 8 to 9 MB alone, 15.6 to 15.8 MB with OBS (the swap was full), 0.00% idle |
+| `python3 -P dev/check.py`, everything merged | 20 steps passed: 2,003 and 303 tests, 21 ignored, lint, format, secrets, audit, locales, workflows, voice |
+| `cargo xwin check`, the workspace with tests, and with `--features dev-ui` | Passed |
+| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed. Both failed once while a Windows check and an OBS were running beside them, and passed alone |
+| `dev/test-face-module.py` in a private OBS with the real add-on | Passed: looks, a timed one, actions on the face, on disk at once, back after OBS is killed, off leaves nothing |
+| The same with `--try-on` | Passed, looked at |
+| `dev/test-face-module.py` with the gallery in OBS | Passed: a design saved from Streamerz is listed, worn, and still there after OBS is killed. Found and fixed: the reply lost the design's id |
+| The gallery in a private OBS 33.0.3, by hand, 300 to 1150 wide, English and Portuguese | Looked at: wear, take off, play, stop, import (JSON and GLB), remove, damaged files, hotkeys after a restart. Not run on Windows |
+| streamerz-obs with the gallery: `ctest`, the Python tests, the release headers | 21 of 21, 11 of 11, built |
+| `dev/face-page.py` in English and dark, Portuguese and light | Passed, looked at |
+| `dev/test-examples.mjs`, a throwaway instance | Passed (the real Spotify song and a system voice aren't on this computer) |
+| Examples panel with a new set, on X11 and a headless Sway | Looked at, the same |
+| `dev/hidden.py`, against 1.17.0 built here | The same: 6.5 to 6.7 MB alone, 13.6 MB with OBS, 6.6 MB with Kick alone, 0.00% idle |
+| `dev/busy.py`, against 1.17.0 built here | The same: a start in 7 ms, 17 to 199 us a message, the slowest 0.3 to 0.4 ms |
+| `dev/crash.py` on the release build | Back with OBS within 0.3 s after each crash, stays closed after the fourth |
+| streamerz-obs: `ctest`, the Python tests, the commit rule, the release build against the pinned headers | 20 of 20, 10 of 10, passed |
+| streamerz-web: `npm run check` | 99 unit, 5 MCP, 45 browser and 3 account tests passed |
+| Every page of the website's dev server, two sizes, both languages | 246 addresses each. Found and fixed: preview pages 404 in dev, search dead on two guides, three layout faults |
+| Not run | Windows (the laptop didn't answer), a camera and a real person, `shellcheck`, Hyprland itself, release packaging, signing, live accounts, GitHub-only checks |
+| Recording a shortcut: `cargo test` of the program, its crates and the window, and the patched GPUI's own layout test | 2,104, 306 and 1 passed |
+| `dev/journeys.py run shortcuts` on Xvfb, headless Sway and a private Hyprland | Steps passed on all three. Opening the form took over 200 ms on Xvfb, drawn in software |
+| Real key presses on Xvfb: shifted signs, keypad, media, Win, German and French layouts, AltGr, keys held down | Recorded, or refused with a reason. Shortcuts come back after finish, Esc, focus loss and the window's process killed |
+| The same shortcut bound through the real portal in a private Hyprland | Unbound while recording, bound again after. A press from a virtual keyboard doesn't reach Hyprland's binds, so firing it wasn't seen |
+| `Streamerz.exe` under the patched Wine | The same presses, F13 and the live shortcut passed. The German layout didn't load there |
+| `dev/hidden.py`, against the build before it | The same: 5.4 MB alone, 10.7 and 10.8 MB with OBS, 0.00% idle |
+| Recording a shortcut, not run | Real Windows, KDE and GNOME, a physical keyboard |
 
 ## Desktop journeys, 2026-12-26
 
@@ -639,3 +320,172 @@ limit. Visual review also found missing guidance for absent OBS and a failed bui
 and captures taken during the command editor transition. The runner now allows the
 transition to settle after timing the response and skips clicking the selected Clock.
 No real plugin, camera, accounts, public service or release package was tested here.
+
+## Button grids and the shortcut row, 2026-12-28
+
+Linux, hidden display. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (also with
+`--features dev-ui`), `cargo test` (2,010 in the program, 308 in the window) and
+`dev/ui-smoke.py` in `en_US` and `pt_BR` passed. The smoke now opens an action with a trigger and a
+sub-action at three widths, and `overflow` reports a button too narrow for its words. With the old
+column rule it failed with six cut buttons, and the new shortcut test failed with the label centred.
+Windows, `dev/check.py`, `dev/crash.py` and the RSS and idle CPU comparison were not run.
+
+## Help chips and Portuguese example texts, 2026-12-28
+
+Linux, hidden display. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test --workspace` (2,018 in the program, 154 in the window), the window's
+`cargo test --features test-support` (312) and `dev/ui-smoke.py` in `en_US` and `pt_BR` passed.
+The smoke now opens a trigger's help at both widths in every language. Before the fix it failed in
+`pt_BR` with a chip 1296 px wide cut at the dialog's edge, and the new chip test failed without the
+wrap. The overlay generator's cards were looked at at 1100 and 540 px in `pt_BR`. The category and
+tag chips of the Stream cards are covered by their test only, as they need an account.
+The test counts are from the shared checkout, with unfinished shortcut work also in it.
+Windows, `dev/check.py`, `dev/crash.py` and the RSS and idle CPU comparison were not run.
+
+## Shortcuts on a Brazilian keyboard, 2026-12-28
+
+| Check | Result |
+| --- | --- |
+| `dev/linux-input.py` on Xvfb, ABNT2 | Ç ; ' / ´ ] [ ~ \ and the keypad comma each fire from the key that prints them, and alone. The layout was changed while Streamerz listened |
+| `dev/journeys.py run abnt2 shortcuts` | The same keys and Print Screen recorded under their own sign. The list found Ç by typing it. Found and fixed: Cancel did nothing after picking a key from the list |
+| `Streamerz.exe` under a patched Wine 11.23 on an ABNT2 display | The nine keys and Print Screen recorded and fired. Wine gives three of them other codes than Windows, and sends a press for Print Screen, so neither is proof for Windows |
+| `cargo test`: the program and its crates, the window | 2,113 and 312 passed. The shortcut tests also passed as a Windows program under Wine |
+| The layout read from a real Hyprland session | Its own keys were listed. Firing there was not tried |
+| Not run | Real Windows, KDE, GNOME, reading the keyboards on Wayland without the portal |
+
+## TikTok sending comes back by itself, 2026-12-28
+
+Linux, hidden display. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test --workspace`, the extension's 131 tests, `cargo xwin check -p streamerz --tests`,
+the `tiktok-sending` and `command` journeys and `dev/ui-smoke.py` in `en_US` and `pt_BR` passed.
+The first journey pictures showed the warning running out of its card, so it is shorter and wraps now.
+
+The background start was tried with the bundled extension installed in scratch profiles of
+Chromium 159 and Brave 1.101.68, against a stand-in for Streamerz's socket:
+
+| Case | Chromium | Brave |
+|---|---|---|
+| Closed, `--no-startup-window` | connected in 0.3 s, no window, still connected later | the same |
+| Closed, background apps turned off in the browser | starts and ends by itself, not connected: the streamer is told | connected, still there after 38 s |
+| Already open with a window | goes to the open browser, no new window, focus unchanged | the same |
+| Last window closed | stays connected | the same |
+| Last window closed, background apps turned off | the browser ends and the link with it | the same |
+
+Firefox headless holds the profile and keeps the normal window from opening, so it is only told about.
+Not tested: the background start and the notification on real Windows, a real TikTok live,
+`dev/check.py`, `dev/crash.py`, and the RSS and idle CPU comparison.
+
+## OBS outputs: what is live, and stop all, 2026-12-28
+
+Linux, a private OBS 33.0.3 on the hidden display, the real Aitum and Multi-RTMP plugins, and FFmpeg receivers on
+127.0.0.1. No public service.
+
+| Check | Result |
+|---|---|
+| `dev/test-obs-outputs.py`, all 13 cases | 12 passed. `multi-module` failed with the installed 1.17.0 module, which sends no output events, and passed three times with the new build |
+| `multi-all` and `multi-module`: main, two horizontal, two vertical, one refused | All five shown live, the refused one not. Stop all closed every receiver, one set to be ignored too, and with the module one that was reconnecting |
+| The same, changed in OBS itself | A stop shows 0.22 s after its receiver closed, a start by its first frames, a lost server in 0.25 to 0.28 s (with the module only) |
+| `stock-multitrack`: enhanced broadcasting with two sizes | The main stream shows live, and stop all closed it |
+| Connecting while OBS still loads | Requests refused with "not ready" are asked again, and the page fills in |
+| Three private OBS at once, 35 s of starts, stops and about 22,000 reads of each kind, then closed idle and in the middle of stops | No crash, no hang, the slowest answer 0.07 s |
+| `dev/journeys.py run outputs outputs-pt`, 1100 and 640 px, English and Portuguese | Passed, looked at |
+| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed |
+| `python3 -P dev/check.py --windows` | 20 of 21 steps passed. The unit tests failed once, as a guide was edited while they ran, and passed when run again |
+| Not run | Windows itself, the crash that was reported (its OBS log is gone), release packaging, `dev/crash.py`, `dev/hidden.py`, public services |
+
+## TikTok recovery and OBS outputs together, 2026-12-28
+
+Linux, on the combined branch after both fixes and the reopen switch.
+
+| Check | Result |
+| --- | --- |
+| `dev/check.py --windows`, with the Windows type check | 21 of 21 steps passed |
+| `dev/ui-smoke.py` in `en_US` and `pt_BR` | Passed |
+| `dev/journeys.py run tiktok-sending outputs outputs-pt` | Passed; the pictures were looked at |
+| `dev/journeys.py run shortcuts command` | `shortcuts` passed. `command` passed its steps, with two marginal slow ones while the load was 4 to 8 |
+| `dev/crash.py` on the release build | Back and connected to OBS in 0.3 s; stays closed after the fourth crash and after quit |
+| `dev/hidden.py`, 1.17.0 then 1.17.1, run twice with the order swapped | 1.17.0: 6.6 to 6.8 MB alone, 13.1 to 13.7 MB with OBS. 1.17.1: 6.4 to 6.6 MB alone, 12.9 to 13.5 MB with OBS. Idle CPU 0.00% in every run |
+
+## Windows pass for TikTok recovery, OBS outputs and shortcuts, 2026-12-28
+
+On a real Windows 11 laptop with a Brazilian keyboard, at 8a313f06 (module 9c7684e, extension e9dbd92).
+
+| Check | Result |
+| --- | --- |
+| fmt, clippy, fast and release builds | Passed |
+| `cargo test --workspace`, window tests | Passed. `scenario::tests::scenarios` (files) failed once in eight runs, unchanged by this version |
+| `dev/ui-smoke.py` (both languages), `dev/windows-crash.py` | Passed |
+| Hidden with OBS, release | 4.4 MB of its own, 0.00% CPU (1.17.0: 4.3 MB) |
+| Shortcuts, real presses | The Brazilian punctuation keys, keypad `,` and `.` and Keyboard Press work. Print Screen with Ctrl or Alt fires; alone, Windows opens screen capture instead (the form now says so) |
+| TikTok sending, Brave with a scratch profile | Started in the background and linked in under 1 s with no window and unmoved focus; the switch turns it off; the warning reaches the notification center. Not tried: a real live |
+| OBS 32.1.2 and portable 33.0.3, with and without the module | Outputs shown and all stopped, local receivers only |
+| Portable OBS | It does not read `%ProgramData%`, where Streamerz installs the module |
+| Not run | A module install into `%ProgramData%` for a normal OBS 33 |
+
+The pass found two shortcut problems, fixed and checked again the same day:
+
+| Check | Result |
+| --- | --- |
+| Windows: tests, clippy, fmt | Passed, 2,236 and 311 window tests |
+| Windows: Print Screen note, both languages, narrow and wide | Shows for Print Screen alone, gone with Ctrl or Alt, nothing cut off |
+| Windows: searching "1" and "/" | "1" first. "/" still lost to Play/Pause on the Brazilian keyboard; fixed by putting single signs first (checked there with replayed key messages) |
+| Linux: `cargo fmt --check`, clippy, `cargo test --workspace` | Passed, 2,280 tests |
+| Linux: `dev/journeys.py run abnt2` | "/" is offered first and saved as Ctrl+Shift+/ |
+
+## Chat link previews, 2026-12-28
+
+- Linux, private settings, `env -u WAYLAND_DISPLAY DISPLAY=:99`. Built with
+  `cargo build --profile fast --features dev-ui -j 6`. Ran the `chat-links` and `chat-links-pt`
+  journeys with the private window's own input and screenshots on that display. Both passed.
+  Reviewed 1152x820 and 640x720. The full cards stayed 62 px high. The user card showed the same
+  artwork. The lookalike had no card. The context menu offered Open and Copy. Turning off Spotify
+  left its address in place. Memory saver disabled the master switch.
+- Live public requests returned titles and artwork for YouTube, Spotify, SoundCloud and Kick.
+  Spotify omitted the artist. TikTok returned a player without a title or picture. Both Twitch
+  Helix calls returned 401 without a login. Tested successful Helix shapes with fixtures only.
+- `python3 -P dev/locale.py check`, `python3 -P dev/scan_secrets.py` and `cargo fmt --check` passed.
+- `cargo test -j 6 --workspace -- core::links:: core::chat:: core::images:: core::sections:: core::boundary:: http::tests:: mcp::tests::link_preview_settings_reach_chat controls::chat::tests::preview_artwork controls::markdown::`
+  passed, 94 core tests and four frontend tests.
+- `cargo clippy --workspace --all-targets -j 6 -- -D warnings` passed.
+
+## Floating chat styled in its window, badges, placeholders, 2026-12-28
+
+Linux (i7-1355U), private settings, `env -u WAYLAND_DISPLAY DISPLAY=:99`.
+
+| What | Result |
+|---|---|
+| `python3 -P dev/check.py --windows --release` | 27 of 28 steps passed: 2,044 tests of the program, 57, 28, 9 and 10 of its crates, 156 of the window, lint, format, secrets with the history, audit, locales, workflows, voice, `cargo xwin check`, scenarios, release build, AppImage and packages |
+| `dev/check-packages.sh` | Couldn't run: `dpkg-deb` and `rpm` aren't on this computer. The same files were found in the .deb and .rpm with `bsdtar`, in the Arch package with `tar`, and `flatpak repo` read the repository |
+| `dev/floating-test.py` | Passed on x11, composite, wayland and scaled. It now pulls the edge of the names' column fast, and expects one change told |
+| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed, 12.7 MB and 0.00% idle. It failed once on a count of sections that was out of date |
+| Journeys `styling`, `styling-pt`, `windows`, `windows-kinds`, `windows-recovery`, `chat-links`, `chat-links-pt` | Passed and looked at. Beside the smoke, some first changes took over 200 ms; alone, none did |
+| Real chats of a Kick and a TikTok live, read only, beside their own pages | Looked at: badges, labels, emotes, held places, every look, small alerts, the chat overlay |
+| The floating window alone, against the build before it | 8.5 MB before, 8.6 to 8.8 MB after, 2.6 MB its own in both. With the list of fonts open 15.0 MB, locked again 10.4 MB. 0.00% idle |
+| `dev/hidden.py` on the release build, three times | 6.5 to 6.7 MB alone, 13.5 to 13.8 MB with OBS, 6.6 and 6.7 MB with Kick alone, 0.00% idle: the same as 1.17.0 |
+| `dev/busy.py` on the release build | A start in 5 ms, 16 to 176 us a message, the slowest 0.4 to 0.5 ms |
+| `dev/crash.py` on the release build | Back with OBS within 0.9 s after each crash, stays closed after the fourth |
+| The floating window's Windows build under Wine, in a prefix of its own | The tools, pulling the column's edge and the retro windows look the same as on Linux, picture by picture |
+| Not run | Windows itself: the laptop didn't answer. `dev/windows-floating.py` has a step for the styling, never run yet. TikTok's smileys in the picker were checked by request and tests, not sent to a live. Signing and GitHub-only checks |
+
+## Styling tools that fill the window, waiting by MCP, AI services, 2026-12-29
+
+Linux (i7-1355U), private settings, `env -u WAYLAND_DISPLAY DISPLAY=:99`. The AI service was a pretend one on this
+computer with a made-up key: no real provider was asked and nothing was sent to a real chat.
+
+| What | Result |
+|---|---|
+| `STREAMERZ_VERSION=v1.17.1 python3 -P dev/check.py --windows --release` | 27 of 28 steps passed: 2,494 tests, lint, format, secrets with the history, audit, locales, workflows, voice, `cargo xwin check`, scenarios, release build, AppImage and packages |
+| `dev/check-packages.sh` | Couldn't run: `dpkg-deb` and `rpm` aren't on this computer. The files of the .deb, .rpm and Arch package were listed with `bsdtar` and `tar` |
+| `dev/check.py --fast`, after the last changes | All 15 steps passed |
+| Three Stream page tests failed at random beside others | A window closed by another test ended theirs. They hold the tests' lock now: four runs in a row passed |
+| Journeys `ai`, `ai-pt`: add a service, its small model picked, test it, install AI answers chat, its settings, one question asked for three messages and answered as a reply | Passed and looked at, also 620 and 900 wide. Found and fixed: installing a template never opened its settings, labels cut off, the AI had to be typed by name, nothing said that an AI was missing |
+| 16 journeys, two at a time | 12 passed. Four had a first change at 200 to 203 ms or none in time; alone, all passed |
+| `dev/ui-smoke.py`, and with `--locale pt_BR`; the Templates page again after its last change | Passed, 12.7 MB and 0.00% idle |
+| `dev/mcp_smoke.py` | Passed, 135 tools |
+| `dev/floating-test.py` | Passed on x11, composite, wayland and scaled |
+| `dev/hidden.py` on release builds, the day before and now | The same: 6.5 MB alone, 13.5 MB with OBS, 0.00% idle |
+| `dev/busy.py` on the same builds | The same: a start in 7 ms, 16 to 186 us a message, the slowest 0.4 ms |
+| `dev/crash.py` on the release build | Back with OBS after each crash, stays closed after the fourth and after quit |
+| The floating window's Windows build under Wine, in a prefix of its own | The tools at 400 to 760 wide, pulling the column's edge and the retro windows, looked at |
+| Not run | Windows itself: the laptop didn't answer. A real AI provider, a real Ollama or LM Studio, and an answer sent to a live chat. Signing and GitHub-only checks |
+| The moving emote's test, after it failed once on the Windows of the CI | It counted pictures in 400 ms, which a busy computer misses. It now waits for seven moves and fails only when they come too fast or never: 120 of 120 passed here under full load |

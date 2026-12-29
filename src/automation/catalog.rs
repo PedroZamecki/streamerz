@@ -326,6 +326,8 @@ pub fn trigger_categorize(name: &str) -> String {
         "Core/Sounds".into()
     } else if name == "SpeechStarted" || name == "SpeechEnded" {
         "Core/Voices".into()
+    } else if name == "ChatGathered" {
+        "Core/AI".into()
     } else if matches!(name, "OverlayControlChanged" | "FloatingChatChanged") {
         "Core/Overlays".into()
     } else if name.contains("Custom")
@@ -420,7 +422,7 @@ fn trigger_summary(code: u32, _raw_name: &str, title: &str, category: &str) -> S
         return crate::i18n::tr("automation.kick_follow_description").into();
     }
     if let Some(text) = crate::docs::summary("trigger", code) {
-        return text.into();
+        return text;
     }
     match code {
         1 => "Fires when triggered programmatically via ExecuteCodeTrigger or external API calls.".into(),
@@ -483,8 +485,8 @@ not one you made). clipUrl holds the clip's address."
         14007 => "Fires when OBS Studio begins video recording.".into(),
         14008 => "Fires when OBS Studio stops video recording.".into(),
         15001 => "Fires when an incoming MIDI message (note or CC) is received from a device.".into(),
-        16001 => "Fires when its key combination is pressed, whichever program has focus. Pick its key \
-            and tick its modifiers; on Wayland the desktop may ask you to allow it."
+        16001 => "Fires when its key combination is pressed, whichever program has focus. Record the shortcut \
+            or pick it from the list. On Wayland the desktop may ask you to allow it."
             .into(),
         16002 => "Fires on a mouse click anywhere (mouse.button: 1 left, 2 right, 3 middle, 4 back, \
             5 forward). On Wayland, allow mouse access once in the trigger."
@@ -548,7 +550,7 @@ pub fn sub_action_description(code: u32, name: &str, category: &str) -> String {
 
 fn sub_action_summary(code: u32, name: &str, category: &str) -> String {
     if let Some(text) = crate::docs::summary("subaction", code) {
-        return text.into();
+        return text;
     }
     let said = match code {
         1 => "Plays a sound file.",

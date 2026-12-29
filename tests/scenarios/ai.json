@@ -59,5 +59,31 @@
         {"platform": "ai", "call": "ask"}
       ]
     }
+  },
+  {
+    "name": "Chat Gathered: what is asked is gathered and goes together, the rest stays out",
+    "config": {"globals": {}},
+    "actions": [
+      {
+        "name": "answers",
+        "triggers": [{"type": 99343, "words": ["!ask"], "questions": true, "wait": 0.15, "most": 5, "skipCommands": true, "skipUsers": ["nightbot"]}],
+        "subActions": [
+          {"type": 1020, "logLevel": 2, "message": "%triggerName%: %chatCount% from %chatViewerCount%"},
+          {"type": 99342, "input": "%chatViewers%", "subActions": [
+            {"type": 1020, "logLevel": 2, "message": "%user% on %userType% said %said%"}
+          ]}
+        ]
+      }
+    ],
+    "steps": [
+      {"chat": {"platform": "twitch", "user": "ana", "text": "hello"}},
+      {"chat": {"platform": "twitch", "user": "ana", "text": "when do you start?"}},
+      {"chat": {"platform": "kick", "user": "tom", "text": "!ask the game"}},
+      {"chat": {"platform": "kick", "user": "tom", "text": "!points?"}},
+      {"chat": {"platform": "twitch", "user": "Nightbot", "text": "did you know?"}, "wait": 350}
+    ],
+    "expect": {
+      "log": ["Chat Gathered: 2 from 2", "ana on twitch said when do you start?", "tom on kick said !ask the game"]
+    }
   }
 ]

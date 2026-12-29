@@ -11,11 +11,16 @@ import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.append(str(ROOT / "dev"))
-from journeys import chat, face, make, report, studio, windows
+from journeys import ai, chat, face, make, report, studio, windows
 from journeys.walk import Walk
 
-JOURNEYS = {"first": studio.first, "overlay": studio.overlay, "command": chat.command, "windows": windows.windows,
-            "windows-kinds": windows.kinds, "windows-recovery": windows.recovery}
+JOURNEYS = {"shortcuts": windows.shortcuts, "abnt2": windows.abnt2, "first": studio.first, "overlay": studio.overlay, "outputs": studio.outputs, "outputs-pt": studio.outputs_pt, "command": chat.command, "windows": windows.windows,
+            "windows-kinds": windows.kinds, "windows-recovery": windows.recovery, "styling": windows.styling, "styling-pt": windows.styling_pt}
+JOURNEYS["chat-links"] = chat.links
+JOURNEYS["chat-links-pt"] = chat.links_pt
+JOURNEYS["tiktok-sending"] = chat.tiktok_sending
+JOURNEYS["ai"] = ai.answers
+JOURNEYS["ai-pt"] = ai.answers_pt
 JOURNEYS.update(dict.fromkeys(("face", "face-absent", "face-open", "face-failure", "face-cancel"), face.face))
 JOURNEYS["camera-timing"] = face.timing
 JOURNEYS.update(dict.fromkeys(("make", "make-picture", "make-failure", "make-share"), make.make))

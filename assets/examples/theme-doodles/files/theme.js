@@ -177,7 +177,7 @@ function frameOf(box, { corner }) {
 const drawn = { follow: "heart", sub: "star", resub: "star", member: "star", giftsub: "gift", giftbomb: "gift", gift: "gift", cheer: "diamond",
   raid: "rocket", donation: "crown-simple", superchat: "crown-simple", supersticker: "smiley", reward: "sparkle" };
 
-(async () => {
+streamerz.waitFor((async () => {
   drawings = await (await fetch("doodles.json")).json();
   await set({
     background,
@@ -219,4 +219,4 @@ const drawn = { follow: "heart", sub: "star", resub: "star", member: "star", gif
       return pane;
     },
   });
-})();
+})());

@@ -43,14 +43,21 @@ happens twice?
 
 | Part | What goes wrong | What happens |
 |---|---|---|
+| Overlay startup | the feed, a drawing, a font or a picture fails or stalls | failed assets release their wait, the page shows what it has after four seconds and the feed keeps reconnecting |
 | Twitch, YouTube, Kick, TikTok | the connection drops or goes quiet, no network at start | connects again with growing waits; chat history fills the gap where the platform has it |
+| Chat link previews | a site is slow, offline or refuses the item | Keep the site and address in place. Retry temporary failures twice with growing waits. Leave private or missing items alone. Turning previews off cancels pending lookups. |
 | Twitch events | asking for one fails: no answer, "slow down", a problem at Twitch | told once and asked again with growing waits while the session lasts; the bot's session is opened again |
 | Twitch follows | follows while it was disconnected | read from the follower list after connecting again, up to an hour back, each told once |
 | Kick through the relay | the relay or the connection drops | goes on after the last event it got |
 | YouTube with several lives | the chat drops | goes on with the live that was picked, without asking again |
 | Login | expired, or refused by the platform | renewed by itself; if refused, one notice asks to sign in |
 | Streamerz account | no network at start | tried again until there is one |
+| OBS add-ons | replacement fails or OBS is still running | Keep the old binary outside plugins. Restore a moved DLL if publication fails. OBS uses the old build until restart. |
 | OBS, Streamlabs Desktop | closed, restarted, its computer off or asleep | connects again when it is back; a computer gone without a word is noticed within about a minute |
+| | OBS answers "not ready", because it is still loading | what is on is read again until OBS answers, with growing waits, for as long as it stays connected |
+| OBS outputs (Aitum, Vertical, any plugin) | one starts, stops or loses its server while the page is open, by Streamerz or in OBS | OBS's own event brings one new read, so the page follows in under a second. Without the OBS module, an extra output that is reconnecting has no event and shows at the next read |
+| | OBS doesn't say what is on | the page says unknown, never stopped |
+| | one doesn't stop, or its answer is lost | Stop all goes on with the others, the main stream last, and waits up to 10 seconds for what OBS says, not for the answer. The ones that didn't stop are named, with Retry. The stop is sent once |
 | OBS during a stream | it falls behind while the Stream page or the overlay editor shows a picture | the picture slows down in steps, then pauses, and the page says so. It speeds up again once OBS kept up, waiting longer each time that was too soon |
 | OBS's picture on the Stream page | OBS closes, or crashes with a view open | the view ends within seconds and another opens when OBS is back. The shared memory has no name once opened, so nothing is left behind |
 | | the graphics card can't show OBS's textures | the view goes through memory instead, and if that can't be read either, screenshots |
@@ -66,7 +73,9 @@ happens twice?
 | | its overlay changes | OBS shows the older look, and the Stream page says so with a button that makes it again |
 | the OBS module, in a development build | a build stops halfway, or is still being written | it is taken once nothing changed for 3 seconds, checked after it is copied, and put in place in one step. The one before stays as a backup |
 | face filters: try it on | the camera disappears, OBS closes or no picture arrives for two seconds | discard the picture and show how to try again. Only the window can start another preview. OBS releases the copy after two seconds if the window crashes |
-| face filters: what is on | OBS closes, crashes or changes its scene collection | Streamerz remembers it, and puts it on again once OBS is back, asking up to six times over a minute while OBS starts. What goes by itself after some seconds isn't put on again. A camera that is added later gets it then |
+| face effects | invalid design, hidden camera, lost reply or OBS restart | A refused change leaves the old look intact. The module clock ends each effect. Never replay on reconnect. |
+| face filters: designs imported in OBS | a file is missing or damaged, OBS crashes in the middle of an import, or its answer is lost | the gallery names the damaged one and what is wrong, and the others work. An import appears whole or not at all, and the next one clears what was left. OBS says when the list changes, and the pickers read it again on the next connection |
+| face filters: what is on | OBS closes, crashes or changes collections | OBS loads lasting looks from its own collection. Streamerz discards its page snapshot and renews action subscriptions only. Timed looks never replay. |
 | | the connection drops, and OBS stays | OBS goes on by itself. Streamerz asks what is on before it says anything, so nothing is put on twice |
 | | an answer is lost | nothing is sent again by itself. The page asks for what is on |
 | | Streamerz closes or crashes | what is on stays, and what has a time ends in OBS. The page reads it when it opens |
@@ -87,12 +96,16 @@ happens twice?
 | | Streamerz crashes, or closes with a look not saved | every change is on disk. The page offers to go on with it, and what nobody goes on with is swept away an hour later, when another is made |
 | | a shared file is damaged, made by a newer Streamerz, or names files outside of it | it says which, and nothing of it is kept |
 | | the file is not one it can read, or is too large | it says why and what to do, and what was there stays |
-| face filters: the add-on | OBS is open, the reviewed place changes, the signature is wrong or the disk is full | nothing is put in place, and the page says what to do. The earlier file is kept as a backup |
+| face filters: the add-on | the reviewed place changes, the signature is wrong or the disk is full | nothing is put in place, and the page says what to do. The earlier file is kept as a backup |
 | a look of your own | the disk is full or Streamerz closes halfway | it is written whole or not at all. A file that isn't right is refused when it is put on, and stays as it is |
 | a film the OBS module plays | its file is missing, cut short or damaged | the last picture stays, and the file is tried again after 2 seconds, then 4, up to a minute |
 | Own servers (WebSocket, HTTP, UDP, Stream Deck, custom) | another program holds the port | shown as an error, taken as soon as it is free, the error goes away |
-| Browser extension | the browser, a tab or Streamerz restarts | connects again and follows the same live |
+| Browser extension | startup, opening the socket or waiting for hello stalls | the extension drops the attempt after 12 seconds and retries with growing waits. Streamerz logs missing hellos, close codes, timeouts and connection errors |
+| TikTok sending | the extension goes away during a live | after 5 seconds, immediately for a queued message, ask the selected Chromium profile to start without a window once, and never twice in 10 minutes however often the link comes and goes. If the extension is still missing after its alarm, notify once and show what to do in Accounts until it reconnects. Firefox or an ambiguous installation needs the streamer to open the browser. With the switch in Accounts > TikTok > settings off, nothing is started and the warning stays |
+| Saved TikTok title | the live starts before the signed-in browser is ready | wait for both the same room and its owner, even after a reconnect. Clear the saved title on success. When TikTok says no, try 6 times, 10 seconds apart. Never repeat a post whose reply was lost during this live |
+| Shortcut recording | Cancel, focus loss, window closes or crashes | Streamerz lets its own shortcuts go while it records. They come back once the recorded key is let go, or when the recording is cancelled, the window loses focus or its process ends, with any change made meanwhile |
 | Hotkeys | Hyprland loads its settings again, the desktop's portal restarts | given to the desktop again |
+| Hotkeys | the keyboard or its layout changes | on X11 the keys that print each sign are taken anew at once. Where the devices are read, the layout is asked again within 10 seconds of a press. A desktop that doesn't answer in half a second leaves what was known |
 | Allow button of Key Press and Mouse Click (Wayland) | the password window is closed, or there is none to ask with | nothing changes, the form says so and the button stays; without polkit it asks in a terminal |
 | MIDI | plugged in later, or unplugged and back | listened to |
 | Sound devices | the sound server restarts | followed again |
@@ -104,6 +117,7 @@ happens twice?
 | Chat on Twitch and Kick | "slow down" | sent again after the wait they ask for, up to 5 seconds |
 | Chat on TikTok | the browser or its page is gone for a moment | waits its turn for up to 90 seconds; one whose answer was lost is looked for in the chat first |
 | Song requests | Streamerz or the player closes | the queue is on disk and goes on within 6 hours |
+| An assistant that waits for chat (`wait_for`) | it takes long to come back, chat floods, Streamerz restarts | what was said is kept for 10 minutes and 500 messages. It is told how many it missed, or that it starts again from now. Nothing listens once nobody comes back |
 | Countdowns | Streamerz closes or crashes | go on with the time that was left |
 | Downloads | cut halfway | go on from where they stopped, and are checked before use |
 | Settings | a crash while saving, a damaged file, a full disk | the last good copy is used and the damaged one kept aside; saving is tried again until it works |
@@ -120,7 +134,8 @@ happens twice?
 | Floating chat | the screen goes away or gets smaller | fit on the available screen. Keep the saved choice so it can return. On X11 switch to shaped rows while the compositor is down |
 | | another window that is always on top covers it | it goes back above when the system says so (X11, Windows). Wayland's overlay layer is above anyway |
 | | the computer sleeps or the clock changes | expire old lines by wall time on wake. On Linux the expiry alarm includes time asleep. Windows sends a power event |
-| | a picture is late, missing, damaged or too large | draw the emote name immediately. Refresh visible rows when Chat's shared cache has the picture |
+| | a picture is late, missing, damaged or too large | keep its place, as wide as the picture will be, and draw it when Chat's shared cache has it. Its name takes the place once Chat gave the picture up |
+| | the renderer ends while its look is being changed | every change is saved when the button is let go, so it opens again with all of them. Only the undo steps are lost |
 | The window | it crashes | opens again by itself, twice a minute at most; everything else keeps running |
 | | on Windows, the graphics driver restarts while nothing is drawn | noticed within a second, and every window is drawn again with the new one |
 | Streamerz | it crashes, or a driver or library faults inside it | starts itself again at once and says so, hidden if its window was; after 3 crashes in 10 minutes it stays closed |
@@ -145,6 +160,11 @@ happens twice?
 | It crashes in the middle of its changes | the list of what it changed, and how to undo it, is saved as it works |
 | An attached file was moved or deleted | pictures and texts are copied when attached. For a sound or a video the agent is told the path, and says it isn't there |
 | Ask AI in an action gets no answer (no connection, too slow, not an answer) | the action stops there and says so once. The chat it was about is new again, so the next run has it. Nobody gets points twice |
+| An AI service has a problem of its own, isn't running or can't be reached | the action stops there and says so once. The next question asks it again |
+| An AI service asks for a pause (429) | it is left alone for as long as it says, a minute when it doesn't say |
+| An AI service refuses the key, or the account has no credit | it is left alone for 5 minutes and then twice as long up to an hour, and the row says what to do. A new key or **Test** asks at once |
+| An AI service reached its limit of the hour or the day | it says so once and answers again in the next hour or day. The count is on disk (`ai-use.json`), so starting again doesn't start it over. A damaged file is kept as `ai-use.json.damaged` |
+| Streamerz closes while Chat Gathered holds messages | they aren't answered later: an answer that late helps nobody |
 | Ask AI in an action meets a usage limit or a missing sign-in | the agent is left alone until the limit ends, or for 5 minutes and then twice as long up to an hour. Running the action by hand asks at once |
 | Streamerz closes or crashes while an action asks | the agent ends with it. The chat of those minutes is not judged, and points already given are on disk |
 

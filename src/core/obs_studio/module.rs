@@ -28,10 +28,7 @@ use super::{chosen, generation, scope, tr, trf, Conn, Engine, DOCTOR};
 use crate::{
     addons,
     core::prompts,
-    obs_setup::{
-        module::{self as disk, Plan},
-        restore::obs_processes,
-    },
+    obs_setup::module::{self as disk, Plan},
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -46,7 +43,7 @@ pub(super) fn invalidate() {
 }
 
 /// The newest module version this Streamerz knows. One newer than that is left as it is.
-const NEWEST: u64 = 4;
+const NEWEST: u64 = 5;
 
 fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value, bool>>, connected: bool) -> Value {
     let info = live.and_then(|r| r.as_ref().ok());
@@ -143,7 +140,7 @@ pub(super) fn follow_build() -> Result<bool, String> {
     let Ok(plan) = disk::plan(Some(package)) else {
         return Ok(false);
     };
-    let done = plan.follow(|| !obs_processes().is_empty())?;
+    let done = plan.follow()?;
     if done {
         invalidate();
         crate::host::changed();
@@ -214,44 +211,28 @@ pub(super) async fn setup(engine: &Rc<Engine>, value: &Value, setup: Setup) -> R
     } else {
         ""
     };
-    // OBS keeps the file it runs, so it is closed first: nothing is offered until it is.
-    let open = || !obs_processes().is_empty();
     let review = trf("module.review", &[("version", &version)]);
-    let ask = |text: String, groups: Vec<Value>, yes: &'static str| {
-        prompts::report_private(prompts::Report {
-            title: title.into(),
-            text,
-            groups,
-            yes: yes.into(),
-            blocked: false,
-        })
-        .1
-    };
-    loop {
-        let waiting = open();
-        let answer = if waiting {
-            ask(tr("module.close").into(), Vec::new(), tr("studio.check_again"))
-        } else {
-            ask(
-                [detail, review.as_str()].join(" ").trim_start().into(),
-                vec![
-                    json!({"title":tr("module.destination"),"rows":[{"label":plan.target.display().to_string(),"health":"off"}]}),
-                ],
-                yes,
-            )
-        };
-        if !answer.await.unwrap_or(false) {
-            return Ok(json!({"cancelled":true}));
-        }
-        if !waiting && !open() {
-            break;
-        }
+    let (_, answer) = prompts::report_private(prompts::Report {
+        title: title.into(),
+        text: [detail, review.as_str()].join(" ").trim_start().into(),
+        groups: vec![
+            json!({"title":tr("module.destination"),"rows":[{"label":plan.target.display().to_string(),"health":"off"}]}),
+        ],
+        yes: yes.into(),
+        blocked: false,
+    });
+    if !answer.await.unwrap_or(false) {
+        return Ok(json!({"cancelled":true}));
     }
-    // Closing OBS ends its connection, so only the files have to be as they were.
-    let result = plan.install(open);
+    let result = plan.install();
     invalidate();
     crate::host::changed();
     result?;
+    // OBS says little about a module it can't open, so a log that names the file tells that from one never put there.
+    crate::say(format!(
+        "OBS module: {version} is in {}. OBS runs it the next time it opens.",
+        plan.target.display()
+    ));
     Ok(model(chosen(engine).as_ref()))
 }
 
@@ -286,7 +267,7 @@ mod tests {
             true
         );
         plan.package = Some(addons::fixture("1.0.0", "this-build"));
-        let loaded = Ok(json!({"version":4,"build":"this-build","adopt":true,"release":"1.0.0"}));
+        let loaded = Ok(json!({"version":5,"build":"this-build","adopt":true,"release":"1.0.0"}));
         let result = status(Some(&Ok(plan.clone())), Some(&loaded), true);
         assert_eq!(result["state"], "ready");
         assert_eq!(result["adopt"], true);
@@ -318,7 +299,7 @@ mod tests {
         // Closed, it stays closed for this one only.
         assert!(notice(&result, said["about"].as_str()).is_none());
         assert!(notice(&result, Some("old 0.9.0")).is_some());
-        let new = Ok(json!({"version":4,"build":"b","release":"1.1.0","view":true}));
+        let new = Ok(json!({"version":5,"build":"b","release":"1.1.0","view":true}));
         let result = status(Some(&Ok(plan)), Some(&new), true);
         assert_eq!(result["state"], "ready");
         assert!(notice(&result, None).is_none());

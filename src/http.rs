@@ -205,6 +205,31 @@ pub async fn request_within(
         .ok()
 }
 
+/// A small public API reply. No redirects or decompression. Limit the bytes on the wire too.
+pub(crate) async fn small_get(url: &str, headers: &[(String, String)], max: usize) -> Result<Response, String> {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let mut open = open("GET", url, headers, b"", false, true).await?;
+        let mut bytes = Vec::new();
+        let (_, complete) = body(&mut open, "GET", max, &mut |piece: &[u8]| {
+            bytes.extend_from_slice(piece);
+            true
+        })
+        .await?;
+        if !complete {
+            return Err(format!("{}: incomplete or oversized reply", site(url)));
+        }
+        let response = Response {
+            status: open.status,
+            headers: std::mem::take(&mut open.headers),
+            body: bytes,
+        };
+        open.done();
+        Ok(response)
+    })
+    .await
+    .map_err(|_| format!("{}: timed out", site(url)))?
+}
+
 /// Where a redirect points, if `status` is one: its Location, against `url` when it is relative.
 fn redirect(url: &str, status: u16, headers: &[(String, String)]) -> Result<Option<String>, String> {
     let location = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location"));
@@ -282,6 +307,17 @@ pub async fn download(
     to: &std::path::Path,
     max: u64,
 ) -> Result<Download, String> {
+    download_with_redirects(url, headers, to, max, true).await
+}
+
+/// A picture supplied by a trusted service may not send a reader to another origin.
+pub(crate) async fn download_with_redirects(
+    url: &str,
+    headers: &[(String, String)],
+    to: &std::path::Path,
+    max: u64,
+    redirects: bool,
+) -> Result<Download, String> {
     use sha2::Digest;
     let (mut url, mut headers) = (url.to_string(), Cow::Borrowed(headers));
     for _ in 0..6 {
@@ -289,6 +325,9 @@ pub async fn download(
             .await
             .map_err(|_| format!("{}: timed out", site(&url)))??;
         if let Some(next) = follow(&url, open.status, &open.headers, &mut headers)? {
+            if !redirects {
+                return Err(format!("{}: unexpected redirect", site(&url)));
+            }
             url = next;
             continue;
         }
@@ -1533,6 +1572,40 @@ mod tests {
         .unwrap();
         assert!(post.ends_with("Accept-Encoding: gzip\r\nUser-Agent: Mine\r\nContent-Length: 0\r\n\r\n"));
         assert!(!post.contains("Streamerz"));
+    }
+
+    #[test]
+    fn preview_requests_limit_bytes_and_never_follow_a_redirect() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/preview", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let redirect = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/other\r\nContent-Length: 0\r\n\r\n";
+                for reply in [
+                    redirect,
+                    redirect,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                ] {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut buf = [0; 1024];
+                    assert!(socket.read(&mut buf).await.unwrap() > 0);
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+            assert_eq!(small_get(&url, &[], 4).await.unwrap().status, 302);
+            let path = std::env::temp_dir().join(crate::engine::uuid());
+            let result = download_with_redirects(&url, &[], &path, 8, false).await;
+            assert!(matches!(result, Err(msg) if msg.contains("unexpected redirect")));
+            assert!(!path.exists());
+            assert!(small_get(&url, &[], 4).await.is_err());
+            assert_eq!(small_get(&url, &[], 4).await.unwrap().body, b"ok");
+            server.await.unwrap();
+        });
     }
 
     /// Against a one-shot local server: chunked body, then a redirect to a plain one.

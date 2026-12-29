@@ -1,5 +1,6 @@
 //! A searchable tree with a button bar and a right-click menu, drawn from any model of nodes and
 //! buttons. The core decides what the rows and buttons mean; a page decides what a press does.
+use super::grid::Cell;
 use super::layer::OnTop;
 use super::rows::KeyMenu;
 use super::slot::Slot;
@@ -53,12 +54,10 @@ pub struct Options {
     pub closed: bool,
     /// Buttons show only their icons.
     pub compact: bool,
-    /// The pane's width when known: buttons fold to their icons when a label no longer fits (under 80).
+    /// The pane's width when known: its grid of buttons wraps, then folds to icons, so no label is cut.
     pub width: f32,
     /// Nothing is open: every button is off.
     pub idle: bool,
-    /// The first row of buttons is always icons.
-    pub icons_first: bool,
     /// The title sits left of the search box.
     pub header: bool,
     /// Expand all and Collapse all beside the search box (a picker).
@@ -68,6 +67,8 @@ pub struct Options {
     pub in_header: bool,
     /// The pane is a dialog's (a picker): its keys work while that dialog is up.
     pub in_dialog: bool,
+    /// The list's own height, the pane growing by the lines its buttons take; 0 fills the pane's place.
+    pub list_height: f32,
 }
 
 pub struct TreePane {
@@ -113,17 +114,6 @@ fn ancestor_ids(nodes: &Value, id: &str, out: &mut Vec<String>) -> bool {
             }
             return true;
         }
-    }
-    false
-}
-
-fn compact_of(options: Options, row: usize, grid_cols: f32) -> bool {
-    if options.compact || (options.icons_first && row == 0) {
-        return true;
-    }
-    if options.width > 0. {
-        let cols = grid_cols.max(1.);
-        return (options.width - SPACE_SM * (cols - 1.)) / cols < 80.;
     }
     false
 }
@@ -684,7 +674,7 @@ impl TreePane {
 
     /// The button bar. `fill`: the buttons share the row's width (under a tree); otherwise they take the width
     /// of their labels and wrap (the empty state).
-    fn buttons(&self, fill: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn buttons(&self, fill: bool, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let empty = self.model["nodes"].as_array().is_none_or(Vec::is_empty);
         let specs: Vec<Value> = self.model["buttons"]
             .as_array()
@@ -706,54 +696,57 @@ impl TreePane {
         if specs.is_empty() {
             return None;
         }
-        let requested = self.model["perRow"].as_u64().unwrap_or(4).max(1) as usize;
-        // Wrap before folding so labelled actions remain available in an ordinary tree pane.
-        let per_row = if self.options.width > 0. && !self.options.compact {
-            requested.min(((self.options.width + SPACE_SM) / 104.).floor().max(1.) as usize)
-        } else {
-            requested
-        };
-        let per_row = if fill { per_row } else { specs.len() };
-        let grid_cols = per_row.min(specs.len()).max(1) as f32;
-        let mut column = div().flex().flex_col().gap(px(SPACE_SM)).w_full().flex_shrink_0();
-        for (row, chunk) in specs.chunks(per_row).enumerate() {
-            let mut line = div()
+        let wanted = self.model["perRow"].as_u64().unwrap_or(4).max(1) as usize;
+        let cells: Vec<(Button, String, Option<String>)> = specs
+            .into_iter()
+            .enumerate()
+            .map(|(at, spec)| {
+                let label = spec["label"].as_str().unwrap_or_default().to_owned();
+                let on = !self.options.idle && enabled(&spec, self.selected.as_ref());
+                let tip = spec["tooltip"].as_str().map(str::to_owned);
+                let button = Button::new(SharedString::from(format!(
+                    "{}-{}-{at}",
+                    self.id,
+                    spec["id"].as_str().unwrap_or_default(),
+                )))
+                .small()
+                .h(px(CONTROL_HEIGHT))
+                .icon(Icon::empty().path(format!("icons/{}.svg", spec["icon"].as_str().unwrap_or("circle"))))
+                .accessibility_label(match self.model["title"].as_str() {
+                    Some(title) if !title.is_empty() => format!("{title}: {label}"),
+                    _ => label.clone(),
+                })
+                .disabled(!on)
+                .on_click(cx.listener(move |pane, _, _, cx| {
+                    let node = pane.selected.clone();
+                    pane.press(spec.clone(), node, cx)
+                }));
+                (button, label, tip)
+            })
+            .collect();
+        if !fill {
+            let line = div()
                 .flex()
+                .flex_wrap()
+                .justify_center()
                 .gap(px(SPACE_SM))
                 .w_full()
-                .when(!fill, |line| line.flex_wrap().justify_center());
-            let compact = fill && compact_of(self.options, row, grid_cols);
-            for (at, spec) in chunk.iter().enumerate() {
-                let label = spec["label"].as_str().unwrap_or_default().to_owned();
-                let on = !self.options.idle && enabled(spec, self.selected.as_ref());
-                let spec = spec.clone();
-                line = line.child(
-                    Button::new(SharedString::from(format!(
-                        "{}-{}-{}",
-                        self.id,
-                        spec["id"].as_str().unwrap_or_default(),
-                        row * per_row + at
-                    )))
-                    .small()
-                    .h(px(CONTROL_HEIGHT))
-                    .when(fill, |button| button.flex_1().min_w_0())
-                    .icon(Icon::empty().path(format!("icons/{}.svg", spec["icon"].as_str().unwrap_or("circle"))))
-                    .when(!compact, |button| button.label(label.clone()))
-                    .accessibility_label(match self.model["title"].as_str() {
-                        Some(title) if !title.is_empty() => format!("{title}: {label}"),
-                        _ => label.clone(),
-                    })
-                    .tooltip(spec["tooltip"].as_str().map_or(label.clone(), str::to_owned))
-                    .disabled(!on)
-                    .on_click(cx.listener(move |pane, _, _, cx| {
-                        let node = pane.selected.clone();
-                        pane.press(spec.clone(), node, cx)
-                    })),
-                );
-            }
-            column = column.child(line);
+                .flex_shrink_0();
+            return Some(
+                line.children(
+                    cells
+                        .into_iter()
+                        .map(|(button, label, tip)| button.label(label.clone()).tooltip(tip.unwrap_or(label))),
+                )
+                .into_any_element(),
+            );
         }
-        Some(column.into_any_element())
+        let cells = cells
+            .into_iter()
+            .map(|(button, label, tip)| Cell { button, label, tip })
+            .collect();
+        let grid = super::grid::grid(cells, wanted, self.options.width, self.options.compact, window, cx);
+        Some(grid.into_any_element())
     }
 }
 
@@ -963,8 +956,10 @@ impl Render for TreePane {
         // Keys on the selected row (the search box keeps its own): Enter/F2 edit/rename (Enter opens a row
         // with nothing to edit, as a double click does), Delete deletes, Space switches, the Menu key and
         // Shift+F10 open its menu.
+        let list_height = self.options.list_height;
         let mut body = div()
-            .size_full()
+            .w_full()
+            .when(list_height == 0., |body| body.h_full())
             .flex()
             .flex_col()
             .gap(px(SPACE_SM))
@@ -1074,8 +1069,12 @@ impl Render for TreePane {
                 super::notice::empty("folder-tree", "", self.model["empty"].as_str().unwrap_or_default(), cx)
                     .id("empty-tree-state")
                     .flex_1()
-                    .min_h_0();
-            if let Some(buttons) = self.buttons(false, cx) {
+                    .min_h(px(if list_height > 0. {
+                        list_height + CONTROL_HEIGHT + SPACE_SM
+                    } else {
+                        0.
+                    }));
+            if let Some(buttons) = self.buttons(false, window, cx) {
                 state = state.child(buttons);
             }
             return body.child(state.context_menu(move |mut menu, _, cx| {
@@ -1113,8 +1112,8 @@ impl Render for TreePane {
         body = body.child(
             div()
                 .id(SharedString::from(format!("{}-tree", self.id)))
-                .flex_1()
-                .min_h_0()
+                .when(list_height > 0., |frame| frame.h(px(list_height)).flex_shrink_0())
+                .when(list_height == 0., |frame| frame.flex_1().min_h_0())
                 .relative()
                 .rounded(cx.theme().radius)
                 .border_1()
@@ -1144,7 +1143,7 @@ impl Render for TreePane {
                     )
                 }),
         );
-        if let Some(buttons) = self.buttons(true, cx) {
+        if let Some(buttons) = self.buttons(true, window, cx) {
             body = body.child(buttons);
         }
         body
@@ -1153,7 +1152,7 @@ impl Render for TreePane {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{ancestor_ids, compact_of, enabled, key_spec, Node, Options};
+    use super::{ancestor_ids, enabled, key_spec, Node};
     use serde_json::{json, Value};
 
     fn node(kind: &str) -> Node {
@@ -1164,36 +1163,6 @@ pub(crate) mod tests {
             detail: Value::Null,
             confirm: Value::Null,
         }
-    }
-
-    #[test]
-    fn compact_of_folds_grid_as_one_and_respects_compact_flag() {
-        let narrow = Options {
-            width: 300.,
-            ..Options::default()
-        };
-        // A 4-column grid at 300px folds every row together (69px per slot < 80px).
-        assert!(compact_of(narrow, 0, 4.));
-        assert!(compact_of(narrow, 1, 4.));
-        // A 2-column grid at 300px keeps labels on every row (146px per slot >= 80px).
-        assert!(!compact_of(narrow, 0, 2.));
-        assert!(!compact_of(narrow, 1, 2.));
-        // Explicit compact stays compact even when width is wide.
-        let forced = Options {
-            compact: true,
-            width: 800.,
-            ..Options::default()
-        };
-        assert!(compact_of(forced, 0, 2.));
-        assert!(compact_of(forced, 1, 2.));
-        // icons_first folds only the first row.
-        let first_only = Options {
-            icons_first: true,
-            width: 800.,
-            ..Options::default()
-        };
-        assert!(compact_of(first_only, 0, 2.));
-        assert!(!compact_of(first_only, 1, 2.));
     }
 
     #[test]

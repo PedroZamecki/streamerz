@@ -488,6 +488,20 @@ impl X11Connection {
                 &xkb::SelectEventsAux::new(),
             ),
         )?;
+        // A held key repeats as presses only, as on Wayland and Windows. Without this each repeat
+        // starts with a made-up release, and the recorder can't tell when the key is really let go.
+        get_reply(
+            || "Failed to ask for detectable auto repeat",
+            xcb_connection.xkb_per_client_flags(
+                xkb::ID::USE_CORE_KBD.into(),
+                xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT,
+                xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT,
+                xkb::BoolCtrl::default(),
+                xkb::BoolCtrl::default(),
+                xkb::BoolCtrl::default(),
+            ),
+        )
+        .log_err();
 
         let xkb_context = new_xkb_context()?;
         let xkb_device_id = xkbc::x11::get_core_keyboard_device_id(&xcb_connection);
@@ -1193,7 +1207,7 @@ impl X11Client {
                         return Some(());
                     }
 
-                    if let Some(mut compose_state) = state.compose_state.take() {
+                    if !streamerz_live::shortcut::recording() && let Some(mut compose_state) = state.compose_state.take() {
                         compose_state.feed(keysym);
                         match compose_state.status() {
                             xkbc::Status::Composed => {
@@ -3007,6 +3021,25 @@ mod tests {
         }
 
         panic!("test keymap should support a non-locked secondary layout");
+    }
+
+    #[test]
+    fn recorder_keeps_layout_modifiers_and_keypad_separate() {
+        let _record = streamerz_live::shortcut::record();
+        let stroke = |layout, name, flags| {
+            let map = test_keymap(layout);
+            let state = xkb_state_for_key_event(&xkbc::State::new(&map), flags);
+            keystroke_from_xkb(&state, modifiers_from_state(flags), map.key_by_name(name).unwrap())
+        };
+        let shift = xproto::KeyButMask::SHIFT;
+        let digit = stroke("us", "AE09", shift);
+        assert!(digit.modifiers.shift);
+        assert_eq!(digit.key, "xkb:9");
+        assert_eq!(stroke("us", "AB10", shift).key, "xkb:slash");
+        assert_eq!(stroke("de", "AD06", shift).key, "xkb:z");
+        assert_eq!(stroke("fr", "AE01", shift).key, "xkb:1");
+        assert_eq!(stroke("us", "KP1", shift).key, "xkb:KP_1");
+        assert_eq!(stroke("de", "AD01", xproto::KeyButMask::MOD5).key, "xkb:");
     }
 
     #[test]

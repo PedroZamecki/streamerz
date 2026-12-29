@@ -73,6 +73,9 @@ pub const ALL: &[Example] = &[
     set("theme-departures", &[]),
     set("theme-porthole", &[]),
     set("theme-curtain-call", &[]),
+    set("theme-liner-notes", &[]),
+    set("theme-mission-control", &[]),
+    set("theme-night-market", &[]),
     example("theme-matrix"),
     example("theme-afterglow"),
     example("theme-meadow"),
@@ -94,8 +97,14 @@ impl Example {
                 .filter(|(slug, ..)| *slug == self.slug)
                 .map(|(_, name, bytes)| (name.to_string(), bytes.to_vec())),
         );
-        let Some(more) = self.kit else { return files };
+        // The three standalone looks share the kit's platform artwork too.
+        if self.kit.is_none() && !self.slug.starts_with("theme-") {
+            return files;
+        }
         for (name, bytes) in TEXTS.group("kit") {
+            if self.kit.is_none() && name != "marks.css" {
+                continue;
+            }
             if name != "page.html" {
                 // A set may have its own instead: its camera stands where its scenes.json says.
                 let name = format!("files/{name}");
@@ -104,7 +113,7 @@ impl Example {
                 }
                 continue;
             }
-            for page in PAGES.iter().chain(more) {
+            for page in PAGES.iter().chain(self.kit.unwrap_or_default()) {
                 files.push((format!("files/{page}.html"), bytes.clone()));
                 files.push((format!("files/{page}-vertical.html"), bytes.clone()));
             }
@@ -120,6 +129,31 @@ pub(crate) fn prior_file_digest(id: &str, version: &str, file: &str) -> Option<&
         ("streamerz.example.chat", "2.2.0", "index.html") => Some("c7ec6f5eeccae5cfe5ae1098"),
         _ => None,
     }
+}
+
+/// The key of an example's `name` or `about` in `assets/locales`.
+fn text_key(slug: &str, part: &str) -> String {
+    format!("overlays.example.{slug}.{part}")
+}
+
+/// An example's name in the language in use. What it installs keeps the package's own name.
+pub fn shown_name(slug: &str) -> Option<&'static str> {
+    crate::i18n::lookup(&text_key(slug, "name"))
+}
+
+/// What an example shows, in the language in use.
+pub fn shown_about(slug: &str) -> Option<&'static str> {
+    crate::i18n::lookup(&text_key(slug, "about"))
+}
+
+/// A group's description as shown: an example's own, still as it came, is in the language in use.
+/// One the user rewrote, or anyone else's, stays as it is.
+pub fn description_shown<'a>(template_id: &str, description: &'a str) -> &'a str {
+    let Some(slug) = template_id.strip_prefix("streamerz.example.") else {
+        return description;
+    };
+    let as_it_came = crate::i18n::translations(&text_key(slug, "about")).any(|text| text == description);
+    shown_about(slug).filter(|_| as_it_came).unwrap_or(description)
 }
 
 /// An example as a template, ready to describe or install.
@@ -189,6 +223,49 @@ mod tests {
             assert_eq!(values["score_2_twitch_1"], 3);
             assert_eq!(values["name_2_twitch_1"], "Renamed");
         });
+    }
+
+    #[test]
+    fn every_example_is_named_and_described_in_every_language() {
+        let languages: Vec<_> = crate::i18n::all().map(|(code, _)| code).collect();
+        for example in ALL {
+            let p = package(example.slug).unwrap();
+            for (part, english) in [("name", &p.name), ("about", &p.meta.description)] {
+                let texts: Vec<_> = crate::i18n::translations(&text_key(example.slug, part)).collect();
+                assert_eq!(
+                    texts.len(),
+                    languages.len(),
+                    "{}: its {part} lacks a text",
+                    example.slug
+                );
+                assert_eq!(
+                    texts[0], english,
+                    "{}: en_US.json and template.json differ",
+                    example.slug
+                );
+                // A name may be the same in both (Matrix); a description left in English is a miss.
+                if part == "about" {
+                    assert!(
+                        texts[1..].iter().all(|text| text != english),
+                        "{}: not translated",
+                        example.slug
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_examples_description_is_translated_only_while_it_is_its_own() {
+        let p = package("clock").unwrap();
+        let (id, english) = (p.meta.template.id.as_str(), p.meta.description.as_str());
+        crate::i18n::set("pt_BR");
+        let shown = description_shown(id, english);
+        assert!(shown != english && shown == shown_about("clock").unwrap());
+        assert_eq!(description_shown(id, "Mine"), "Mine");
+        assert_eq!(description_shown("someone.else", english), english);
+        crate::i18n::set("en_US");
+        assert_eq!(description_shown(id, english), english);
     }
 
     #[test]

@@ -387,7 +387,9 @@ fn build_destinations(ctx: &StreamContext, overrides: &HashMap<(String, String),
             }
             let conn = inv.connection_id.clone();
             let key = (conn.clone(), o.id.clone());
-            let default_selected = o.required && o.controllable;
+            // Ignore is a preflight preference. A live destination still
+            // belongs in the end review unless explicitly excluded.
+            let default_selected = o.live() || (o.required && o.controllable);
             let selected = overrides.get(&key).copied().unwrap_or(default_selected);
 
             let mapping = if !o.required {
@@ -425,7 +427,7 @@ fn build_destinations(ctx: &StreamContext, overrides: &HashMap<(String, String),
             };
 
             let dest_status = match (o.reconnecting, o.active) {
-                (Some(true), _) => status("attention", "stream.state_paused", limitation.clone()),
+                (Some(true), _) => status("attention", "conns.reconnecting", limitation.clone()),
                 (_, Some(true)) => status("up", "stream.state_live", None),
                 (_, Some(false)) => status("standby", "studio.standby", limitation.clone()),
                 (_, None) => status("unset", "studio.unknown", limitation.clone()),
@@ -443,7 +445,7 @@ fn build_destinations(ctx: &StreamContext, overrides: &HashMap<(String, String),
                 "active": o.active,
                 "reconnecting": o.reconnecting,
                 "vertical": o.vertical,
-                "controllable": o.controllable,
+                "controllable": o.can_stop(),
                 "required": o.required,
                 "limitation": limitation,
                 "canvasId": canvas_id,
@@ -457,6 +459,30 @@ fn build_destinations(ctx: &StreamContext, overrides: &HashMap<(String, String),
         }
     }
     out
+}
+
+fn stop_selection(dests: &mut [Value]) {
+    for d in dests {
+        if d["active"] != true && d["reconnecting"] != true {
+            d["selected"] = false.into();
+        }
+    }
+}
+
+fn reviewed_destinations(ctx: &StreamContext, state: &EverywhereState) -> Vec<Value> {
+    let mut dests = build_destinations(ctx, &state.overrides);
+    if state.operation_id.is_some() {
+        for d in &mut dests {
+            d["selected"] = state
+                .frozen_outputs
+                .iter()
+                .any(|(conn, id)| d["connectionId"] == *conn && d["id"] == *id)
+                .into();
+        }
+    } else if state.review_id.is_some() && state.operation == "stop" {
+        stop_selection(&mut dests);
+    }
+    dests
 }
 
 /// Determine whether a review has gone stale because an OBS connection generation changed.
@@ -483,7 +509,7 @@ fn build_everywhere(ctx: &StreamContext, destinations: &[Value], prepared: Optio
 
     let any_active = destinations
         .iter()
-        .any(|d| d["selected"] == true && d["active"] == true)
+        .any(|d| d["selected"] == true && (d["active"] == true || d["reconnecting"] == true))
         || ctx.platforms.iter().any(|p| p.shown && p.live == Some(true));
     let any_unknown = destinations
         .iter()
@@ -662,7 +688,7 @@ fn build_everywhere(ctx: &StreamContext, destinations: &[Value], prepared: Optio
         }
 
         if selected {
-            if blocked {
+            if blocked && op != "stop" {
                 any_selected_blocked = true;
             } else if !steps.is_empty() || p.ready {
                 any_selected_ready = true;
@@ -687,6 +713,7 @@ fn build_everywhere(ctx: &StreamContext, destinations: &[Value], prepared: Optio
             "blocked" => status("down", "cutout.blocked", Some(copy("stream.everywhere_manual"))),
             "failed" => status("down", "studio.failed", None),
             "unconfirmed" => status("attention", "studio.unconfirmed", None),
+            "done" if op == "stop" => status("standby", "studio.standby", None),
             "done" | "active" => status("up", "stream.state_live", None),
             _ => status("up", "stream.state_ready", None),
         };
@@ -717,14 +744,18 @@ fn build_everywhere(ctx: &StreamContext, destinations: &[Value], prepared: Optio
         let conn = d["connectionId"].as_str().unwrap_or_default();
         let out_id = d["id"].as_str().unwrap_or_default();
         selected_outputs.push(json!({"connectionId": conn, "outputId": out_id}));
-        if d["controllable"] != true || d["active"].is_null() || d["reconnecting"] == true {
+        if op != "stop" && (d["controllable"] != true || d["active"].is_null() || d["reconnecting"] == true) {
             any_selected_blocked = true;
         } else {
             any_selected_ready = true;
         }
         let step_id = format!("encode:{conn}:{out_id}");
         let rec = state.step_results.get(&step_id);
-        let out_name = d["name"].as_str().unwrap_or("OBS");
+        let out_name = if d["source"] == "obs" {
+            tr("stream.obs_main_output")
+        } else {
+            d["name"].as_str().unwrap_or("OBS")
+        };
         let label = if op == "stop" {
             copy_f("stream.everywhere_encode_stop", &[("name", out_name)])
         } else {
@@ -773,10 +804,14 @@ fn build_everywhere(ctx: &StreamContext, destinations: &[Value], prepared: Optio
         None
     };
 
-    let cancel = if matches!(phase, "review" | "stale") {
+    let cancel = if state.review_id.is_some() && phase != "running" {
         Some(action_btn(
             "everywhere.cancel",
-            copy("dialogs.cancel"),
+            copy(if matches!(phase, "review" | "stale") {
+                "dialogs.cancel"
+            } else {
+                "dialogs.close"
+            }),
             "x",
             None,
             false,
@@ -1033,8 +1068,7 @@ pub(crate) fn compose(engine: &Rc<Engine>, sections: Vec<Value>, ctx: &StreamCon
         .flat_map(|(_, inv)| inv.canvases.iter().cloned())
         .collect();
     let mut studio_val = studio::view(engine, &extra_canvases);
-    let overrides = EVERYWHERE.with_borrow(|e| e.overrides.clone());
-    let destinations = build_destinations(ctx, &overrides);
+    let destinations = EVERYWHERE.with_borrow(|state| reviewed_destinations(ctx, state));
     let refs = section_refs(&sections);
     studio_val["summary"] = build_summary(ctx);
     studio_val["destinations"] = Value::Array(destinations.clone());
@@ -1156,6 +1190,20 @@ fn review_identities(
     Ok(identities)
 }
 
+/// Whether what was reviewed is still what will change. An output that stopped by itself since then
+/// must not hold back stopping the others; one that went live since then has to be reviewed.
+fn review_holds(ctx: &StreamContext, dests: &[Value], state: &EverywhereState) -> Result<bool, String> {
+    if state.operation != "stop" {
+        return Ok(review_identities(ctx, dests, &state.frozen_accounts)? == state.identities);
+    }
+    Ok(dests.iter().filter(|d| d["selected"] == true).all(|d| {
+        state
+            .frozen_outputs
+            .iter()
+            .any(|(conn, id)| d["connectionId"] == *conn && d["id"] == *id)
+    }))
+}
+
 async fn finish_operation(
     engine: &Rc<Engine>,
     state: &EverywhereState,
@@ -1175,13 +1223,20 @@ async fn finish_operation(
             let request = json!({"connectionId":conn,"op":if start {"start"} else {"stop"},"outputs":ids});
             let reply = if review_is_stale(state) {
                 Value::Null
+            } else if !start {
+                super::outputs::stop(engine, conn, Some(&ids)).await.unwrap_or_default()
             } else {
                 super::outputs::request(engine, &request).await.unwrap_or_default()
             };
             for id in ids {
                 let kind = reply["results"]
                     .as_array()
-                    .and_then(|rows| rows.iter().find(|r| r["id"] == id))
+                    .and_then(|rows| {
+                        // The horizontal and the vertical output can share a name: the one that failed counts.
+                        let mut same = rows.iter().filter(|r| r["id"] == id);
+                        let first = same.clone().next();
+                        same.find(|r| r["state"] == "error").or(first)
+                    })
                     .and_then(|r| r["state"].as_str());
                 let status = match kind {
                     Some("requested") => "unconfirmed",
@@ -1192,7 +1247,13 @@ async fn finish_operation(
                     format!("encode:{conn}:{id}"),
                     StepRecord {
                         state: status,
-                        reason: (status == "failed").then(|| copy("studio.failed")),
+                        reason: (status == "failed").then(|| {
+                            copy(if start {
+                                "studio.failed"
+                            } else {
+                                "stream.stop_unconfirmed"
+                            })
+                        }),
                         result: None,
                     },
                 );
@@ -1204,11 +1265,10 @@ async fn finish_operation(
     for (conn, id) in targets {
         if !review_is_stale(state)
             && inventories.iter().any(|(_, inv)| {
+                let mut same = inv.outputs.iter().filter(|o| o.id == *id).peekable();
                 inv.connection_id == *conn
-                    && inv
-                        .outputs
-                        .iter()
-                        .any(|o| o.id == *id && o.active == Some(start) && o.reconnecting != Some(true))
+                    && same.peek().is_some()
+                    && same.all(|o| o.active == Some(start) && o.reconnecting != Some(true))
             })
         {
             results.insert(
@@ -1322,8 +1382,10 @@ async fn run_everywhere(
                     }
                 }
             }
-            let dests = build_destinations(ctx, &overrides);
-            let any_active = dests.iter().any(|d| d["selected"] == true && d["active"] == true)
+            let mut dests = build_destinations(ctx, &overrides);
+            let any_active = dests
+                .iter()
+                .any(|d| d["selected"] == true && (d["active"] == true || d["reconnecting"] == true))
                 || ctx.platforms.iter().any(|p| p.shown && p.live == Some(true));
             let op = match val["operation"].as_str() {
                 Some("start") => "start",
@@ -1331,6 +1393,9 @@ async fn run_everywhere(
                 _ if any_active => "stop",
                 _ => "start",
             };
+            if op == "stop" {
+                stop_selection(&mut dests);
+            }
             let review_id = format!("r{}", &crate::engine::uuid()[..8]);
             let frozen_accounts: Vec<(String, String)> = match val["selected"].as_array() {
                 Some(arr) => arr
@@ -1421,7 +1486,7 @@ async fn run_everywhere(
                 crate::host::changed();
                 return Err(tr("studio.review_changed").into());
             }
-            let dests = build_destinations(ctx, &state.overrides);
+            let dests = reviewed_destinations(ctx, &state);
             // Check explicit selection if provided, else use frozen accounts.
             let selected_accounts: Vec<(String, String)> = match val["selected"].as_array() {
                 Some(arr) => arr
@@ -1434,12 +1499,12 @@ async fn run_everywhere(
                 || val["selected"]
                     .as_array()
                     .is_some_and(|a| a.len() != selected_accounts.len())
-                || review_identities(ctx, &dests, &selected_accounts)? != state.identities
+                || !review_holds(ctx, &dests, &state)?
             {
                 return Err(tr("studio.review_changed").into());
             }
             let (_, prep, _) = build_live_setup(ctx, &load_setup_store());
-            if build_everywhere(ctx, &dests, prep.as_ref())["confirm"]["enabled"] != true {
+            if state.operation != "stop" && build_everywhere(ctx, &dests, prep.as_ref())["confirm"]["enabled"] != true {
                 return Err(tr("stream.everywhere_blocked").into());
             }
             let op_id = format!("op{}", &crate::engine::uuid()[..8]);
@@ -1468,14 +1533,19 @@ async fn run_everywhere(
                 })
                 .cloned()
                 .collect();
-            if !check
-                && (targets.is_empty()
-                    || review_identities(ctx, &build_destinations(ctx, &state.overrides), &state.frozen_accounts)?
-                        != state.identities)
-            {
+            if !check && (targets.is_empty() || !review_holds(ctx, &reviewed_destinations(ctx, &state), &state)?) {
                 return Err(tr("studio.review_changed").into());
             }
-            EVERYWHERE.with_borrow_mut(|e| e.phase = "running");
+            EVERYWHERE.with_borrow_mut(|e| {
+                e.phase = "running";
+                if !check {
+                    // Being tried again, so not failed for now.
+                    for (conn, id) in &targets {
+                        e.step_results.remove(&format!("encode:{conn}:{id}"));
+                    }
+                }
+            });
+            crate::host::changed();
             finish_operation(
                 engine,
                 &state,
@@ -2057,6 +2127,66 @@ mod tests {
         let norm = normalize_everywhere_value(&ok_req).unwrap();
         assert_eq!(norm["reviewId"], "r1");
         assert_eq!(norm["selected"][0]["channelId"], "ch1");
+    }
+
+    #[test]
+    fn end_review_includes_ignored_and_reconnecting_but_respects_explicit_exclusions() {
+        reset_state();
+        let mut kick = sample_output("aitum-multistream", "one", "Kick", None, Some(true), Some(false), true);
+        kick.required = false;
+        let mut vertical = sample_output(
+            "aitum-multistream",
+            "two",
+            "Vertical",
+            None,
+            Some(false),
+            Some(true),
+            true,
+        );
+        vertical.reconnecting = Some(true);
+        let dormant = sample_output("aitum-multistream", "three", "Dormant", None, None, Some(true), true);
+        let ctx = StreamContext {
+            received: 1,
+            inventories: vec![(
+                "OBS".into(),
+                Inventory {
+                    connection_id: "c".into(),
+                    outputs: vec![kick, vertical, dormant],
+                    ..Default::default()
+                },
+            )],
+            ..Default::default()
+        };
+        let mut review = EverywhereState {
+            review_id: Some("review".into()),
+            operation: "stop",
+            phase: "review",
+            ..Default::default()
+        };
+        let dests = reviewed_destinations(&ctx, &review);
+        assert_eq!(dests[0]["selected"], true);
+        assert_eq!(dests[1]["selected"], true);
+        assert_eq!(dests[2]["selected"], false);
+        assert_eq!(dests[2]["status"]["label"]["key"], "studio.unknown");
+        EVERYWHERE.with_borrow_mut(|s| *s = review.clone());
+        assert_eq!(build_everywhere(&ctx, &dests, None)["confirm"]["enabled"], true);
+        // One that stopped by itself since the review doesn't hold back the others; a new one does.
+        let (one, two) = (dests[0]["id"].as_str().unwrap(), dests[1]["id"].as_str().unwrap());
+        review.frozen_outputs = vec![("c".into(), one.into()), ("c".into(), two.into())];
+        let mut later = ctx.clone();
+        later.inventories[0].1.outputs[0].active = Some(false);
+        assert_eq!(
+            review_holds(&later, &reviewed_destinations(&later, &review), &review),
+            Ok(true)
+        );
+        later.inventories[0].1.outputs[2].active = Some(true);
+        assert_eq!(
+            review_holds(&later, &reviewed_destinations(&later, &review), &review),
+            Ok(false)
+        );
+        review.overrides.insert(("c".into(), "one".into()), false);
+        assert_eq!(reviewed_destinations(&ctx, &review)[0]["selected"], false);
+        reset_state();
     }
 
     #[test]

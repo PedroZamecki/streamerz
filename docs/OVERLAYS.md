@@ -66,6 +66,11 @@ Of the examples, Subathon, Top gifters, Poll, Prize wheel and Buttons dock come 
 
 ## Work on a page
 
+OBS and the editor show the first drawing together with its settings, fonts, pictures and chat history.
+If your page draws after an asynchronous read, call `streamerz.waitFor(draw())` as it starts, where
+`draw` returns a promise. The page stays transparent until it is ready, for at most four seconds.
+`await streamerz.ready` waits for that moment. A page with no listeners still opens no connection.
+
 **Open folder** shows the overlay's files. Edit them with any editor: when a file is saved, the open
 pages of that overlay load again by themselves, in OBS and in a browser, so there is nothing to refresh.
 The folder is watched by the system only while one of its pages is open.
@@ -124,11 +129,14 @@ page. Each one is short and commented, made to be read:
 | Departures | A station hall: a split-flap board announces each alert, chat is printed on tickets, a train goes through while they wait | the same |
 | Porthole | Inside a submarine: a round camera, chat outside a second window, and whoever arrives is a contact on the sonar | the same |
 | Curtain Call | A theatre: the camera is the whole stage, chat is the front rows, and the curtain closes in for a sign with bulbs | the same |
+| Liner Notes | A listening session on vinyl. A record slips out of its printed sleeve, chat fills the liner notes and alerts arrive on tape. | the same |
+| Mission Control | A flight desk with a paper flight plan, a tracking screen, toggle switches and radio calls from chat. | the same |
+| Night Market | A ramen counter at dusk. Lanterns sway over the shop curtain, steam curls up from the soup and chat fills the order slips. | the same |
 | Matrix | Green code rain, a terminal countdown and a camera with rotating socials | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 | Afterglow | Shooting stars over a neon sunset, a striped sun and electric blue frames | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 | Meadow | A hillside cottage, drifting petals and cream paper name plates | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 
-Doodles, Naturalist, Arcana, Tiny Town, Front Page, Departures, Porthole and Curtain Call are **sets**: they share
+Doodles, Naturalist, Arcana, Tiny Town, Front Page, Departures, Porthole, Liner Notes, Mission Control, Night Market and Curtain Call are **sets**: they share
 `assets/examples/kit` (the countdown, names, alert queue, chat and scenes) and each brings only its drawing in
 `theme.js` and `theme.css`. A set may bring its own `scenes.json` too, to put the camera somewhere else, and a
 `sound(alert, {tone, noise})` that plays its alerts with a few notes in place of the kit's bell; the volume is the same
@@ -192,7 +200,7 @@ settings form draws each kind with its own control:
 
 | Kind | Holds | Drawn as |
 | --- | --- | --- |
-| `text` | text | a box |
+| `text` | text; `accept` is `ai.agents` or `ai.models` for one of the AIs connected | a box, or the list |
 | `lines` | text of several lines (a list, one item per line) | a tall box |
 | `integer`, `number` | a number | a box |
 | `slider` | a number from `min` to `max`, in steps of `step` | a slider, with its value |
@@ -322,9 +330,9 @@ Streamerz adds `window.streamerz` to the top of the page:
 | `streamerz.animate(el, animation, {out})` | Plays an `animation` setting on an element (backwards with `out: true`, to leave); resolves when it ends. Given the setting itself (`s.enter`), Play on the form plays it again. |
 | `streamerz.css(textStyle)` | A `textStyle` setting as CSS: `el.style.cssText += streamerz.css(s.title)`. |
 | `streamerz.countdown(id, fn)` | A countdown's `{running, remainingMs, deadlineMs, maxMs}` now and at every change. Count from `deadlineMs` in the page: no ticks are sent. |
-| `streamerz.chat(fn, {history, removed})` | Every chat message of every connected platform, the moment it arrives (also what you send from Streamerz), as the Chat page shows it: `{platform, user, userId, color, badges: [{label, url, art, icon}], text, parts: [{t}` or `{e, u, big}], time, msgId, avatar, reply, broadcaster, moderator, vip, subscriber, action, gif, picture, tag}`. The name's color is already readable and the emotes of every provider (the platform's, 7TV, BetterTTV, FrankerFaceZ) are already found. `history` gives the newest ones first; `removed` gets `{platform, msgId, userId}` when a moderator deletes a message or a user's messages, and with both ids empty when they clear the platform's chat. Needs `chat.read`. |
+| `streamerz.chat(fn, {history, removed})` | Every chat message of every connected platform, the moment it arrives (also what you send from Streamerz), as the Chat page shows it: `{platform, user, userId, color, badges: [{label, url, art, icon, text, back, edge, after}], text, parts: [{t}` or `{e, u, big, w}], time, msgId, avatar, reply, broadcaster, moderator, vip, subscriber, action, gif, picture, tag}`. The name's color is already readable and the emotes of every provider (the platform's, 7TV, BetterTTV, FrankerFaceZ) are already found. `history` gives the newest ones first; `removed` gets `{platform, msgId, userId}` when a moderator deletes a message or a user's messages, and with both ids empty when they clear the platform's chat. Needs `chat.read`. |
 | `streamerz.alerts(fn, {history})` | What happens in the channels, on every platform: a follow, a sub, a gift, a cheer, a Super Chat, a raid, a reward. A chat line with `{event` (what happened, in words)`, icon` (a Lucide name: `star`, `gift`, `swords`, `user-plus`, `gem`...)`, accent, cost, picture, text}`. One that happens now also has what a page counts with: `kind` (`follow`, `sub`, `resub`, `giftsub`, `giftbomb`, `cheer`, `raid`, `superchat`, `supersticker`, `member`, `gift`, `share`, `reward`, `powerup`, `streak`, `announcement`, `timeout`, `ban`), `trigger` (the trigger's name) and `args` (its arguments: `bits`, `viewers`, `gifts`, `coins`, `amount`...). A TikTok combo (`giftType` 1) comes once per tick as it grows, with `repeatEnd` true only on the last: count that one. Needs `alerts.read`. |
-| `streamerz.line(line, {platform, time, avatar, badges})` | A chat line or an alert as an element, drawn as the Chat page draws it, for the page's CSS to dress: `.sz-line` holding `.sz-reply`, `.sz-what` (an event), `.sz-head` (`.sz-platform`, `.sz-time`, `.sz-avatar`, `.sz-badge`, `.sz-name`), `.sz-text` (with `.sz-emote`) and `.sz-picture`. What a chatter typed is put in as text, never as HTML. |
+| `streamerz.line(line, {platform, time, avatar, badges})` | A chat line or an alert as an element, drawn as the Chat page draws it, for the page's CSS to dress: `.sz-line` holding `.sz-reply`, `.sz-what` (an event), `.sz-head` (`.sz-platform`, `.sz-time`, `.sz-avatar`, `.sz-badge` (`.sz-pill` too for a label with words, like TikTok's), `.sz-name`), `.sz-text` (with `.sz-emote`) and `.sz-picture`. What a chatter typed is put in as text, never as HTML. |
 | `streamerz.words(line)` | Only the message, as nodes, with its emotes as pictures. |
 | `streamerz.avatar(line)` | A Promise of the picture of who wrote a line or caused an event (`""` when there is none). YouTube and TikTok send it along; Twitch and Kick are asked once per person. |
 | `streamerz.song(fn)` | The song of the Spotify app on this computer, at every change (a new song, a pause, a seek): `{title, artist, album, cover, playing, durationMs, positionMs, at}`. It is the topic `song`. The player is watched only while a page listens, with no login and no timer. |

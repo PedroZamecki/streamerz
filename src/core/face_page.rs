@@ -352,8 +352,11 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             if editable {
                 menu.push(button(&format!("make:edit:{id}"), "btn.edit", "pencil"));
             }
-            menu.push(button(&format!("make:copy:{id}"), "face.make.copy", "copy"));
-            menu.push(button(&format!("make:ask:{id}"), "face.make.ask_change", "sparkles"));
+            // The files of one imported in OBS stay there.
+            if !id.starts_with("obs_") {
+                menu.push(button(&format!("make:copy:{id}"), "face.make.copy", "copy"));
+                menu.push(button(&format!("make:ask:{id}"), "face.make.ask_change", "sparkles"));
+            }
         }
         if id.starts_with("own:") {
             let mut share = button("share", "face.make.share", "share-2");
@@ -376,20 +379,33 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
     if !mine.is_empty() {
         out.push(json!({"title": tr("face.group.own"), "tiles": mine}));
     }
-    for group in GROUPS {
-        let tiles: Vec<Value> = LOOKS
+    let gallery = state(|s| s.gallery.clone());
+    let imported: Vec<Value> = gallery
+        .iter()
+        .filter(|look| look.id.starts_with("obs_"))
+        .map(|look| tile(look.id.clone(), look_name(&look.id), look.preview.clone(), false))
+        .collect();
+    if !imported.is_empty() {
+        out.push(json!({"title": tr("face.group.obs"), "tiles": imported}));
+    }
+    let gallery: Vec<_> = if gallery.is_empty() {
+        LOOKS.iter().map(|l| (l.id, l.group)).collect()
+    } else {
+        gallery
             .iter()
-            .filter(|look| look.group == *group)
-            .map(|look| {
-                tile(
-                    look.id.into(),
-                    look_name(look.id),
-                    format!("faces/{}.webp", look.id),
-                    false,
-                )
-            })
+            .filter(|look| !look.id.starts_with("obs_"))
+            .map(|look| (look.id.as_str(), look.group.as_str()))
+            .collect()
+    };
+    for group in GROUPS {
+        let tiles: Vec<Value> = gallery
+            .iter()
+            .filter(|(_, kind)| kind == group)
+            .map(|(id, _)| tile((*id).into(), look_name(id), format!("faces/{id}.webp"), false))
             .collect();
-        out.push(json!({"title": word("group", group), "tiles": tiles}));
+        if !tiles.is_empty() {
+            out.push(json!({"title": word("group", group), "tiles": tiles}));
+        }
     }
     if !settings.is_empty() {
         out.push(json!({"title": tr("face.camera"), "icon": "camera", "rows": settings}));
@@ -798,34 +814,18 @@ pub fn install(engine: &Rc<Engine>) {
 }
 
 async fn place() -> Result<bool, String> {
-    use crate::obs_setup::{module, restore::obs_processes};
+    use crate::obs_setup::module;
     let target = module::face_target()?;
-    let open = || !obs_processes().is_empty();
-    loop {
-        let waiting = open();
-        let (_, answer) = super::prompts::report_private(super::prompts::Report {
-            title: tr("face.title").into(),
-            text: tr(if waiting { "module.close" } else { "face.review" }).into(),
-            groups: if waiting {
-                vec![]
-            } else {
-                vec![json!({"title": tr("module.destination"),
-                    "rows": [{"label": target.display().to_string(), "health": "off"}]})]
-            },
-            yes: tr(if waiting {
-                "studio.check_again"
-            } else {
-                "addons.install"
-            })
-            .into(),
-            blocked: false,
-        });
-        if !answer.await.unwrap_or(false) {
-            return Ok(false);
-        }
-        if !waiting && !open() {
-            break;
-        }
+    let (_, answer) = super::prompts::report_private(super::prompts::Report {
+        title: tr("face.title").into(),
+        text: tr("face.review").into(),
+        groups: vec![json!({"title": tr("module.destination"),
+            "rows": [{"label": target.display().to_string(), "health": "off"}]})],
+        yes: tr("addons.install").into(),
+        blocked: false,
+    });
+    if !answer.await.unwrap_or(false) {
+        return Ok(false);
     }
     state(|state| state.install = face::Install::Installing);
     crate::host::changed();
@@ -835,7 +835,7 @@ async fn place() -> Result<bool, String> {
         return Err(tr("module.changed").into());
     }
     if plan.needed() {
-        plan.install(open)?;
+        plan.install()?;
     }
     Ok(true)
 }

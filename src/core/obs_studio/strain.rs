@@ -264,6 +264,8 @@ mod tests {
 
     #[test]
     fn a_struggling_obs_is_noticed_and_the_watch_ends_with_the_page() {
+        // A window closed by another test would end this watch.
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
             visible(true);
             let obs = Rc::new(crate::ports::fakes::FakeObs::default());

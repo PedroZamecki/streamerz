@@ -41,7 +41,7 @@ pub fn model(e: &Engine) -> Value {
             let silent=live.get(&s.id).filter(|_|web::plays(s)).and_then(|w|w.no_media);
             let state=silent.map_or(label(state).to_owned(),|package|trf("windows.no_sound",&[("state",label(state)),("package",package)]));
             json!({"id":s.id,"name":s.title(),"enabled":true,"previewWindow":s.enabled.then_some(&s.id),"cells":[s.title(),label(&s.content),state,
-            format!("{} x {}",s.width,s.height),if s.screen.is_empty(){tr("floating.auto")}else{&s.screen}],"can":{"reload":s.enabled && s.web()}})
+            format!("{} x {}",s.width,s.height),if s.screen.is_empty(){tr("floating.auto")}else{&s.screen}],"can":{"reload":s.enabled && s.web(),"look":!s.web(),"test":s.enabled && !s.web() && s.content!="text"}})
         })
         .collect();
     let mut actions = vec![
@@ -65,6 +65,10 @@ pub fn model(e: &Engine) -> Value {
         a["form"] = format!("floating:{id}:").into();
         actions.push(a);
     }
+    actions.push(button("look", "windows.look_here", "palette", true));
+    let mut test = button("test", "style.test", "message-square-plus", true);
+    test["form"] = "floating:test:".into();
+    actions.push(test);
     actions.push(button("toggle", "windows.toggle", "eye", true));
     actions.push(button("toggleLock", "windows.toggle_lock", "lock", true));
     actions.push(button("reload", "windows.reload", "refresh-cw", true));
@@ -95,7 +99,7 @@ pub fn model(e: &Engine) -> Value {
 pub fn act(e: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String> {
     let op = match action {
         "remove" => "delete",
-        "toggle" | "toggleLock" | "reload" | "center" | "lockAll" | "hideAll" | "centerAll" => action,
+        "look" | "toggle" | "toggleLock" | "reload" | "center" | "lockAll" | "hideAll" | "centerAll" => action,
         _ => return Err(tr("windows.operation").into()),
     };
     request(e, &json!({"op":op,"window":id}))?;
@@ -270,7 +274,10 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
     f.part(from, tr("windows.filters"));
 
     let from = f.fields.len();
-    let names = options::LOOKS.iter().map(|k| label(k).to_owned()).collect();
+    let names = options::LOOKS
+        .iter()
+        .map(|k| options::look_name(k).to_owned())
+        .collect();
     f.pick(
         "look",
         item,
@@ -289,6 +296,10 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
     f.slider("seconds", item, (1, 300, 1), "s", LINES);
     for key in ["fade", "newestFirst", "timestamps", "badges", "avatars"] {
         f.toggle(key, item, LINES);
+    }
+    f.toggle("links", item, CHAT_ONLY);
+    if let Some(field) = f.fields.get_mut(from) {
+        field["tip"] = tr("floating.in_place").into();
     }
     f.part(from, tr("floating.style"));
 
@@ -312,14 +323,17 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
     );
     f.slider("width", item, (160, 1600, 10), "px", ANY);
     f.slider("height", item, (80, 1600, 10), "px", ANY);
-    let keys = crate::hotkeys::keys();
-    let codes = std::iter::once(json!(0))
-        .chain(keys.iter().map(|k| json!(k.code)))
+    // The saved one may be a sign only this keyboard has. The order never depends on the layout.
+    let mut codes: Vec<i64> = std::iter::once(0)
+        .chain(crate::hotkeys::keys().iter().map(|k| k.code))
         .collect();
-    let names = std::iter::once(tr("floating.off").to_owned())
-        .chain(keys.iter().map(|k| k.name.clone()))
-        .collect();
-    f.pick("keyCode", item, codes, names, ANY);
+    if !codes.contains(&s.key_code) {
+        codes.push(s.key_code);
+    }
+    let names = codes.iter().map(|code| crate::hotkeys::label(*code, 0)).collect();
+    let codes = codes.into_iter().map(Value::from).collect();
+    f.pick("keyCode", item, codes, names, ANY)["widget"]["shortcut"] =
+        crate::hotkeys::shortcut::lock(s.key_code, s.modifier_mask, &options::MASKS);
     let code = if s.key_code == 0 { 120 } else { s.key_code };
     let masks = options::MASKS.iter().map(|m| json!(m)).collect();
     // Without a key it says the modifiers alone.
@@ -332,7 +346,7 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
             }
         })
         .into();
-    f.pick("modifierMask", item, masks, names, ANY);
+    f.pick("modifierMask", item, masks, names, ANY)["hidden"] = true.into();
     f.part(from, tr("floating.place"));
 
     let from = f.fields.len();
@@ -358,6 +372,90 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
     f.fields
 }
 
+/// A message to try the window with. Left as it is, a different one goes each time.
+fn trial_form(s: &Settings) -> Vec<Value> {
+    let mut f = Form { fields: vec![] };
+    let named = |key: String| crate::i18n::lookup(&key).unwrap_or_default().to_owned();
+    let mut add = |key: &str, value: Value, widget: Value| {
+        let label = crate::i18n::lookup(&format!("trial.{key}")).unwrap_or_default();
+        let field = f.add(key, label, value, widget, ANY);
+        if key == "text" {
+            field["placeholder"] = tr("trial.empty").into();
+        }
+    };
+    let mut kinds = trial::kinds();
+    let mut names = kinds
+        .iter()
+        .map(|id| named(format!("windows.kind.{id}")))
+        .collect::<Vec<_>>();
+    names[0] = tr("trial.message").into();
+    if s.content == "events" {
+        kinds.remove(0);
+        names.remove(0);
+    }
+    let platforms = crate::engine::PLATFORMS.map(|id| crate::engine::platform_name(id).to_owned());
+    add("text", "".into(), json!({"kind": "multi"}));
+    add("user", "".into(), json!({"kind": "text"}));
+    add("platform", 0.into(), json!({"kind": "pick", "options": platforms}));
+    add("kind", 0.into(), json!({"kind": "pick", "options": names}));
+    add(
+        "role",
+        0.into(),
+        json!({"kind": "pick", "options": trial::ROLES.map(|id| named(format!("trial.role.{id}")))}),
+    );
+    add("count", "1".into(), json!({"kind": "text"}));
+    f.fields[2]["values"] = json!(crate::engine::PLATFORMS);
+    f.fields[3]["values"] = json!(kinds);
+    f.fields[4]["values"] = json!(trial::ROLES);
+    f.fields
+}
+/// The form's changes, or nothing said: a different one each time.
+fn trial_send(e: &Rc<Engine>, s: &Settings, req: &Value) -> Result<Value, String> {
+    let fields = trial_form(s);
+    let mut said = json!({});
+    let mut count = 1;
+    let bad = || tr("forms.invalid_field").to_owned();
+    for change in req["changes"].as_array().into_iter().flatten() {
+        let at = change["field"].as_u64().ok_or_else(bad)? as usize;
+        let field = fields.get(at).ok_or_else(bad)?;
+        let (key, value) = (field["key"].as_str().ok_or_else(bad)?, &change["value"]);
+        if key == "count" {
+            let typed = crate::vars::text(value);
+            count = typed
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=trial::MOST).contains(n))
+                .ok_or_else(|| problem("count", &range(1, trial::MOST as u32)))?;
+        } else if let Some(values) = field["values"].as_array() {
+            let picked = values.get(value.as_u64().ok_or_else(bad)? as usize).ok_or_else(bad)?;
+            if picked != &values[0] || key == "platform" {
+                said[key] = picked.clone();
+            }
+        } else if value.as_str().is_some_and(|text| !text.trim().is_empty()) {
+            said[key] = value.clone();
+        }
+    }
+    let mut ask = json!({"op": "test", "window": s.id, "count": count, "every": if count > 1 { 700 } else { 0 }});
+    if said.as_object().is_some_and(|said| !said.is_empty()) {
+        if s.content == "events" && said["kind"].is_null() {
+            said["kind"] = trial::kinds()[1].into();
+        }
+        ask["lines"] = json!([said]);
+    }
+    let told = request(e, &ask)?;
+    // One that a filter keeps out shows nothing: which one it is says why.
+    if told["shown"] == 0 {
+        let by = told["lines"][0]["hiddenBy"].as_str().unwrap_or_default();
+        let name = match called(by) {
+            "" => crate::engine::platform_name(by),
+            name => name,
+        };
+        return Err(trf("trial.hidden", &[("setting", name)]));
+    }
+    Ok(json!({"accepted": true}))
+}
+
 pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let kind = req["kind"].as_str().unwrap_or_default();
     let (op, id) = kind
@@ -373,6 +471,18 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     } else {
         selected(e, id)?
     };
+    if op == "test" {
+        if req["request"] == "StreamerzEntityForm" {
+            return Ok(
+                json!({"kind": kind, "title": tr("trial.title"), "hint": tr("trial.about"), "okLabel": tr("trial.send"),
+                "json": false, "focusField": 0, "fields": trial_form(&s)}),
+            );
+        }
+        if req["request"] == "StreamerzEntityDraft" {
+            return Ok(json!({"item": {}, "json": "{}"}));
+        }
+        return trial_send(e, &s, req);
+    }
     if op == "duplicate" {
         s.name.clear();
         s.key_code = 0;
@@ -416,7 +526,9 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
                 .ok_or_else(bad)?;
             let key = f["key"].as_str().ok_or_else(bad)?;
             let v = &change["value"];
-            patch[key] = if let Some(values) = f["values"].as_array() {
+            patch[key] = if let Some(code) = v.get("code") {
+                code.clone()
+            } else if let Some(values) = f["values"].as_array() {
                 values
                     .get(v.as_u64().ok_or_else(bad)? as usize)
                     .ok_or_else(bad)?
@@ -469,6 +581,38 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use crate::engine::tests::{engine, run};
+    /// The recorder answers with the key's code, so a list that changed with the layout can't save another key.
+    #[test]
+    fn the_form_saves_the_key_and_not_its_place() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            let fields = |kind: &str| {
+                let form = entity(&e, &json!({"request":"StreamerzEntityForm","kind":kind})).unwrap();
+                form["fields"].as_array().unwrap().clone()
+            };
+            let place = |kind: &str| fields(kind).iter().position(|f| f["key"] == "keyCode").unwrap();
+            let at = place("floating:new");
+            // A cedilla: a key of this layout alone.
+            let save = json!({"request":"StreamerzEditEntity","kind":"floating:new","changes":[
+                {"field":0,"value":"Lock"},{"field":at,"value":{"code":4327}}]});
+            let id = entity(&e, &save).unwrap()["saved"].as_str().unwrap().to_owned();
+            assert_eq!(selected(&e, &id).unwrap().key_code, 4327);
+            // It is still there when the form is opened and saved again untouched.
+            let kind = format!("floating:configure:{id}");
+            let at = place(&kind);
+            let field = fields(&kind)[at].clone();
+            assert_eq!(field["widget"]["shortcut"]["code"], 4327);
+            let same =
+                json!({"request":"StreamerzEditEntity","kind":kind,"changes":[{"field":at,"value":field["value"]}]});
+            entity(&e, &same).unwrap();
+            assert_eq!(selected(&e, &id).unwrap().key_code, 4327);
+            let bad = json!({"request":"StreamerzEditEntity","kind":kind,"changes":[{"field":at,"value":{"code":1}}]});
+            assert!(entity(&e, &bad).is_err());
+            act(&e, "remove", &id).unwrap();
+        });
+    }
+
     #[test]
     fn the_form_and_the_list_address_the_same_window() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -513,6 +657,61 @@ mod tests {
     }
 
     #[test]
+    fn a_test_message_is_sent_from_the_list_and_a_filter_that_hides_it_is_named() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            let id = request(&e, &json!({"op":"new","name":"Try","settings":{"kick":false}})).unwrap()["settings"]
+                ["id"]
+                .clone();
+            let kind = format!("floating:test:{}", id.as_str().unwrap());
+            assert_eq!(model(&e)["rows"][0]["can"]["test"], true);
+            let form = entity(&e, &json!({"request":"StreamerzEntityForm","kind":kind})).unwrap();
+            assert!(
+                form["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|field| field["label"] != ""),
+                "{form}"
+            );
+            let send = |changes: Value| {
+                entity(
+                    &e,
+                    &json!({"request":"StreamerzEditEntity","kind":kind,"changes":changes}),
+                )
+            };
+            // Its window isn't there in a test: it says so, as when it is hidden.
+            assert_eq!(send(json!([])).unwrap_err(), tr("trial.off"));
+            let (ask, mut asked) = mpsc::channel(8);
+            let live = Live {
+                listener: 0,
+                _task: crate::emote_events::Abort(tokio::task::spawn_local(async {})),
+                settings: watch::channel(selected(&e, "Try").unwrap()).0,
+                ask,
+                info: Value::Null,
+                no_media: None,
+            };
+            e.floating.borrow_mut().insert(id.as_str().unwrap().into(), live);
+            let mut last = || match asked.try_recv() {
+                Ok(Ask::Try(mut lines)) => lines.pop(),
+                _ => None,
+            };
+            send(json!([])).unwrap();
+            assert!(last().is_some());
+            send(json!([{"field":0,"value":"Is it on?"},{"field":1,"value":"Kim"},{"field":4,"value":3}])).unwrap();
+            let line = last().unwrap();
+            assert_eq!(
+                (&line["text"], &line["user"], &line["moderator"]),
+                (&json!("Is it on?"), &json!("Kim"), &json!(true))
+            );
+            let error = send(json!([{"field":2,"value":2}])).unwrap_err();
+            assert!(error.contains("Kick"), "{error}");
+            assert!(send(json!([{"field":5,"value":"0"}])).is_err());
+        });
+    }
+
+    #[test]
     fn a_page_that_did_not_open_is_not_said_to_be_starting() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         run(async {
@@ -528,7 +727,7 @@ mod tests {
                 listener: 0,
                 _task: crate::emote_events::Abort(tokio::task::spawn_local(async {})),
                 settings: watch::channel(window).0,
-                shot: mpsc::channel(1).0,
+                ask: mpsc::channel(1).0,
                 info: Value::Null,
                 no_media: None,
             };

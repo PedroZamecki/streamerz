@@ -5,6 +5,7 @@ mod stream;
 use super::{
     form::Form,
     rows::{KeyMenu, Rows},
+    shortcut::{Changed, Shortcut},
 };
 use crate::send;
 use crate::theme::{
@@ -54,6 +55,7 @@ pub struct Sections {
     domain: String,
     /// Where responses to this page's requests come back, as an id prefix.
     route: String,
+    shortcut: Option<(Entity<Shortcut>, Subscription)>,
     selects: HashMap<String, Entity<SelectState<Vec<String>>>>,
     inputs: HashMap<String, Entity<InputState>>,
     /// Last value sent to or confirmed by the core for each text setting.
@@ -103,6 +105,7 @@ impl Sections {
             domain: model["domain"].as_str().unwrap_or_default().to_owned(),
             model: std::rc::Rc::new(Value::Null),
             route,
+            shortcut: None,
             selects: HashMap::new(),
             inputs: HashMap::new(),
             sent_text: HashMap::new(),
@@ -184,11 +187,27 @@ impl Sections {
     }
 
     pub fn update_model(&mut self, model: Value, window: &mut Window, cx: &mut Context<Self>) {
+        let mut shortcut = None;
         for section in model["sections"].as_array().into_iter().flatten() {
             for row in section["rows"].as_array().into_iter().flatten() {
                 let key = row["key"].as_str().unwrap_or_default().to_owned();
                 let control = &row["control"];
                 match control["type"].as_str() {
+                    Some("shortcut") => {
+                        let spec = &control["shortcut"];
+                        if let Some((field, sub)) = self.shortcut.take() {
+                            if control_of(&self.model, &key) != Some(control) {
+                                field.update(cx, |field, cx| field.show(spec, cx));
+                            }
+                            shortcut = Some((field, sub));
+                        } else {
+                            let field = cx.new(|cx| Shortcut::new(spec, cx));
+                            let sub = cx.subscribe(&field, move |this, field, _: &Changed, cx| {
+                                this.set(&key, field.read(cx).setting());
+                            });
+                            shortcut = Some((field, sub));
+                        }
+                    }
                     Some("select") => {
                         let options: Vec<String> = control["options"]
                             .as_array()
@@ -206,7 +225,8 @@ impl Sections {
                             Some(select) => {
                                 // The items follow the model (a new language renames them); `self.model`
                                 // still holds the ones the box shows.
-                                let renamed = options_of(&self.model, &key) != Some(&control["options"]);
+                                let renamed =
+                                    control_of(&self.model, &key).map(|c| &c["options"]) != Some(&control["options"]);
                                 if renamed || select.read(cx).selected_index(cx) != selected {
                                     select.update(cx, |select, cx| {
                                         if renamed {
@@ -279,6 +299,7 @@ impl Sections {
                 }
             }
         }
+        self.shortcut = shortcut;
         let endpoints = |v: &Value| {
             v["sections"]
                 .as_array()
@@ -692,12 +713,14 @@ impl Sections {
                     .flex()
                     .items_center()
                     .min_w_0()
+                    // A long reason takes lines of its own under the title instead of leaving the card.
+                    .max_w_full()
                     .gap(px(SPACE_XS))
                     .text_color(color)
                     .text_size(px(FONT_CAPTION))
                     .line_height(px(LINE_CAPTION))
-                    .child(Icon::empty().path(format!("icons/{icon}.svg")).small())
-                    .child(text)
+                    .child(Icon::empty().path(format!("icons/{icon}.svg")).small().flex_shrink_0())
+                    .child(div().min_w_0().child(text))
                     .tooltip(super::tip::tip(tip, true)),
             );
         }
@@ -971,6 +994,11 @@ impl Sections {
             line
         };
         match control["type"].as_str() {
+            Some("shortcut") => div()
+                .w(px(300.))
+                .max_w_full()
+                .children(self.shortcut.as_ref().map(|(field, _)| field.clone()))
+                .into_any_element(),
             Some("switch") => {
                 let key = key.to_owned();
                 let mut line = div()
@@ -984,6 +1012,7 @@ impl Sections {
                     });
                 line = line.child(
                     Switch::new(SharedString::from(format!("switch-{key}")))
+                        .disabled(control["enabled"] == false)
                         .accessibility_label(row["label"].as_str().unwrap_or_default().to_owned())
                         .checked(control["value"] == true)
                         .on_click(cx.listener({
@@ -1036,14 +1065,14 @@ impl Sections {
     }
 }
 
-/// The options the select of row `key` has in `model`.
-fn options_of<'a>(model: &'a Value, key: &str) -> Option<&'a Value> {
+/// The control of row `key` in `model`.
+fn control_of<'a>(model: &'a Value, key: &str) -> Option<&'a Value> {
     model["sections"]
         .as_array()?
         .iter()
         .flat_map(|section| section["rows"].as_array().into_iter().flatten())
         .find(|row| row["key"] == key)
-        .map(|row| &row["control"]["options"])
+        .map(|row| &row["control"])
 }
 
 /// A card's frame: rounded, bordered, a shade apart from the page.
@@ -1062,20 +1091,24 @@ fn card_frame(index: usize, content: Div, cx: &App) -> Stateful<Div> {
         .child(content)
 }
 
-/// A small rounded tag: a category, a stream tag.
-fn chip(id: ElementId, icon: Option<&str>, text: String, cx: &App) -> Div {
+/// A small rounded tag: a category, a stream tag. Longer than its card, it wraps: it is never cut.
+fn chip(id: ElementId, icon: Option<&str>, text: String, cx: &App) -> impl IntoElement {
     div()
+        .id(id)
+        .test_support()
+        .aria_label(text.clone())
         .flex()
         .items_center()
         .gap(px(SPACE_XS))
-        .h(px(LINE_CAPTION + SPACE_SM))
+        .min_h(px(LINE_CAPTION + SPACE_SM))
+        .min_w_0()
+        .max_w_full()
         .px(px(SPACE_SM))
         .rounded(px((LINE_CAPTION + SPACE_SM) / 2.))
         .bg(cx.theme().muted)
         .text_size(px(FONT_CAPTION))
         .line_height(px(LINE_CAPTION))
         .text_color(cx.theme().foreground)
-        .max_w(px(260.))
         .when_some(icon, |chip, icon| {
             chip.child(
                 Icon::empty()
@@ -1085,19 +1118,7 @@ fn chip(id: ElementId, icon: Option<&str>, text: String, cx: &App) -> Div {
                     .flex_shrink_0(),
             )
         })
-        .child({
-            let tip = text.clone();
-            div()
-                .id(id)
-                .min_w_0()
-                .truncate()
-                .child(text)
-                .when(!tip.is_empty(), |el| {
-                    el.tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                    })
-                })
-        })
+        .child(div().min_w_0().child(text))
 }
 
 impl Sections {
@@ -1937,6 +1958,8 @@ impl Render for Sections {
                 } else if !label.is_empty() {
                     text = text.child(
                         div()
+                            .id(SharedString::from(format!("label-{key}")))
+                            .test_support()
                             .when(logo, |label| {
                                 label
                                     .font_weight(FontWeight::BOLD)
@@ -2004,6 +2027,12 @@ impl Render for Sections {
                 if beside && has_text && !roomy {
                     line = line.flex_wrap();
                     text = text.min_w(px(200.));
+                }
+                // A shortcut grows under its button (guidance, the manual list): the label stays beside
+                // that button, its short words giving up room before it would go under them.
+                if row["control"]["type"] == "shortcut" && !stacked {
+                    line = line.items_start();
+                    text = text.min_w(px(120.)).min_h(px(CONTROL_HEIGHT)).justify_center();
                 }
                 line = line.child(text);
                 if beside {
@@ -2344,6 +2373,34 @@ mod tests {
             .unwrap();
         }
 
+        /// A tag longer than its card wraps inside it: none of its words are cut off.
+        #[gpui_kit::test]
+        fn a_long_chip_wraps_inside_its_card(cx: &mut TestAppContext) {
+            let (window, host) = cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| DialogHost(None)))
+                    .expect("open test window")
+            });
+            let long = "a very long stream category ".repeat(12).trim().to_owned();
+            cx.update_window(window, |_, window, cx| {
+                let model = json!({"domain": "stream", "sections": [{"card": true, "title": "Twitch",
+                    "chips": [{"text": "short"}, {"icon": "layers", "text": long}]}]});
+                let sections = cx.new(|cx| Sections::new(model, "stream".into(), window, cx));
+                host.update(cx, |host, cx| {
+                    host.0 = Some(sections);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let card = window.find(("card", 0_usize)).bounds();
+                let short = window.find_by_label("short").bounds();
+                let chip = window.find_by_label(&long).bounds();
+                assert!(chip.right() <= card.right(), "{chip:?} leaves {card:?}");
+                assert!(chip.size.height > short.size.height, "{chip:?} stays on one line");
+            })
+            .unwrap();
+        }
+
         struct DialogHost(Option<Entity<Sections>>);
         impl Render for DialogHost {
             fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
@@ -2455,6 +2512,55 @@ mod tests {
                 assert!(window.try_find_by_label(no_matches).is_none());
             })
             .unwrap();
+        }
+
+        /// With its list open the shortcut is three lines tall: the label stays beside the button.
+        #[gpui_kit::test]
+        fn a_shortcut_label_lines_up_with_its_button(cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+            });
+            let model = json!({"domain": "floating_chat", "sections": [{"title": "Window", "rows": [{
+                "key": "keyCode", "label": "Lock shortcut", "control": {"type": "shortcut", "shortcut":
+                    {"keys": [{"name": "K", "native": "xkb:k", "code": 75}], "code": 75, "mask": 2}}}]}]});
+            // A dialog on a wide window, and on the narrowest.
+            for width in [520., 470.] {
+                let model = model.clone();
+                let (window, host) = cx.update(|cx| {
+                    let bounds = Bounds {
+                        origin: gpui_kit::Point::default(),
+                        size: size(px(width), px(400.)),
+                    };
+                    gpui_kit::open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            ..Default::default()
+                        },
+                        cx,
+                        |_, cx| cx.new(|_| SectionsHost(None)),
+                    )
+                    .expect("open test window")
+                });
+                cx.update_window(window, |_, window, cx| {
+                    let sections = cx.new(|cx| Sections::new(model, "floating_chat".into(), window, cx));
+                    host.update(cx, |host, cx| {
+                        host.0 = Some(sections);
+                        cx.notify();
+                    });
+                })
+                .unwrap();
+                cx.run_until_parked();
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.click("pick-shortcut", cx);
+                    window.render_frame(cx);
+                    let label = window.find("label-keyCode").bounds().center().y;
+                    let button = window.find("record-shortcut").bounds().center().y;
+                    assert!((label - button).abs() < px(2.), "{width}: {label} and {button}");
+                })
+                .unwrap();
+            }
         }
 
         #[gpui_kit::test]

@@ -516,6 +516,7 @@ impl Frontend {
         let mut assistant = engine.config().ai_assistant.enabled;
         let mut status = super::ai_assistant::status(&engine);
         let result = async {
+            let mut recording = None;
             send_frame(&mut self.input, &ready, "sending UI handshake").await?;
             let mut pending = std::collections::HashMap::<u64, tokio::sync::oneshot::Sender<String>>::new();
             let mut serial = 0u64;
@@ -533,6 +534,14 @@ impl Frontend {
                             return Err(io::Error::new(io::ErrorKind::InvalidData, "frontend request has no name"));
                         }
                         if handle_diag_request(&request, &mut crash_info) {
+                            continue;
+                        }
+                        if request["request"] == "FrontendShortcutCapture" {
+                            if request["active"] == true {
+                                recording.get_or_insert_with(|| crate::hotkeys::Recording::start(&engine));
+                            } else {
+                                recording = None;
+                            }
                             continue;
                         }
                         if request["request"] == "FrontendFloatingPreview" {

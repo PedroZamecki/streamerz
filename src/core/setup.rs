@@ -289,7 +289,7 @@ fn extras(engine: &Rc<Engine>) -> Vec<Value> {
         obs["form"] = format!("overlay:example_obs:{slug}").into();
         buttons.push(obs);
         out.push(json!({"id": format!("overlay:{slug}"), "group": "overlays",
-            "title": about["name"], "icon": "layers",
+            "title": crate::examples::shown_name(slug).map_or_else(|| about["name"].clone(), Value::from), "icon": "layers",
             "state": if added { state("up", tr("overlays.examples.added")) } else { state("unset", tr("setup.overlay.not_added")) },
             "buttons": buttons}));
     }

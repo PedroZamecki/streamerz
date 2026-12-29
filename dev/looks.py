@@ -36,7 +36,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary", nargs="?", type=Path, default=ROOT / "target/fast/Streamerz")
     parser.add_argument("--out", type=Path, default=ROOT / "target/looks")
-    parser.add_argument("--looks", default="curtain-call,front-page,porthole,departures")
+    parser.add_argument("--looks", default="curtain-call,night-market,mission-control,liner-notes,front-page,porthole,departures")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)

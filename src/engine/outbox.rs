@@ -72,6 +72,7 @@ impl Engine {
             !std::mem::replace(&mut st.tiktok_sending, true)
         };
         crate::tiktok_bridge::push_desktop_state(self);
+        crate::tiktok_bridge::recover(self, true);
         if !start {
             return;
         }
@@ -146,6 +147,7 @@ impl Engine {
                 if late {
                     return Err(Failed::NotSent(self.tiktok_late(&why)));
                 }
+                crate::tiktok_bridge::recover(self, true);
                 if !*told && waiting.elapsed() >= QUIET {
                     *told = true;
                     self.chat_note("tiktok", tr("chat.tiktok_waiting").to_string());

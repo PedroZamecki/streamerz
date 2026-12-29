@@ -784,7 +784,7 @@ async fn window_read<T>(read: impl std::future::Future<Output = T>) -> Option<T>
     }
 }
 
-pub(super) fn active() -> bool {
+pub(crate) fn active() -> bool {
     ACTIVE.get() == Some(crate::host::windows_closed())
 }
 

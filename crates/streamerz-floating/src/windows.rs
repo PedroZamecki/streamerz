@@ -248,8 +248,10 @@ fn cursor(chat: &Chat, at: (i32, i32)) -> *const u16 {
         .as_ref()
         .map_or_else(|| chat.hold(at.0, at.1), |drag| drag.hold)
     {
-        Hold::Button(_) => IDC_HAND,
-        Hold::Move => IDC_SIZEALL,
+        Hold::Button(_) | Hold::Tool(false) => IDC_HAND,
+        Hold::Tool(true) | Hold::Split(..) => IDC_SIZEWE,
+        Hold::Move(true) if chat.drag.is_none() => IDC_HAND,
+        Hold::Move(_) => IDC_SIZEALL,
         Hold::Pull(0, _) => IDC_SIZENS,
         Hold::Pull(_, 0) => IDC_SIZEWE,
         Hold::Pull(a, b) if a == b => IDC_SIZENWSE,
@@ -315,6 +317,7 @@ pub(crate) fn run(mut chat: Chat) -> Result {
             had: None,
             placed: None,
         };
+        let mut turned = 0;
         let mut monitors: Vec<Monitor> = Vec::new();
         let mut on: Option<(i32, i32, i32, i32, i32)> = None;
         loop {
@@ -410,7 +413,23 @@ pub(crate) fn run(mut chat: Chat) -> Result {
                         window.top();
                     }
                 }
-                MOUSE_LEAVE => chat.hover(None),
+                MOUSE_LEAVE => chat.left(),
+                WM_MOUSEWHEEL => {
+                    // Where it is on the desktop, unlike the others say it.
+                    let mut at = POINT {
+                        x: i32::from(msg.lParam as i16),
+                        y: i32::from((msg.lParam >> 16) as i16),
+                    };
+                    ScreenToClient(hwnd, &mut at);
+                    // 120 is a step. A fine wheel says less at a time.
+                    turned -= i32::from((msg.wParam >> 16) as i16);
+                    let steps = turned / 120;
+                    turned -= steps * 120;
+                    let point = |n: i32| (n as f32 / chat.scale) as i32;
+                    if steps != 0 {
+                        chat.wheel((point(at.x), point(at.y)), steps);
+                    }
+                }
                 WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => {
                     let press = match msg.message {
                         WM_LBUTTONDOWN => {

@@ -165,10 +165,12 @@ function harness({ settings = {}, ids = [], speak, say, actions, run, set, previ
   }
 
   class MockImage {
+    addEventListener() {}
     constructor() { this.tagName = "IMG"; this.className = ""; this.style = {}; this.classList = makeEl("img").classList; }
   }
 
   const streamerz = {
+    waitFor: work => work,
     settings: structuredClone(settings),
     group: "Demo",
     testing: false,

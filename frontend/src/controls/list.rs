@@ -2,6 +2,7 @@
 use super::{
     card::Card,
     form::Form,
+    grid::Cell,
     page::{foldable, label_width},
     rows::{Action, Rows},
     sections::Sections,
@@ -1153,6 +1154,7 @@ impl List {
                     });
                     return false;
                 }
+                then_form(&value, &self.route);
                 true
             }
             "act" => {
@@ -1174,6 +1176,12 @@ impl List {
             "toggle" | "delete" | "connection" => true,
             _ => false,
         }
+    }
+}
+/// What was saved has more to set (a template with settings): its form comes next.
+pub(super) fn then_form(value: &Value, route: &str) {
+    if let Some(kind) = value["thenForm"].as_str() {
+        send(json!({"request": "StreamerzEntityForm", "kind": kind, "itemId": "", "id": format!("{route}:form")}));
     }
 }
 impl List {
@@ -1459,48 +1467,32 @@ impl List {
             }
             return (!visible.is_empty()).then_some(buttons.child(line));
         }
-        // Buttons fold to their icons when a label no longer fits (docs/UI.md): all of them together.
-        let room = self.available_width(window, cx);
-        let fold = actions.chunks(per_row).any(|chunk| {
-            let wanted: f32 = chunk.iter().map(|action| label_width(&action.label(&self.model))).sum();
-            wanted + 8. * chunk.len() as f32 > room
-        });
-        // Folded to icons, they all fit on one line.
-        let per_row = if fold { actions.len().max(1) } else { per_row };
-        for chunk in actions.chunks(per_row) {
-            let mut line = div().flex().gap(px(SPACE_SM)).w_full();
-            for action in chunk.iter().copied() {
+        let cells: Vec<Cell> = actions
+            .iter()
+            .copied()
+            .map(|action| {
                 let id = match action {
                     Action::Custom(index) => SharedString::from(format!("custom-{index}")),
                     _ => SharedString::from(action.id(&self.model)),
                 };
-                // Each button in a cell of its own: every cell of every row is as wide as the others.
-                line = line.child(
-                    div().flex_1().min_w_0().child(
-                        Button::new(id)
-                            .small()
-                            .h(px(CONTROL_HEIGHT))
-                            .w_full()
-                            .when(!fold, |button| button.label(action.label(&self.model)))
-                            .when_some(
-                                action
-                                    .tip(&self.model)
-                                    .or_else(|| fold.then(|| action.label(&self.model))),
-                                |button, tip| button.tooltip(tip),
-                            )
-                            .accessibility_label(action.label(&self.model))
-                            .icon(action.icon(&self.model))
-                            .disabled(!action.enabled(&self.model, selected))
-                            .on_click(cx.listener(move |list, _, window, cx| list.action(action, None, window, cx))),
-                    ),
-                );
-            }
-            // A short last row keeps the width of the others (buttons are laid out on a grid).
-            for _ in chunk.len()..per_row.min(actions.len()) {
-                line = line.child(div().flex_1().min_w_0());
-            }
-            buttons = buttons.child(line);
-        }
+                let label = action.label(&self.model);
+                let button = Button::new(id)
+                    .small()
+                    .h(px(CONTROL_HEIGHT))
+                    .accessibility_label(label.clone())
+                    .icon(action.icon(&self.model))
+                    .disabled(!action.enabled(&self.model, selected))
+                    .on_click(cx.listener(move |list, _, window, cx| list.action(action, None, window, cx)));
+                Cell {
+                    button,
+                    label,
+                    tip: action.tip(&self.model),
+                }
+            })
+            .collect();
+        let room = self.available_width(window, cx);
+        let grid = super::grid::grid(cells, per_row, room, false, window, cx);
+        buttons = buttons.child(grid);
         // A list whose rows open on a click and has only that button (Details) draws none.
         let only_open = self.model["open"].is_string() && actions.len() == 1;
         (!actions.is_empty() && !only_open).then_some(buttons)
@@ -2760,6 +2752,15 @@ impl Render for List {
                                 }),
                         );
                     }
+                    if let Some(path) = row["detailPicture"].as_str() {
+                        detail_card = detail_card.child(
+                            img(SharedString::from(path.to_owned()))
+                                .w_full()
+                                .h(px(if side_by_side { 132. } else { 96. }))
+                                .flex_shrink_0()
+                                .object_fit(ObjectFit::Contain),
+                        );
+                    }
                     if !body_text.is_empty() {
                         detail_card = detail_card.child(
                             div()
@@ -2767,6 +2768,16 @@ impl Render for List {
                                 .line_height(px(LINE_BODY))
                                 .text_color(if ok { foreground } else { danger })
                                 .child(body_text),
+                        );
+                    }
+                    // What it still needs stands out alone: the rest of the text isn't a problem.
+                    if let Some(missing) = row["detailMissing"].as_str().filter(|text| !text.is_empty()) {
+                        detail_card = detail_card.child(
+                            div()
+                                .text_size(px(FONT_BODY))
+                                .line_height(px(LINE_BODY))
+                                .text_color(cx.theme().warning)
+                                .child(missing.to_owned()),
                         );
                     }
                     if !note_text.is_empty() {
@@ -2961,30 +2972,25 @@ impl Render for List {
                     .child(self.model["connection"]["text"].as_str().unwrap_or_default().to_owned()),
                 SPACE_SM,
             );
-            let mut buttons = div().flex().gap(px(SPACE_SM)).w_full();
-            // Like the other rows of buttons: labels fold to icons when they no longer fit.
-            let wanted: f32 = Action::CONNECTIONS
-                .iter()
-                .map(|action| label_width(&action.row_label(&self.model, selected)) + 8.)
-                .sum();
-            let fold_connections = wanted > room;
-            for action in Action::CONNECTIONS {
-                buttons = buttons.child(
-                    Button::new(SharedString::from(action.id(&self.model)))
+            let cells: Vec<Cell> = Action::CONNECTIONS
+                .into_iter()
+                .map(|action| {
+                    let label = action.row_label(&self.model, selected);
+                    let button = Button::new(SharedString::from(action.id(&self.model)))
                         .small()
                         .h(px(CONTROL_HEIGHT))
-                        .flex_1()
-                        .when(!fold_connections, |button| {
-                            button.label(action.row_label(&self.model, selected))
-                        })
-                        .when(fold_connections, |button| {
-                            button.tooltip(action.row_label(&self.model, selected))
-                        })
+                        .accessibility_label(label.clone())
                         .icon(action.icon(&self.model))
                         .disabled(!action.enabled(&self.model, selected))
-                        .on_click(cx.listener(move |list, _, window, cx| list.action(action, None, window, cx))),
-                );
-            }
+                        .on_click(cx.listener(move |list, _, window, cx| list.action(action, None, window, cx)));
+                    Cell {
+                        button,
+                        label,
+                        tip: None,
+                    }
+                })
+                .collect();
+            let buttons = super::grid::grid(cells, Action::CONNECTIONS.len(), room, false, window, cx);
             stack.add(buttons, 0.);
         }
         // Under its own spacers: the stack sets the gaps, the body none.

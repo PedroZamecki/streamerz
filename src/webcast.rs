@@ -3,6 +3,7 @@
 //! https://github.com/PirateTok/live-rs): only the frames and fields Streamerz uses, on the HTTP and
 //! WebSocket code already here instead of its own HTTP and protobuf stacks.
 
+use crate::engine::badge::{Badge, Look};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::Read;
@@ -290,25 +291,107 @@ fn msg_image_url(m: Msg) -> Option<String> {
     pick_image_url(urls.iter().map(String::as_str)).map(str::to_owned)
 }
 
-/// Extract badge image URLs directly from TikTok's `User` protobuf (`badge_image_list` 21 and `badge_list` 64).
-fn user_badge_urls(u: Msg) -> Vec<String> {
-    let mut urls = Vec::new();
-    let mut push = |url: Option<String>| {
-        if let Some(url) = url {
-            if !urls.contains(&url) {
-                urls.push(url);
+/// The badges TikTok's own page shows for a `User`: `badge_list` (64), or the bare pictures of
+/// `badge_image_list` (21) when there is none. Each is a small label with a picture, words and colours of its
+/// own; what `display` (11) doesn't mark is an older copy of another, for apps that don't know the new ones.
+fn user_badges(u: Msg) -> Vec<Badge> {
+    /// Bits of a label's style: what of it is shown in the chat (as opposed to the profile card).
+    const WORDS: u64 = 2;
+    const BACK: u64 = 4;
+    const PICTURE: u64 = 8;
+    let mut out: Vec<Badge> = Vec::new();
+    for b in u.all(64).map(Msg).filter(|b| b.int(11) != 0) {
+        let kind = match b.int(3) {
+            1 => "moderator",
+            2 => "new_gifter",
+            3 => "friend",
+            4 | 7 => "subscriber",
+            6 | 13 => "ranking",
+            8 => "level",
+            10 => "fans",
+            12 => "host",
+            15 => "top_gifter",
+            16 => "guardian",
+            _ => "badge",
+        };
+        let key = format!("tiktok:{kind}");
+        let label = b.msg(23);
+        let image = msg_image_url(b.msg(20).msg(2)).unwrap_or_default();
+        let badge = if label.0.is_empty() {
+            let words = b.msg(21).str(3);
+            if image.is_empty() && words.is_empty() {
+                continue;
+            }
+            let look = Look {
+                text: words,
+                after: b.int(4) == 2,
+                ..Look::default()
+            };
+            Badge {
+                key,
+                url: image,
+                look: (look != Look::default()).then(|| Box::new(look)),
+            }
+        } else {
+            // Nothing said: all of it.
+            let style = Some(label.int(15))
+                .filter(|style| *style != 0)
+                .unwrap_or(WORDS | BACK | PICTURE);
+            let has = |bit: u64| style & bit != 0;
+            let said = Some(label.str(4))
+                .filter(|said| !said.is_empty())
+                .unwrap_or_else(|| label.msg(3).str(2));
+            // Streamerz's own look is dark, as the one these colours are for.
+            let back = [label.msg(12), label.msg(11)]
+                .into_iter()
+                .find(|back| !back.0.is_empty())
+                .unwrap_or(Msg(&[]));
+            Badge {
+                key,
+                url: msg_image_url(label.msg(2)).filter(|_| has(PICTURE)).unwrap_or_default(),
+                look: Some(Box::new(Look {
+                    name: String::new(),
+                    text: if has(WORDS) { said } else { String::new() },
+                    back: if has(BACK) { solid(&back.str(2)) } else { String::new() },
+                    edge: if has(BACK) { solid(&back.str(3)) } else { String::new() },
+                    after: b.int(4) == 2,
+                })),
+            }
+        };
+        let nothing = badge.url.is_empty() && badge.look.as_ref().is_none_or(|look| look.text.is_empty());
+        if !nothing && !out.contains(&badge) {
+            out.push(badge);
+        }
+    }
+    if out.is_empty() && u.all(64).next().is_none() {
+        for url in u.all(21).filter_map(|image| msg_image_url(Msg(image))) {
+            if !out.iter().any(|badge| badge.url == url) {
+                out.push(Badge::new("tiktok:badge", url));
             }
         }
+    }
+    out
+}
+
+/// TikTok's "#AARRGGBB" (or "#RRGGBB") as the colour it makes on the dark chat it is drawn over.
+fn solid(argb: &str) -> String {
+    use streamerz_common::color;
+    let Some(hex) = argb.trim().strip_prefix('#').filter(|hex| hex.is_ascii()) else {
+        return String::new();
     };
-    for img in u.all(21) {
-        push(msg_image_url(Msg(img)));
+    let (alpha, rgb) = match hex.len() {
+        8 => (u8::from_str_radix(&hex[..2], 16).unwrap_or(0), &hex[2..]),
+        6 => (255, hex),
+        _ => return String::new(),
+    };
+    match color::parse_hex(&format!("#{rgb}")) {
+        Some(rgb) if alpha > 0 => color::to_hex(color::composite_over(
+            rgb,
+            f32::from(alpha) / 255.,
+            color::from_hex(0x18181b),
+        )),
+        _ => String::new(),
     }
-    for b in u.all(64) {
-        let b = Msg(b);
-        push(msg_image_url(b.msg(20).msg(2)));
-        push(msg_image_url(b.msg(23).msg(2)));
-    }
-    urls
 }
 
 /// TikTok-Live-Connector's flat user fields (what TikFinity and tikstream send).
@@ -317,13 +400,20 @@ fn user(u: Msg, common: Msg) -> Value {
         .or_else(|| msg_image_url(u.msg(10)))
         .or_else(|| msg_image_url(u.msg(11)))
         .unwrap_or_default();
+    let badges = user_badges(u);
+    let pictures: Vec<&str> = badges
+        .iter()
+        .map(|b| b.url.as_str())
+        .filter(|url| !url.is_empty())
+        .collect();
     json!({
         "userId": u.int(1).to_string(),
         "uniqueId": u.str(38),
         "secUid": u.str(46),
         "nickname": u.str(3),
         "profilePictureUrl": pic,
-        "badgeUrls": user_badge_urls(u),
+        "badgeUrls": pictures,
+        "badgeList": badges.iter().map(Badge::arg).collect::<Vec<_>>(),
         "msgId": common.int(2).to_string(),
         "createTime": common.int(4),
     })
@@ -988,6 +1078,78 @@ mod tests {
         assert_eq!(json_string(page, "nickname").as_deref(), Some("Naná \"uma\""));
         assert_eq!(json_string(page, "missing"), None);
         assert_eq!(json_string(r#"{"nickname":" "}"#, "nickname"), None);
+    }
+
+    /// One of TikTok's labels: `scene`, `side` (2: after the name), its words, colours and what is shown of it.
+    fn label(scene: u64, side: u64, picture: &str, said: &str, name: &str, colors: [&str; 2], style: u64) -> Vec<u8> {
+        let mut image = Vec::new();
+        put_bytes(&mut image, 1, picture.as_bytes());
+        let mut text = Vec::new();
+        put_bytes(&mut text, 2, name.as_bytes());
+        let mut back = Vec::new();
+        put_bytes(&mut back, 2, colors[0].as_bytes());
+        put_bytes(&mut back, 3, colors[1].as_bytes());
+        let mut c = Vec::new();
+        put_bytes(&mut c, 2, &image);
+        put_bytes(&mut c, 3, &text);
+        put_bytes(&mut c, 4, said.as_bytes());
+        put_bytes(&mut c, 12, &back);
+        put_int(&mut c, 15, style);
+        let mut b = Vec::new();
+        put_int(&mut b, 1, 4);
+        put_int(&mut b, 3, scene);
+        put_int(&mut b, 4, side);
+        put_int(&mut b, 11, 1);
+        put_bytes(&mut b, 23, &c);
+        b
+    }
+
+    /// The badges of a moderator as a live sent them on 2026-12-28.
+    #[test]
+    fn badges_are_the_labels_the_site_shows() {
+        const CDN: &str = "https://p16-webcast.tiktokcdn.com/";
+        let picture = |name: &str| format!("{CDN}{name}.png");
+        let mut u = Vec::new();
+        // The bare pictures and the older copy say the same again.
+        let mut bare = Vec::new();
+        put_bytes(&mut bare, 1, picture("moderator").as_bytes());
+        put_bytes(&mut u, 21, &bare);
+        let mut old = Vec::new();
+        put_int(&mut old, 1, 2);
+        put_int(&mut old, 3, 1);
+        put_bytes(&mut old, 21, &{
+            let mut text = Vec::new();
+            put_bytes(&mut text, 3, b"Moderator");
+            text
+        });
+        put_bytes(&mut u, 64, &old);
+        for b in [
+            label(1, 2, &picture("moderator"), "", "Moderator", ["#803F3F3F", ""], 12),
+            label(8, 1, &picture("level"), "29", "", ["#B3272FF3", ""], 14),
+            label(10, 1, &picture("fans"), "Zong", "", ["#BFE8451C", "#FFFFBF83"], 14),
+            label(12, 1, &picture("host"), "", "Host", ["#80000000", ""], 6),
+        ] {
+            put_bytes(&mut u, 64, &b);
+        }
+        let badges = user_badges(Msg(&u));
+        let look = |at: usize| badges[at].look.as_deref().unwrap();
+        assert_eq!(
+            badges.iter().map(|b| b.key.as_str()).collect::<Vec<_>>(),
+            ["tiktok:moderator", "tiktok:level", "tiktok:fans", "tiktok:host"]
+        );
+        assert_eq!(
+            (look(0).text.as_str(), look(0).after),
+            ("", true),
+            "only its picture, after the name"
+        );
+        assert_eq!((look(1).text.as_str(), look(1).after), ("29", false));
+        assert_eq!(look(1).back, "#2328b3", "seen through onto the dark chat");
+        assert_eq!((look(2).text.as_str(), look(2).edge.as_str()), ("Zong", "#ffbf83"));
+        assert_eq!(
+            (look(3).text.as_str(), badges[3].url.as_str()),
+            ("Host", ""),
+            "words alone"
+        );
     }
 
     fn chat_frame(gzip: bool, ack: bool) -> Vec<u8> {

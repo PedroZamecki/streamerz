@@ -152,10 +152,20 @@ END
 // The reference, as it is (forms read it all the time), and the public guides, packed: src/docs.rs.
 fn docs() {
     let root = &root();
+    let mut translations = Vec::new();
+    let mut translate = |name: &str, path: &std::path::Path| {
+        let path = path.with_extension("pt-BR.md");
+        println!("cargo:rerun-if-changed={}", path.display());
+        if path.exists() {
+            translations.push((name.to_owned(), vec![(name.to_owned(), std::fs::read(path).unwrap())]));
+        }
+    };
     let guides = [
         ("README.md", "README.md"),
         ("CHAT.md", "CHAT.md"),
         ("PLUGINS.md", "PLUGINS.md"),
+        ("LOCALIZATION.md", "LOCALIZATION.md"),
+        ("OBS-MODULE.md", "docs/OBS-MODULE.md"),
         ("ASK-AI.md", "docs/ASK-AI.md"),
         ("AUTOMATION.md", "docs/AUTOMATION.md"),
         ("docs/CHAT.md", "docs/CHAT.md"),
@@ -178,6 +188,7 @@ fn docs() {
         .chain([("reference/README.md", "docs/reference/README.md")])
         .map(|(name, path)| {
             println!("cargo:rerun-if-changed={path}");
+            translate(name, &root.join(path));
             (name.to_owned(), std::fs::read(root.join(path)).unwrap())
         })
         .collect();
@@ -194,7 +205,10 @@ fn docs() {
             let p = e.path();
             if p.is_dir() {
                 dirs.push(p);
-            } else if p.extension().is_some_and(|x| x == "md") && !p.ends_with("reference/README.md") {
+            } else if p.extension().is_some_and(|x| x == "md")
+                && !p.ends_with("reference/README.md")
+                && !p.to_string_lossy().ends_with(".pt-BR.md")
+            {
                 let rel = p.strip_prefix(root.join("docs")).unwrap();
                 files.push((rel.to_string_lossy().replace('\\', "/"), p));
             }
@@ -204,6 +218,7 @@ fn docs() {
     let mut out = format!("pub const GUIDES: &[&str] = &{names:?};\npub const DOCS: &[(&str, &str)] = &[\n");
     let mut entries = Vec::new();
     for (file_index, (rel, p)) in files.into_iter().enumerate() {
+        translate(&rel, &p);
         let text = std::fs::read_to_string(&p).unwrap();
         let starts: Vec<usize> = text.match_indices("\n## ").map(|(at, _)| at + 1).collect();
         for (i, start) in starts.iter().copied().enumerate() {
@@ -232,6 +247,8 @@ fn docs() {
         writeln!(out, "    ({kind:?}, {code}, {file_index}, {start}, {end}),").unwrap();
     }
     out.push_str("];\n");
+    translations.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    std::fs::write(out_dir.join("pt-BR.pack"), pack::pack(&translations)).unwrap();
     std::fs::write(out_dir.join("docs.rs"), out).unwrap();
 }
 

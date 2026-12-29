@@ -9,12 +9,9 @@
 //! Triggers:
 //! - 15001: MidiMessage
 
-/// Find a named key in the same table used by the hotkey editor.
+/// Find a named key as the hotkey editor lists it: the one that prints that sign on this keyboard.
 fn keyboard_vk(key: &str) -> Option<u16> {
-    crate::hotkeys::keys()
-        .iter()
-        .find(|k| k.name.eq_ignore_ascii_case(key) || k.keysym.eq_ignore_ascii_case(key))
-        .map(|k| k.vk)
+    crate::hotkeys::by_name(key).map(|k| k.vk).filter(|vk| *vk != 0)
 }
 
 /// Send a key and its modifiers on Windows.
@@ -78,6 +75,7 @@ mod tests {
         assert_eq!(keyboard_vk("F13"), Some(0x7c));
         assert_eq!(keyboard_vk("return"), Some(0x0d));
         assert_eq!(keyboard_vk(""), None);
+        assert_eq!(keyboard_vk("k"), Some(0x4b));
         assert!(simulate_keyboard_press("NoSuchKey", 0)
             .unwrap_err()
             .contains("unknown key"));

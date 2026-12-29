@@ -94,9 +94,9 @@ pub struct Line {
     pub vip: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub subscriber: bool,
-    /// The badges the chatter wears, directly from the platform: (badge key or name, image URL).
+    /// The badges the chatter wears, directly from the platform.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub badges: Vec<(String, String)>,
+    pub badges: Vec<super::badge::Badge>,
     /// The name's colour ("#RRGGBB") from the platform.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub color: String,
@@ -321,6 +321,7 @@ fn event_of(kind: u32, a: &Obj) -> Option<Ev> {
         4014 => ev("youtube", "gift", MEMBERS, "chat.ev.member_gift", None),
         41002 => Ev {
             cost: Some("coins"),
+            cost_icon: "coins",
             picture: Some("giftPictureUrl"),
             ..ev("tiktok", "gift", TIKTOK, "chat.ev.tiktok_gift", None)
         },
@@ -328,6 +329,44 @@ fn event_of(kind: u32, a: &Obj) -> Option<Ev> {
         41005 => ev("tiktok", "share-2", TIKTOK, "chat.ev.share", None),
         41006 => ev("tiktok", "star", TIKTOK, "chat.ev.sub", None),
         _ => return None,
+    })
+}
+
+/// How many of the messages sent from here are known, and for how long: their copy comes back within seconds.
+const SENT: usize = 32;
+const SENT_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+thread_local! {
+    static SENT_HERE: std::cell::RefCell<std::collections::VecDeque<(&'static str, String, std::time::Instant)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Streamerz sends this: by the Chat page, an action or an assistant, whichever the account.
+pub fn sending(platform: &'static str, text: &str) {
+    SENT_HERE.with_borrow_mut(|sent| {
+        if sent.len() == SENT {
+            sent.pop_front();
+        }
+        sent.push_back((platform, text.trim().to_owned(), std::time::Instant::now()));
+    });
+}
+
+/// Whether this message is the platform's copy of one of those. Each has one copy.
+fn sent_from_here(platform: &str, text: &str) -> bool {
+    SENT_HERE.with_borrow_mut(|sent| {
+        sent.retain(|(_, _, at)| at.elapsed() < SENT_FOR);
+        let at = sent
+            .iter()
+            .position(|(on, said, _)| *on == platform && said == text.trim());
+        at.is_some_and(|at| sent.remove(at).is_some())
+    })
+}
+
+/// The same, only looked at: its copy is still to be told.
+pub(super) fn is_ours(platform: &str, text: &str) -> bool {
+    SENT_HERE.with_borrow(|sent| {
+        let mut sent = sent.iter();
+        sent.any(|(on, said, at)| *on == platform && said == text.trim() && at.elapsed() < SENT_FOR)
     })
 }
 
@@ -382,17 +421,7 @@ fn live_line(c: &Chat) -> Line {
         color: c.args.get("color").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         tag,
         accent,
-        badges: c
-            .args
-            .get("badges")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|b| {
-                let k = b["key"].as_str().or_else(|| b["name"].as_str())?;
-                Some((k.to_string(), b["imageUrl"].as_str().unwrap_or("").to_string()))
-            })
-            .collect(),
+        badges: super::badge::of_args(&c.args),
         ..Default::default()
     };
     // A message sent with a channel reward: the reward over it, with its picture and price.
@@ -463,7 +492,7 @@ impl Reply {
             .or_else(|| s("replyToMessage").map(String::from))
             .unwrap_or_default();
         // Kick's emotes as their names.
-        let text = text.split(' ').map(shown).collect::<Vec<_>>().join(" ");
+        let text = without_tags(&text);
         Some(Reply {
             user: user.to_string(),
             text,
@@ -660,6 +689,33 @@ pub fn shown(token: &str) -> &str {
         .and_then(|t| t.strip_suffix(']'))
         .and_then(|t| t.split_once(':'))
         .map_or(token, |x| x.1)
+}
+
+/// `text` with every Kick tag in it as its emote's name, also the ones written against another word or tag.
+pub fn without_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("[emote:") {
+        let (before, tag) = rest.split_at(at);
+        let Some(end) = tag.find(']') else { break };
+        let (tag, after) = tag.split_at(end + 1);
+        let name = shown(tag);
+        out.push_str(before);
+        if name.is_empty() || name == tag {
+            out.push_str(tag);
+        } else {
+            if out.chars().last().is_some_and(|c| !c.is_whitespace()) {
+                out.push(' ');
+            }
+            out.push_str(name);
+            if after.chars().next().is_some_and(|c| !c.is_whitespace()) {
+                out.push(' ');
+            }
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `text` written for `platform`: Kick emotes as Kick's tags (from `known` or Kick's loaded emote
@@ -934,6 +990,24 @@ fn kick_slug(name: &str) -> String {
     name.trim().to_lowercase().replace('_', "-")
 }
 
+/// What TikTok's badges are, by their kind.
+fn tiktok_badge(key: &str) -> Option<String> {
+    let name = match key.strip_prefix("tiktok:")? {
+        "host" => tr("badge.tiktok.host"),
+        "moderator" => tr("badge.tiktok.moderator"),
+        "guardian" => tr("badge.tiktok.guardian"),
+        "level" => tr("badge.tiktok.level"),
+        "fans" => tr("badge.tiktok.fans"),
+        "subscriber" => tr("badge.tiktok.subscriber"),
+        "friend" => tr("badge.tiktok.friend"),
+        "ranking" => tr("badge.tiktok.ranking"),
+        "top_gifter" => tr("badge.tiktok.top_gifter"),
+        "new_gifter" => tr("badge.tiktok.new_gifter"),
+        _ => return None,
+    };
+    Some(name.to_owned())
+}
+
 /// A badge's name from its key, when the platform didn't give one: "kick:sub_gifter" is "Sub gifter",
 /// "subscriber/12" is "Subscriber".
 fn badge_name(key: &str) -> String {
@@ -1117,7 +1191,7 @@ impl Engine {
     pub(super) fn log_chat(self: &Rc<Self>, c: &Chat) {
         if self.memory_saver {
             if index(&c.platform).is_some() && self.listening("Chat", "Line") {
-                self.chat_to_overlays(&live_line(c), &avatar_of(&c.args));
+                self.chat_line_told(c, &live_line(c));
             }
             return;
         }
@@ -1165,7 +1239,7 @@ impl Engine {
             log.record_seen(i, &c.user_id, line.handle.as_deref().unwrap_or(&c.user), &c.args);
             if only_seen {
                 drop(guard);
-                self.chat_to_overlays(&line, &avatar_of(&c.args));
+                self.chat_line_told(c, &line);
                 crate::host::chat();
                 return;
             }
@@ -1230,7 +1304,7 @@ impl Engine {
                 log.reset_gen += 1;
                 drop(guard);
                 if let Some(line) = told {
-                    self.chat_to_overlays(&line, &avatar_of(&c.args));
+                    self.chat_line_told(c, &line);
                 }
                 crate::host::chat();
                 return;
@@ -1252,7 +1326,7 @@ impl Engine {
             log.push(line);
         }
         if let Some(line) = told {
-            self.chat_to_overlays(&line, &avatar_of(&c.args));
+            self.chat_line_told(c, &line);
         }
         self.chat_sweep_soon();
         crate::host::chat();
@@ -1390,6 +1464,15 @@ impl Engine {
         true
     }
 
+    /// The line of this message, if it is still in the log.
+    pub fn chat_line_of(&self, platform: &str, msg_id: &str) -> Option<Line> {
+        let st = self.st.borrow();
+        let mut lines = st.chat_log.lines.iter().rev();
+        lines
+            .find(|line| line.msg_id == msg_id && line.platform == platform)
+            .cloned()
+    }
+
     /// The line with this `seq`, if it is still in the log.
     pub fn chat_line(&self, seq: u64) -> Option<Line> {
         let st = self.st.borrow();
@@ -1404,12 +1487,23 @@ impl Engine {
     /// an event shown in the chat (a sub, a gift, a raid), as the Chat page draws it (see
     /// `core::chat::overlay_line`). Nothing is built when none listens. Never called while the chat
     /// log is borrowed.
-    fn chat_to_overlays(self: &Rc<Self>, line: &Line, avatar: &str) {
+    fn chat_line_told(self: &Rc<Self>, c: &Chat, line: &Line) {
         if line.note {
             return;
         }
         let kind = if line.event.is_empty() { "Line" } else { "Alert" };
-        self.emit("Chat", kind, || crate::core::chat::overlay_line(self, line, avatar));
+        self.emit("Chat", kind, || {
+            let mut value = crate::core::chat::overlay_line(self, line, &avatar_of(&c.args));
+            if sent_from_here(&c.platform, &c.text) {
+                value["own"] = true.into();
+            }
+            value
+        });
+    }
+
+    /// A message as an overlay gets it, without it being said anywhere.
+    pub fn chat_as_shown(self: &Rc<Self>, chat: &Chat, avatar: &str) -> Value {
+        crate::core::chat::overlay_line(self, &live_line(chat), avatar)
     }
 
     /// The newest `count` lines for an overlay that just opened: messages, events (`alerts`), or both.
@@ -1485,10 +1579,10 @@ impl Engine {
                 .iter_mut()
                 .filter(|l| l.platform == platform && !l.note && l.source_channel.is_none())
             {
-                for (name, url) in &mut l.badges {
-                    if url.is_empty() {
-                        if let Some(u) = resolve(name) {
-                            *url = u;
+                for badge in &mut l.badges {
+                    if badge.url.is_empty() {
+                        if let Some(url) = resolve(&badge.key) {
+                            badge.url = url;
                             changed = true;
                         }
                     }
@@ -1522,6 +1616,7 @@ impl Engine {
     pub fn badge_label(&self, platform: &str, key: &str) -> String {
         match platform {
             "twitch" => crate::twitch::badge_title(key),
+            "tiktok" => tiktok_badge(key),
             _ => None,
         }
         .unwrap_or_else(|| badge_name(key))
@@ -1911,6 +2006,7 @@ impl Engine {
     }
 
     fn remove_chat_lines(&self, platform: &str, msg_id: &str, user_id: &str, clear: bool) {
+        self.unheard_chat(platform, msg_id, user_id, clear);
         self.emit(
             "Chat",
             "Removed",
@@ -2319,7 +2415,7 @@ impl Engine {
         let Some(l) = lines.iter().rev().find(|l| l.user_id == me && !l.note) else {
             return;
         };
-        let lead = l.badges.iter().any(|b| b.0.contains("lead_moderator"));
+        let lead = l.badges.iter().any(|b| b.key.contains("lead_moderator"));
         let role = crate::roles::Role::from_flags(l.broadcaster, lead, l.moderator, l.vip);
         if crate::roles::seen_self(platform, &me, role) {
             crate::say(format!("{platform}: this account is a {} here", role.name()));
@@ -2689,7 +2785,7 @@ impl Engine {
             let to = reply_id.map(|l| format!(", reply to @{}", l.user)).unwrap_or_default();
             let reply_id = reply_id.map(|l| l.msg_id.clone());
             queued.push(p);
-            if self.dev_out(p, &text, bot) {
+            if self.dev_reply(p, &text, bot, reply_id.as_deref()) {
                 self.chat_note(p, format!("(dev, not sent{to}) {text}"));
                 continue;
             }
@@ -2954,6 +3050,7 @@ pub fn event_line(kind: u32, a: &Obj) -> Option<Line> {
         text,
         emotes,
         event: says,
+        badges: super::badge::of_args(a),
         cost: ev.cost.and_then(|k| a.get(k)).and_then(Value::as_u64).unwrap_or(0),
         cost_icon,
         picture: ev.picture.map(get).unwrap_or_default(),
@@ -3053,6 +3150,20 @@ mod tests {
         assert!(pin_poll_due(true, true));
         assert!(!pin_poll_due(true, false));
         assert!(!pin_poll_due(false, true));
+    }
+
+    #[test]
+    fn a_copy_of_what_was_sent_from_here_is_known_once_and_on_its_platform() {
+        sending("twitch", "hello all ");
+        assert!(!sent_from_here("kick", "hello all"));
+        assert!(!sent_from_here("twitch", "hello"));
+        assert!(sent_from_here("twitch", "hello all"));
+        // Someone who says the same afterwards said it themselves.
+        assert!(!sent_from_here("twitch", "hello all"));
+        for n in 0..SENT + 1 {
+            sending("twitch", &n.to_string());
+        }
+        assert!(!sent_from_here("twitch", "0") && sent_from_here("twitch", "1"));
     }
 
     #[test]
@@ -3483,6 +3594,9 @@ mod tests {
         let ev = event_of(196, &a(serde_json::json!({"powerUpType": "celebration", "bits": 50}))).unwrap();
         assert_eq!((ev.cost, ev.cost_icon), (Some("bits"), "gem"));
         assert!(crate::i18n::tr(ev.says).contains("Celebration"));
+        // A gift's coins too: a bare number beside "x5" says nothing.
+        let ev = event_of(41002, &a(serde_json::json!({"giftName": "Rose", "coins": 5}))).unwrap();
+        assert_eq!((ev.cost, ev.cost_icon), (Some("coins"), "coins"));
         let ev = event_of(496, &a(serde_json::json!({"powerUpTitle": "Dance"}))).unwrap();
         assert!(crate::i18n::tr(ev.says).contains("%powerUpTitle%"));
         assert!(event_of(472, &a(serde_json::json!({"streak": 3}))).is_some());
@@ -3637,11 +3751,14 @@ mod tests {
                                 ("Kappa".into(), "https://static-cdn.jtvnw.net/emotes/v1/25/1.0".into()),
                             ],
                             badges: vec![
-                                (
-                                    "subscriber".into(),
-                                    "https://static-cdn.jtvnw.net/badges/v1/sub.png".into(),
+                                crate::engine::badge::Badge::new(
+                                    "subscriber",
+                                    "https://static-cdn.jtvnw.net/badges/v1/sub.png",
                                 ),
-                                ("vip".into(), "https://static-cdn.jtvnw.net/badges/v1/vip.png".into()),
+                                crate::engine::badge::Badge::new(
+                                    "vip",
+                                    "https://static-cdn.jtvnw.net/badges/v1/vip.png",
+                                ),
                             ],
                             msg_id: format!("msg_id_{}", i),
                             color: "#1E90FF".into(),
@@ -4190,6 +4307,15 @@ mod tests {
     fn kick_names_as_their_page_has_them() {
         assert_eq!(kick_slug("AlphaWujuu"), "alphawujuu");
         assert_eq!(kick_slug("Some_Name"), "some-name");
+    }
+
+    #[test]
+    fn emote_tags_written_together_are_named() {
+        assert_eq!(
+            without_tags("oi[emote:4586288:absi18][emote:37226:KEKW] [emote:1:A]!"),
+            "oi absi18 KEKW A !"
+        );
+        assert_eq!(without_tags("[emote:9] [emote:2:"), "[emote:9] [emote:2:");
     }
 
     #[test]

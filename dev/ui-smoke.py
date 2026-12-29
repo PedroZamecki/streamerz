@@ -321,6 +321,53 @@ def main():
                         before = None if now == before else now
                         time.sleep(.2)
                     assert not footer_close(), f"Close left {name} open"
+                def open_action_layout():
+                    # An open action with a trigger and a sub-action shows every row of buttons under its
+                    # lists: `overflow` fails on one too narrow for its words.
+                    def ask(request, **values):
+                        reply = ws.ask(dict(values, request=request, id="layout-open"))
+                        assert reply["status"] == "ok", reply
+                        return reply
+                    action = ask("StreamerzEditEntity", kind="act:action_add", changes=[{"field": 0, "value": "Open action"}])["saved"]
+                    for kind, code in (("act:trigger_add", "101"), ("act:sub_add", "99900")):
+                        form = ask("StreamerzEntityForm", kind=kind, actionId=action, code=code, anchor="")
+                        ask("StreamerzEditEntity", kind=form["kind"], changes=[])
+                    for width, height in ((1280, 900), (1100, 800), (540, 700)):
+                        resize(width, height)
+                        load_page("Actions")
+                        click("Open action")
+                        deadline = time.monotonic() + 10
+                        while not json.loads(ui("bounds " + strings["actions.triggers_heading"] + ": ")):
+                            assert time.monotonic() < deadline, "the action did not open"
+                            time.sleep(.05)
+                        # Off the row, so its tooltip isn't measured: the page's right margin.
+                        left, top, across, down = (float(n) for n in re.search(r" at (-?[\d.]+),(-?[\d.]+) ([\d.]+)x([\d.]+) shown", ui("windows")).groups())
+                        hands("mousemove", str(round(left + across - 5)), str(round(top + down / 2)), "click", "1")
+                        time.sleep(.3)
+                        no_overflow(f"action-open-{width}")
+                        shot(f"action-open-{width}")
+                    ask("StreamerzCoreAction", domain="actions", action="action_delete", itemId=action)
+                def help_layout(width):
+                    # A help dialog's header in any language: the hotkey trigger has the longest requirements, and
+                    # none of it is cut off.
+                    def ask(request, **values):
+                        reply = ws.ask(dict(values, request=request, id="layout-help"))
+                        assert reply["status"] == "ok", reply
+                        return reply
+                    action = ask("StreamerzEditEntity", kind="act:action_add", changes=[{"field": 0, "value": "Help action"}])["saved"]
+                    form = ask("StreamerzEntityForm", kind="act:trigger_add", actionId=action, code="16001", anchor="")
+                    trigger = ask("StreamerzEditEntity", kind=form["kind"], changes=[])["saved"]
+                    load_page("Actions")
+                    ask("StreamerzCoreAction", domain="actions", action="trigger_help", itemId=trigger, actionId=action)
+                    deadline = time.monotonic() + 10
+                    while not [e for e in json.loads(ui("bounds ")) if "prompt-meta" in e.get("path", "")]:
+                        assert time.monotonic() < deadline, "the help dialog did not open"
+                        time.sleep(.05)
+                    time.sleep(.4)
+                    no_overflow(f"help-{width}")
+                    shot(f"help-{width}")
+                    click("OK")
+                    ask("StreamerzCoreAction", domain="actions", action="action_delete", itemId=action)
                 def layout_pass():
                     for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Faces", "Sounds", "Log", "Settings", "Addons", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                         if args.page and page.casefold() != args.page.casefold():
@@ -394,6 +441,8 @@ def main():
                                 time.sleep(.15)
                             if args.layout_only or args.locale != "en_US" or page == "Accounts":
                                 assert shot(f"{page.lower().replace(' ', '_')}-{width}") == (width, height)
+                            if page == "Actions":
+                                help_layout(width)
                             if page == "Actions" and args.layout_only:
                                 if width == 1100:
                                     added = ws.ask({"request": "StreamerzEditEntity", "kind": "act:action_add", "changes": [{"field": 0, "value": "Kick smoke"}], "id": "kick-add"})
@@ -461,9 +510,25 @@ def main():
                                 close_btn = footer_close()[0]
                                 assert len(add_btns) == 1 and len(obs_btns) == 1, (add_btns, obs_btns)
                                 assert add_btns[0]["w"] > 40 and obs_btns[0]["w"] > 40, (add_btns[0], obs_btns[0])
-                                assert abs(add_btns[0]["y"] - obs_btns[0]["y"]) < 4, (add_btns[0], obs_btns[0])
+                                # One line where the three fit whole; a narrow window wraps them rather than cut one.
+                                if width == 1100:
+                                    assert abs(add_btns[0]["y"] - obs_btns[0]["y"]) < 4, (add_btns[0], obs_btns[0])
                                 assert add_btns[0]["y"] + add_btns[0]["h"] < close_btn["y"], (add_btns[0], close_btn)
                                 shot(f"examples-{width}")
+                                if width in (540, 1100):
+                                    search_hint = strings["lists.search"]
+                                    click(search_hint, occurrence=-1, role="TextInput")
+                                    hands("windowfocus", window)
+                                    night_market = strings["overlays.example.theme-night-market.name"]
+                                    hands("type", "--clearmodifiers", night_market)
+                                    time.sleep(.5)
+                                    click(night_market)
+                                    time.sleep(.4)
+                                    no_overflow(f"examples-set-{width}")
+                                    shot(f"examples-set-{width}")
+                                    click(search_hint, occurrence=-1, role="TextInput")
+                                    hands("key", "ctrl+a", "BackSpace")
+                                    time.sleep(.2)
                                 if width == 1100:
                                     search_hint = strings["lists.search"]
                                     search_boxes = [e for e in json.loads(ui("bounds " + search_hint)) if e["label"] == search_hint and "TextInput" in e["role"]]
@@ -513,6 +578,8 @@ def main():
                                     no_overflow(f"{option['id']}-{width}")
                                     assert shot(f"{option['id']}-{width}") == (width, height)
                                 select_section(options[0])
+                        if page == "Actions":
+                            open_action_layout()
                     if args.page:
                         return
                     # Every linked action must remain reachable, including beyond the first row.
@@ -841,7 +908,8 @@ def main():
                 assert ws.ask({"request": "StreamerzChat", "op": "show", "platform": "kick", "shown": True, "id": "chat-show"})["status"] == "ok"
                 assert ws.ask({"request": "StreamerzChat", "op": "clear", "id": "chat-clear"})["status"] == "ok"
                 options = ws.ask({"request": "StreamerzCoreView", "domain": "chat_options", "id": "chat-options"})
-                assert len(options["sections"]) == 2, options
+                keys = {row["key"] for section in options["sections"] for row in section["rows"]}
+                assert len(options["sections"]) == 3 and {"chat_badge_limit", "keep_history", "chat_links"} <= keys, options
                 assert ws.ask({"request": "StreamerzCoreSetting", "domain": "chat_options", "key": "chat_time", "value": True, "id": "chat-time"})["status"] == "ok"
                 # Polls: with no account every button is off and says why; the form refuses an empty poll.
                 polls = ws.ask({"request": "StreamerzCoreView", "domain": "polls", "id": "polls"})

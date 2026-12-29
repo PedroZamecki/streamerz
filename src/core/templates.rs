@@ -46,6 +46,7 @@ fn requirement_info(id: &str) -> (&'static str, &'static str, &'static str) {
         "obs" => ("OBS Studio", "obsstudio", "Stream Apps"),
         "spotify" => ("Spotify", "spotify", "Integrations"),
         "pear" => ("Pear Desktop", "peardesktop", "Integrations"),
+        "ai" => (tr("templates.req_ai"), "", "MCP"),
         _ => ("", "", "Integrations"),
     }
 }
@@ -60,6 +61,8 @@ fn requirement_state(engine: &Rc<Engine>, id: &str) -> (&'static str, bool) {
         "obs" => engine.obs_connected(None),
         "spotify" => crate::spotify::state(&engine.config().spotify).api_ready,
         "pear" => engine.pear.connected(),
+        // An AI service, or an agent of this computer.
+        "ai" => !super::ai_assistant::once::agents(&engine.config()).is_empty(),
         _ => false,
     };
     if up {
@@ -76,7 +79,14 @@ fn requirements(engine: &Rc<Engine>, requires: &[String]) -> Vec<Value> {
         .map(|id| {
             let (name, brand, page) = requirement_info(id);
             let (health, ready) = requirement_state(engine, id);
-            let text = if ready {
+            let text = if id == "ai" {
+                tr(if ready {
+                    "templates.req_ai_ready"
+                } else {
+                    "templates.req_ai_missing"
+                })
+                .to_owned()
+            } else if ready {
                 trf("templates.req_ready", &[("name", name)])
             } else {
                 trf("templates.req_attention", &[("name", name)])
@@ -175,12 +185,18 @@ fn installed_table(engine: &Rc<Engine>) -> Value {
                     .unwrap_or_default();
                 json!({"health": "attention", "text": first["name"]})
             };
-            let mut detail = vec![meta.description.trim().to_owned()];
+            let description = crate::examples::description_shown(&meta.template.id, &meta.description);
+            let mut detail = vec![description.trim().to_owned()];
             if !t.author.is_empty() {
                 detail.push(trf("templates.by", &[("author", &t.author)]));
             }
-            detail.extend(needs.iter().map(|need| text(need, "text").to_owned()));
+            let (met, missing): (Vec<&Value>, Vec<&Value>) = needs.iter().partition(|need| need["ready"] == true);
+            let lines = |needs: Vec<&Value>| -> Vec<String> {
+                needs.iter().map(|need| text(need, "text").to_owned()).collect()
+            };
+            detail.extend(lines(met));
             detail.retain(|line| !line.is_empty());
+            let missing = lines(missing).join("\n");
             let mut row = json!({"id": enc(group), "name": group, "enabled": on,
                 "cells": [if runnable { Value::Bool(on) } else { Value::from("") }, icon_cell(&meta, group),
                     version_text(&t.version), t.author, health],
@@ -188,7 +204,7 @@ fn installed_table(engine: &Rc<Engine>) -> Value {
                     "export": !protected, "setup": !ready, "configure": true, "uninstall": true},
                 "confirm": {"uninstall": uninstall_plan(&config, group)["text"]},
                 "detailTitle": group, "detailBadge": version_text(&t.version),
-                "detail": detail.join("\n"), "detailOk": ready, "requirements": needs,
+                "detail": detail.join("\n"), "detailMissing": missing, "requirements": needs,
                 "protected": protected, "category": groups::category_of(&meta)});
             if protected {
                 row["detailNote"] = tr("templates.locked_hint").into();
@@ -722,7 +738,7 @@ fn author_form(config: &crate::Config, kind: &str, group: Option<&str>, editing:
         .iter()
         .map(|id| {
             let (name, brand, _) = requirement_info(id);
-            json!({"id": id, "label": name, "brand": brand})
+            json!({"id": id, "label": name, "brand": (!brand.is_empty()).then_some(brand)})
         })
         .collect();
     let mut choices: Vec<Value> = vec![json!({"id": "", "label": tr("templates.editor.new_group")})];
@@ -1215,6 +1231,29 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|r| r["category"] == "music"));
+        });
+    }
+
+    #[test]
+    fn a_template_that_asks_an_ai_says_so_and_a_service_is_one() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = engine();
+            for name in [crate::templates::answers::GROUP, "Nice or naughty (AI)"] {
+                let library = read(&engine, &json!({"tab": LIBRARY})).unwrap();
+                let rows = library["tables"][0]["rows"].as_array().unwrap();
+                let row = rows.iter().find(|row| row["id"] == enc(name)).unwrap();
+                assert_eq!(row["cells"][1], tr("templates.req_ai"));
+            }
+            add(&engine, crate::templates::answers::GROUP);
+            let need = || read(&engine, &Value::Null).unwrap()["tables"][0]["rows"][0]["requirements"][0].clone();
+            assert_eq!(need()["page"], "MCP");
+            // This computer may have an agent, so only the ready side is the same everywhere.
+            let service = json!({"op": "new", "settings": {"provider": "ollama", "name": "Local"}});
+            crate::core::ai_service::page::request(&engine, &service).unwrap();
+            assert_eq!(need()["text"], tr("templates.req_ai_ready"));
+            let row = read(&engine, &Value::Null).unwrap()["tables"][0]["rows"][0].clone();
+            assert_eq!(row["detailMissing"], "");
         });
     }
 

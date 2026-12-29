@@ -14,7 +14,45 @@
   const fire = (key, value, name) => (handlers[key] || []).forEach(f => {
     try { f(value, name); } catch (e) { console.error(e); }
   });
-  const connect = () => { clearTimeout(timer); timer = setTimeout(open, 0); };
+  // Settings are in the page. Wait for its first live snapshot, drawings and images too.
+  // Keep layout active for font measurement. A transparent root image stops the browser
+  // from painting the body's background on the canvas outside the root's opacity.
+  let pending, snapshot;
+  const waitFor = work => {
+    if (pending) pending.push(Promise.resolve(work).catch(error => console.error(error)));
+    return work;
+  };
+  const ready = new Promise(resolve => {
+    if (!document.fonts || document.readyState !== "loading") return resolve();
+    pending = [];
+    const veil = document.createElement("style");
+    veil.textContent = ":root:root {opacity:0!important;background:linear-gradient(transparent,transparent)!important}";
+    document.head.append(veil);
+    const reveal = () => {
+      clearTimeout(limit);
+      pending = snapshot = null;
+      veil.remove();
+      resolve();
+    };
+    const limit = setTimeout(reveal, 4000);
+    addEventListener("load", async () => {
+      while (pending) {
+        if (pending.length) {
+          await Promise.all(pending.splice(0));
+          continue;
+        }
+        // A drawing or a history reply can introduce new fonts and pictures after load.
+        document.documentElement.getBoundingClientRect();
+        await Promise.allSettled([document.fonts.ready, ...Array.from(document.images, img => img.decode())]);
+        if (!pending?.length) return reveal();
+      }
+    }, { once: true });
+  });
+  const connect = () => {
+    if (pending && !snapshot) waitFor(new Promise(done => { snapshot = done; }));
+    clearTimeout(timer);
+    timer = setTimeout(open, 0);
+  };
   // Events that took Streamer.bot's names: a page written with the older name still gets them.
   const RENAMED = Object.assign(Object.create(null), {
     "Inputs.KeyPress": "Inputs.InputKeyPress",
@@ -47,6 +85,7 @@
     });
     for (const topic of topics) q.append("topic", topic);
     for (const event of listened) q.append("event", event);
+    if (snapshot) q.set("ready", "1");
     if (preview) q.set("preview", "1");
     // When Streamerz served this page: a file saved after it, while the page was away, loads it again.
     if (C.served) q.set("served", String(C.served));
@@ -65,6 +104,11 @@
       let d;
       try { d = JSON.parse(m.data); } catch { return; }
       const e = d && d.event;
+      if (d?.ready) {
+        snapshot?.();
+        snapshot = null;
+        return;
+      }
       if (!e) return;
       if (e.source === "Overlay") {
         last[e.type] = d.data;
@@ -221,6 +265,36 @@
     img.alt = alt || "";
     return img;
   };
+  // A badge: its picture, or the platform's own label, with its words on its colour.
+  const medal = b => {
+    const el = badge(b);
+    if (b.after) el.style.marginLeft = ".3em";
+    return el;
+  };
+  const badge = b => {
+    const src = b.url || (b.art ? asset("badges/" + b.art + ".svg") : streamerz.icon(b.icon || "award"));
+    if (!b.text && !b.back) {
+      const img = picture("sz-badge", src, b.label);
+      img.title = b.label || "";
+      return img;
+    }
+    const pill = make("span", "sz-badge sz-pill");
+    pill.title = b.label || "";
+    if (b.url || !b.text) {
+      const img = picture("", src);
+      // A label says the same without its picture.
+      if (b.text) img.onerror = () => img.remove();
+      img.style.cssText = "height:1.3em;width:1.3em;object-fit:contain;margin:0 0 0 -.45em";
+      pill.append(img);
+    }
+    if (b.text) pill.append(b.text);
+    pill.style.cssText = "display:inline-flex;align-items:center;justify-content:center;gap:.2em;box-sizing:border-box;" +
+      "height:1.5em;width:auto;padding:0 .55em;border-radius:1em;color:#fff;font-size:.72em;font-weight:700;line-height:1;white-space:nowrap;vertical-align:middle;position:relative;top:-.1em";
+    if (!b.text) pill.style.padding = "0 .1em 0 .55em";
+    pill.style.background = b.back || "#3f3f46";
+    if (b.edge) pill.style.border = "1px solid " + b.edge;
+    return pill;
+  };
   const avatars = new Map();
   const MAX_AVATARS = 500;
   // Hands fn the history, then the live lines: those that arrive while the history is on its way wait
@@ -265,10 +339,11 @@
     };
     if (removed) listen("Chat.Removed", removed, false);
     listen(name, fn, true);
-    call("chat", query).then(r => start(r.lines || []), e => (console.error(e), start([])));
+    waitFor(call("chat", query).then(r => start(r.lines || []), e => (console.error(e), start([]))));
     return streamerz;
   };
   const streamerz = {
+    ready, waitFor,
     settings: C.settings,
     group: C.group,
     // The language Streamerz is in: "en-US", "pt-BR", as the browser names them.
@@ -317,6 +392,8 @@
           if (f.length) img.style.filter = f.join(" ");
         };
         const base = picture("sz-emote" + (part.big ? " sz-big" : ""), part.u, part.e);
+        // Its shape before it comes, so the words after it stay where they are.
+        base.style.aspectRatio = "auto " + (part.w || 1);
         applyStyle(base, true);
         let node = base;
         if (Array.isArray(part.over) && part.over.length) {
@@ -401,9 +478,9 @@
       if (options.avatar) {
         const face = picture("sz-avatar", "");
         face.hidden = true;
-        streamerz.avatar(line).then(url => {
+        waitFor(streamerz.avatar(line).then(url => {
           if (url) (face.src = url), (face.hidden = false);
-        });
+        }));
         head.append(face);
       }
       if (line.event) {
@@ -414,15 +491,8 @@
         what.append(name(), " " + line.event);
         el.append(what);
       } else {
-        if (options.badges !== false) {
-          for (const b of line.badges || []) {
-            const src = b.url || (b.art ? asset("badges/" + b.art + ".svg") : streamerz.icon(b.icon || "award"));
-            const badge = picture("sz-badge", src, b.label);
-            badge.title = b.label || "";
-            head.append(badge);
-          }
-        }
-        head.append(name());
+        const badges = options.badges === false ? [] : line.badges || [];
+        head.append(...badges.filter(b => !b.after).map(medal), name(), ...badges.filter(b => b.after).map(medal));
         el.append(head);
       }
       if (line.tag) el.append(make("span", "sz-tag", line.tag));
@@ -562,7 +632,7 @@
     // streamerz.countdown(id, c => ...): a countdown's {running, remainingMs, deadlineMs, maxMs} now
     // and at every change. Count down from deadlineMs yourself: Streamerz sends no ticks.
     countdown(id, fn) {
-      call("countdown", { id }).then(r => r.snapshot && fn(r.snapshot), console.error);
+      waitFor(call("countdown", { id }).then(r => r.snapshot && fn(r.snapshot), console.error));
       return streamerz.event("Misc.StreamerzCountdownChanged", d => d && d.clockId === id && d.snapshot && fn(d.snapshot));
     },
     // streamerz.run("Spin", {user: "ana"}): queue an action of this overlay's group.

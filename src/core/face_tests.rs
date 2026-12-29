@@ -12,6 +12,8 @@ use std::cell::Cell;
 struct Studio {
     down: Cell<bool>,
     missing: Cell<bool>,
+    effects: Cell<bool>,
+    imported: Cell<bool>,
     /// How many more requests fail, as while OBS is starting.
     busy: Cell<u32>,
     on: RefCell<BTreeMap<String, Value>>,
@@ -73,6 +75,20 @@ impl Studio {
         self.seen.borrow_mut().push(data.clone());
         let answer = |out: Value| Ok(json!({"responseData": out}));
         match data["op"].as_str().unwrap() {
+            "save_design" => return answer(json!({"state":"ready","id":"obs_moon","kind":"look"})),
+            "looks" if self.imported.get() => {
+                return answer(json!({"state":"ready","standalone":true,
+                    "looks":[{"id":"cat","group":"animals"},{"id":"obs_moon","name":"Moon rise","group":"","preview":"/obs/moon.png"}],
+                    "effects":[{"id":"bonk","name":"Bonk"},{"id":"obs_cake","name":"Sugar rush"}]}));
+            }
+            "looks" if self.effects.get() => {
+                return answer(json!({"state":"ready",
+                "effects":[{"id":"bonk","art":"{\"effect\":{\"duration\":2}}"}], "looks":[{"id":"cat","group":"animals"}]}))
+            }
+            "check" if data["requireEffect"] == true => return answer(json!({"state":"ready"})),
+            "play" | "stop" if self.effects.get() || self.imported.get() => {
+                return answer(json!({"state":"ready","layers":[]}))
+            }
             "looks" if data["look"] == "unicorn" => return answer(json!({"state": "ready", "looks": []})),
             "looks" => {
                 return answer(
@@ -423,7 +439,7 @@ fn a_word_reaches_only_the_actions_that_wait_for_it() {
         assert!(studio
             .asked()
             .iter()
-            .any(|sent| sent["op"] == "off" && sent["source"] == "Lens"));
+            .any(|sent| sent["op"] == "add" && sent["events"] == 0 && sent["source"] == "Lens"));
         assert_eq!(studio.on.borrow()["Phone"]["events"], 0);
         assert_eq!(studio.keys("Phone"), ["cat"]);
     });
@@ -431,7 +447,7 @@ fn a_word_reaches_only_the_actions_that_wait_for_it() {
 }
 
 #[test]
-fn what_was_on_goes_on_again_when_obs_returns() {
+fn a_new_collection_never_gets_the_previous_looks() {
     let _guard = guard();
     let (engine, studio) = studio(&[]);
     run(async move {
@@ -452,29 +468,21 @@ fn what_was_on_goes_on_again_when_obs_returns() {
         assert!(request(&engine, &json!({"op": "next"})).await.is_err());
         studio.on.take();
         studio.down.set(false);
-        studio.busy.set(2);
-        returned(&engine, "local");
-        soon().await;
-        assert_eq!(studio.keys("Lens"), ["cat", "shades"]);
-        assert_eq!(studio.on.borrow()["Lens"]["faces"], 2);
-        // Only the connection dropped: what is there stays as it is.
         studio.asked();
         returned(&engine, "local");
         soon().await;
-        assert_eq!(studio.keys("Lens"), ["cat", "shades"]);
-        assert!(studio
-            .asked()
-            .iter()
-            .all(|sent| sent["layers"].as_array().is_none_or(Vec::is_empty)));
-        // It never answers: it gives up after a while, and the next return tries again.
-        studio.on.take();
-        studio.busy.set(50);
+        assert!(studio.asked().is_empty());
+        assert!(studio.keys("Lens").is_empty());
+        assert!(state(|s| s.on.is_empty()));
+        studio
+            .on
+            .borrow_mut()
+            .insert("Lens".into(), json!({"layers":[{"key":"crown","look":"crown"}]}));
         returned(&engine, "local");
         soon().await;
-        assert!(studio.busy.replace(0) > 30, "it doesn't go on asking");
-        returned(&engine, "local");
-        soon().await;
-        assert_eq!(studio.keys("Lens"), ["cat", "shades"]);
+        assert!(studio.asked().is_empty());
+        let reply = request(&engine, &json!({"op":"status","camera":"Lens"})).await.unwrap();
+        assert_eq!(reply["layers"][0]["key"], "crown");
     });
 }
 
@@ -661,17 +669,26 @@ fn the_steps_of_an_action_put_looks_on_and_off() {
             {"id": "4", "type": 99771, "enabled": true, "sourceName": "Lens", "look": "love"},
             log("T less %faceFilters%"),
             {"id": "5", "type": 99771, "enabled": true, "sourceName": "Lens"},
+            {"id":"6","type":99794,"enabled":true,"sourceName":"Lens","effect":"bonk","speed":"125","size":"90"},
+            {"id":"7","type":99795,"enabled":true,"sourceName":"Lens"},
             log("T off (%faceFilters%)")
         ]))]))
         .unwrap();
     });
     let logged = run(async move {
+        studio.effects.set(true);
         let args = Obj::from_iter([("wish".into(), "Cat".into()), ("time".into(), "5".into())]);
         assert!(engine.start_action("Steps", args, None));
         soon().await;
         soon().await;
         assert!(studio.keys("Lens").is_empty());
         let sent = studio.asked();
+        assert!(sent.iter().any(|sent| sent["op"] == "play"
+            && sent["source"] == "Lens"
+            && sent["effect"] == "bonk"
+            && sent["speed"] == 125
+            && sent["size"] == 90));
+        assert!(sent.iter().any(|sent| sent["op"] == "stop" && sent["source"] == "Lens"));
         assert!(sent
             .iter()
             .any(|sent| sent["op"] == "set" && sent["layers"][0]["size"] == 120));
@@ -1321,4 +1338,101 @@ fn a_camera_is_kept_quick_only_after_a_yes_and_again_after_each_start() {
         soon().await;
         assert!(studio.asked().is_empty());
     });
+}
+
+#[test]
+fn effects_require_support_and_validate_before_play() {
+    let _guard = guard();
+    let (engine, studio) = studio(&[]);
+    run(async move {
+        let ask = |op: &str| json!({"op":op,"effect":"bonk","camera":"Lens"});
+        assert_eq!(
+            request(&engine, &ask("play")).await.unwrap_err(),
+            tr("face.effect.update")
+        );
+        studio.effects.set(true);
+        assert_eq!(
+            request(&engine, &ask("effect")).await.unwrap()["art"]["effect"]["duration"],
+            2
+        );
+        assert_eq!(request(&engine, &ask("check_effect")).await.unwrap()["valid"], true);
+        assert_eq!(
+            request(&engine, &ask("preview_effect")).await.unwrap()["drawnHead"],
+            true
+        );
+        assert!(request(&engine, &json!({"op":"save_effect","name":"Broken","art":{}}))
+            .await
+            .is_err());
+        assert!(request(&engine, &json!({"op":"play","effect":"bonk","speed":0}))
+            .await
+            .is_err());
+        assert!(studio.asked().iter().all(|data| data["op"] != "play"));
+        request(&engine, &ask("play")).await.unwrap();
+        request(&engine, &ask("stop")).await.unwrap();
+        assert_eq!(studio.asked().last().unwrap()["op"], "stop");
+    });
+}
+
+#[test]
+fn obs_gallery_accepts_an_editor_design_and_works_before_listing() {
+    let _guard = guard();
+    let (engine, studio) = studio(&[]);
+    run(async move {
+        assert_eq!(layer(&json!({"look":"obs_moon"})).unwrap()["look"], "obs_moon");
+        assert!(layer(&json!({"look":"obs_../bad"})).is_err());
+        assert!(request(&engine, &json!({"op":"save_design","look":"cat"}))
+            .await
+            .is_err());
+        request(&engine, &json!({"op":"write","name":"Moon","art":{"tone":{"gray":1}}}))
+            .await
+            .unwrap();
+        let result = request(&engine, &json!({"op":"save_design","look":"own:Moon"}))
+            .await
+            .unwrap();
+        assert_eq!(result["design"], "obs_moon");
+        assert!(result["id"].is_null());
+        let sent = studio.asked().pop().unwrap();
+        assert_eq!(sent["name"], "Moon");
+        assert_eq!(sent["design"], json!(design::path("Moon").unwrap().unwrap()));
+        design::remove("Moon").unwrap();
+    });
+}
+
+#[test]
+fn what_was_imported_in_obs_is_in_the_pickers_and_on_the_page() {
+    let _guard = guard();
+    let (engine, studio) = studio(&[]);
+    run(async move {
+        studio.imported.set(true);
+        event(&engine, "local", "gallery", &json!({"source": ""}));
+        soon().await;
+        assert_eq!(studio.asked().len(), 1);
+        let named = |key: &str, id: &str| {
+            crate::catalog::choices(key)
+                .into_iter()
+                .find(|c| c.0 == id)
+                .map(|c| c.1)
+        };
+        assert_eq!(named("obs.face_looks", "obs_moon").as_deref(), Some("Moon rise"));
+        assert_eq!(named("obs.face_looks", "cat"), Some(look_name("cat")));
+        assert_eq!(named("obs.face_effects", "obs_cake").as_deref(), Some("Sugar rush"));
+        assert_eq!(find_look("moon RISE").unwrap(), "obs_moon");
+        look_around(&engine, "").await.unwrap();
+        let sections = super::super::face_page::sections(&engine);
+        let tile = sections
+            .iter()
+            .flat_map(|s| s["tiles"].as_array().into_iter().flatten())
+            .find(|t| t["look"] == "obs_moon")
+            .unwrap();
+        assert_eq!(
+            (tile["label"].as_str(), tile["picture"].as_str()),
+            (Some("Moon rise"), Some("/obs/moon.png"))
+        );
+        request(&engine, &json!({"op":"play","effect":"sugar rush","camera":"Lens"}))
+            .await
+            .unwrap();
+        assert_eq!(studio.asked().last().unwrap()["effect"], "obs_cake");
+    });
+    crate::catalog::forget("obs.face_looks");
+    crate::catalog::forget("obs.face_effects");
 }

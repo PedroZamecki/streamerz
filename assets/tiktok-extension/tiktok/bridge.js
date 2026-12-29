@@ -10,7 +10,7 @@ const POPUP_URL = "popup/popup.html";
 const RULES = [1, 2, 3, 4, 5, 6];
 const SETUP_RE = /^file:\/\/.*\/tiktok-setup\.html([?#]|$)/;
 const TIKTOK_HANDLE_RE = /^[a-zA-Z0-9._]{1,64}$/;
-// A lost connection is tried again soon, a little later each time (the minute alarm stays as the
+// A lost connection is tried again soon, a little later each time (the half-minute alarm stays as the
 // backstop for when the browser had put this worker to sleep).
 const RETRY = [1000, 2000, 5000, 10000, 30000];
 // How long the hidden TikTok page outlives a lost connection to Streamerz: loading it again takes seconds.
@@ -88,7 +88,12 @@ export function createBridge(env) {
   let ws = null;
   let creating = null;
   let generation = 0;
-  let connecting = false;
+  // One deadline covers storage, opening the socket and waiting for the desktop's hello.
+  let connecting = null;
+  function endAttempt() {
+    if (connecting != null) clearTimeout(connecting);
+    connecting = null;
+  }
   let pingTimer = null;
   let retries = 0;
   let retryTimer = null;
@@ -173,6 +178,7 @@ export function createBridge(env) {
   }
 
   function disconnect() {
+    endAttempt();
     stopPing();
     if (!ws) return;
     const old = ws;
@@ -188,6 +194,7 @@ export function createBridge(env) {
   // The connection to Streamerz went without being asked to. The TikTok page waits for it to come back.
   function dropped(socket) {
     if (ws !== socket) return;
+    endAttempt();
     socket.onclose = null;
     try { socket.close(); } catch {}
     stopPing();
@@ -675,17 +682,31 @@ export function createBridge(env) {
 
   async function connect({ fresh = false } = {}) {
     if (fresh) refusedProtocol = false;
-    if (ws || connecting || refusedProtocol) return;
-    connecting = true;
+    if (ws || connecting != null || refusedProtocol) return;
+    const attempt = connecting = setTimeout(() => {
+      if (connecting !== attempt) return;
+      if (ws) dropped(ws);
+      else {
+        endAttempt();
+        retrySoon();
+      }
+    }, 12000);
     // This is the attempt the timer was waiting for: the alarm and the timer never both try.
     if (retryTimer != null) { clearTimeout(retryTimer); retryTimer = null; }
     let s;
     try {
       s = await settings();
-      if (s) await openLedger();
-    } finally { connecting = false; }
-    if (ws) return;
+      if (s && connecting === attempt) await openLedger();
+    } catch {
+      if (connecting === attempt) {
+        endAttempt();
+        retrySoon();
+      }
+      return;
+    }
+    if (connecting !== attempt) return;
     if (!s) {
+      endAttempt();
       state.update({ connection: "disconnected", pairing: unreadable ? "unavailable" : "notPaired" });
       return;
     }
@@ -693,6 +714,8 @@ export function createBridge(env) {
     let socket;
     try { socket = new Socket(s.url); }
     catch {
+      endAttempt();
+      retrySoon();
       state.update({ connection: "disconnected", pairing: "saved", ...at });
       return;
     }
@@ -704,6 +727,7 @@ export function createBridge(env) {
     const accept = () => {
       if (paired) return;
       paired = true;
+      endAttempt();
       retries = 0;
       state.record("desktop.connected");
       state.update({ connection: "connected", pairing: "paired" });
@@ -713,9 +737,9 @@ export function createBridge(env) {
       if (ws !== socket) return;
       stopPing();
       pingTimer = setInterval(() => {
-        if (ws === socket && socket.readyState === Socket.OPEN) {
-          try { ping(); } catch {}
-        }
+        if (ws !== socket) return;
+        if (socket.readyState !== Socket.OPEN) return dropped(socket);
+        try { ping(); } catch { dropped(socket); }
       }, 20000);
       const hello = { op: "hello", token: s.token, protocol: PROTOCOL,
         version: ext.runtime.getManifest().version, features: FEATURES };
@@ -740,7 +764,7 @@ export function createBridge(env) {
       try { reply = await handle(m); } catch (err) { reply = { error: String(err.message || err), code: err.code }; }
       if (ws === socket && socket.readyState === Socket.OPEN) socket.send(JSON.stringify({ id: m.id, ...reply }));
     };
-    socket.onerror = () => {};
+    socket.onerror = () => dropped(socket);
     socket.onclose = () => dropped(socket);
   }
 

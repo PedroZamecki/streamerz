@@ -210,6 +210,19 @@ pub struct ObsHandle {
     connections: Arc<std::sync::RwLock<HashMap<String, Arc<AtomicBool>>>>,
 }
 
+// obs-websocket can identify clients while OBS is still loading its collection.
+// Code 207 explicitly refuses the request before dispatch. Only retry reads.
+const NOT_READY: &str = "OBS is not ready (207)";
+
+fn retry_read(kind: &str, data: &Value) -> bool {
+    kind.starts_with("Get")
+        || (kind == "CallVendorRequest"
+            && matches!(
+                data["requestType"].as_str(),
+                Some("get_outputs" | "get_canvas" | "list_targets" | "status" | "version" | "outputs")
+            ))
+}
+
 impl crate::ports::ObsPort for ObsHandle {
     fn send_request<'a>(
         &'a self,
@@ -218,21 +231,35 @@ impl crate::ports::ObsPort for ObsHandle {
         request_data: Value,
     ) -> crate::ports::Fut<'a, Result<Value, String>> {
         Box::pin(async move {
-            crate::runner::ask(
-                &self.tx,
-                crate::runner::ReplyErrors {
-                    down: "OBS runner is down",
-                    cancelled: "OBS request cancelled",
-                    timeout: Some((Duration::from_secs(30), "OBS request timed out")),
-                },
-                |resp| ObsCmd::Request {
-                    connection_id: connection_id.map(String::from),
-                    request_type: request_type.to_string(),
-                    request_data,
-                    resp,
-                },
-            )
-            .await
+            let send = |request_data| {
+                crate::runner::ask(
+                    &self.tx,
+                    crate::runner::ReplyErrors {
+                        down: "OBS runner is down",
+                        cancelled: "OBS request cancelled",
+                        timeout: Some((Duration::from_secs(30), "OBS request timed out")),
+                    },
+                    |resp| ObsCmd::Request {
+                        connection_id: connection_id.map(String::from),
+                        request_type: request_type.to_string(),
+                        request_data,
+                        resp,
+                    },
+                )
+            };
+            if retry_read(request_type, &request_data) {
+                // The page waits for these, so not for long: `once_ready` reads again when OBS has loaded.
+                let mut retries = 0;
+                let started = tokio::time::Instant::now();
+                while started.elapsed() < Duration::from_secs(8) {
+                    let result = send(request_data.clone()).await;
+                    if !matches!(&result, Err(error) if error == NOT_READY) {
+                        return result;
+                    }
+                    tokio::time::sleep(crate::http::reconnect_delay(&mut retries, 32) / 16).await;
+                }
+            }
+            send(request_data).await
         })
     }
 
@@ -664,9 +691,7 @@ async fn run_conn_loop(
                                                 field_matches(t, "connectionId", &info.id)
                                             });
                                             engine.emit("Obs", "Connected", || &args);
-                                            crate::core::preflight::on_obs_connected(&engine, &info.id);
-                                            crate::core::face::returned(&engine, &info.id);
-                                            schedule_catalog(&engine, &info.id, CATALOG_ALL);
+                                            tokio::task::spawn_local(once_ready(engine.clone(), info.id.clone()));
                                             break;
                                         }
                                     }
@@ -887,6 +912,32 @@ fn obs_args(info: &ObsConnInfo) -> Obj {
     a
 }
 
+/// Reads what OBS has once it finished loading. It takes connections before that and refuses every
+/// request, for as long as a plugin's own window waits for an answer. It never says when it is over,
+/// so one small question asks, and only while it is refused.
+async fn once_ready(engine: Rc<Engine>, connection: String) {
+    let Some(obs) = engine.obs() else { return };
+    let mut retries = 0;
+    while let Err(error) = obs.send_request(Some(&connection), "GetVersion", json!({})).await {
+        if error != NOT_READY {
+            break;
+        }
+        tokio::time::sleep(crate::http::reconnect_delay(&mut retries, 20) / 4).await;
+    }
+    // Closed meanwhile: the next connection asks again.
+    if !obs.is_connected(Some(&connection)) {
+        return;
+    }
+    crate::core::preflight::on_obs_connected(&engine, &connection);
+    crate::core::face::returned(&engine, &connection);
+    schedule_catalog(&engine, &connection, CATALOG_ALL);
+    if retries > 0 && crate::core::obs_studio::active() {
+        // The page is open, and read nothing yet.
+        crate::core::obs_studio::refresh(&engine).await;
+        crate::host::changed();
+    }
+}
+
 /// Coalesces rapid scene/input bursts per connection into one scoped catalog refresh.
 fn schedule_catalog(engine: &Rc<Engine>, connection: &str, mask: u8) {
     let start = CATALOG.with_borrow_mut(|all| {
@@ -1002,7 +1053,7 @@ fn fire_disconnected(engine: &Rc<Engine>, info: &ObsConnInfo) {
     crate::core::outputs::reset_connection(&info.id);
     crate::core::outputs::forget_streaming(&info.id);
     crate::core::obs_studio::disconnected(&info.id);
-    crate::core::stream::obs_changed();
+    crate::core::stream::outputs_changed(engine);
     let args = obs_args(info);
     SEEN.with_borrow_mut(|m| {
         if let Some(entry) = m.get_mut(&info.id) {
@@ -1092,12 +1143,11 @@ pub(crate) fn handle_obs_message(
                 let kind = d.pointer("/eventData/eventType").and_then(Value::as_str).unwrap_or("");
                 let handled_by_preflight =
                     (vendor == "aitum-multistream" || vendor == "aitum-stream-suite") && kind == "output_started";
-                if kind.contains("start") || kind.contains("stop") {
+                if kind.contains("start") || kind.contains("stop") || kind.contains("reconnect") {
                     // A plugin makes its outputs as they start: the editors' picker offers them from then on.
                     schedule_catalog(engine, &info.id, CATALOG_OUTPUTS);
                     if !handled_by_preflight {
-                        let refresh = crate::core::outputs::refresh_streaming(engine.clone(), info.id.clone());
-                        tokio::task::spawn_local(refresh);
+                        crate::core::stream::outputs_changed(engine);
                     }
                 }
             }
@@ -1183,16 +1233,15 @@ pub(crate) fn handle_obs_message(
                         crate::core::preflight::on_obs_stream_starting(engine, &info.id, None);
                         return;
                     }
+                    crate::core::stream::outputs_changed(engine);
                     if state != "OBS_WEBSOCKET_OUTPUT_STARTED" && state != "OBS_WEBSOCKET_OUTPUT_STOPPED" {
                         return;
                     }
                     let active = state == "OBS_WEBSOCKET_OUTPUT_STARTED";
                     let info_id = info.id.clone();
                     let args = args.unwrap_or_default();
-                    tokio::task::spawn_local(crate::core::outputs::refresh_streaming(engine.clone(), info.id.clone()));
                     if active {
                         engine.notify_stream_started();
-                        crate::core::stream::obs_changed();
                         engine.fire(
                             T_OBS_STREAMING_STARTED,
                             "ObsStreamingStarted",
@@ -1203,7 +1252,6 @@ pub(crate) fn handle_obs_message(
                         );
                         engine.emit("Obs", "StreamingStarted", || &args);
                     } else {
-                        crate::core::stream::obs_changed();
                         engine.fire(
                             T_OBS_STREAMING_STOPPED,
                             "ObsStreamingStopped",
@@ -1221,6 +1269,7 @@ pub(crate) fn handle_obs_message(
                         .pointer("/eventData/outputState")
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    crate::core::stream::outputs_changed(engine);
                     if state != "OBS_WEBSOCKET_OUTPUT_STARTED" && state != "OBS_WEBSOCKET_OUTPUT_STOPPED" {
                         return;
                     }
@@ -1324,6 +1373,10 @@ fn answered(d: &mut Value, pending: &mut HashMap<String, oneshot::Sender<Result<
                 .unwrap_or("OBS request returned error");
             let what = d.get("requestType").and_then(Value::as_str).unwrap_or("request");
             let code = status.and_then(|s| s.get("code")).and_then(Value::as_u64).unwrap_or(0);
+            if code == 207 {
+                let _ = resp_tx.send(Err(NOT_READY.into()));
+                return;
+            }
             if !is_capability_answer(what, code, comment) {
                 crate::error(format!("OBS {what}: {comment}"));
             }
@@ -1338,13 +1391,104 @@ fn answered(d: &mut Value, pending: &mut HashMap<String, oneshot::Sender<Result<
 fn is_capability_answer(what: &str, code: u64, comment: &str) -> bool {
     const INVALID_RESOURCE_STATE: u64 = 604;
     crate::core::obs_layout::is_screenshot(what)
-        || (what == "CallVendorRequest" && comment == "No vendor was found by that name.")
+        || (what == "CallVendorRequest"
+            && matches!(
+                comment,
+                "No vendor was found by that name." | "No request was found by that name."
+            ))
         || (what.starts_with("Get") && code == INVALID_RESOURCE_STATE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_refusals_retry_reads_and_never_replay_changes() {
+        use crate::ports::ObsPort;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let obs = ObsHandle {
+            tx,
+            connections: Default::default(),
+        };
+        let answer = async {
+            for (kind, code) in [
+                ("GetSceneList", 207),
+                ("GetSceneList", 100),
+                ("CallVendorRequest", 207),
+                ("CallVendorRequest", 100),
+                ("StopStream", 207),
+            ] {
+                let Some(ObsCmd::Request { request_type, resp, .. }) = rx.recv().await else {
+                    panic!()
+                };
+                assert_eq!(kind, request_type);
+                answered(
+                    &mut json!({"requestId":"r","requestStatus":{"result":code==100,"code":code},"responseData":{"ready":true}}),
+                    &mut HashMap::from([("r".into(), resp)]),
+                );
+            }
+        };
+        let request = async {
+            for (kind, data) in [
+                ("GetSceneList", json!({})),
+                ("CallVendorRequest", json!({"requestType":"get_outputs"})),
+            ] {
+                assert_eq!(obs.send_request(None, kind, data).await.unwrap()["ready"], true);
+            }
+            assert_eq!(
+                obs.send_request(None, "StopStream", Value::Null).await.unwrap_err(),
+                NOT_READY
+            );
+            assert!(!retry_read("CallVendorRequest", &json!({"requestType":"start_output"})));
+        };
+        tokio::join!(answer, request);
+    }
+
+    #[test]
+    fn what_obs_has_is_read_once_it_finished_loading_however_long_that_takes() {
+        crate::engine::tests::run(async {
+            struct Loading(std::cell::Cell<u32>, std::cell::RefCell<Vec<String>>);
+            impl crate::ports::ObsPort for Loading {
+                fn send_request<'a>(
+                    &'a self,
+                    _: Option<&'a str>,
+                    kind: &'a str,
+                    _: Value,
+                ) -> crate::ports::Fut<'a, Result<Value, String>> {
+                    self.1.borrow_mut().push(kind.into());
+                    let left = self.0.get();
+                    self.0.set(left.saturating_sub(1));
+                    Box::pin(async move {
+                        if left > 0 {
+                            Err(NOT_READY.into())
+                        } else {
+                            Ok(json!({}))
+                        }
+                    })
+                }
+                fn is_connected(&self, _: Option<&str>) -> bool {
+                    true
+                }
+                fn connect(&self, _: Option<&str>) {}
+                fn disconnect(&self, _: Option<&str>) {}
+                fn reload(&self) {}
+            }
+            let obs = Rc::new(Loading(std::cell::Cell::new(2), Default::default()));
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            engine.set_obs(obs.clone());
+            once_ready(engine.clone(), "loading".into()).await;
+            assert_eq!(
+                obs.1.borrow()[..3],
+                ["GetVersion"; 3],
+                "nothing else is asked while it loads"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            for kind in ["GetSceneList", "GetInputList", "GetOutputList"] {
+                assert!(obs.1.borrow().iter().any(|k| k == kind), "{kind} was not read");
+            }
+        });
+    }
 
     #[tokio::test]
     async fn questions_asked_together_go_in_one_message_and_changes_alone_in_their_turn() {
@@ -2127,6 +2271,20 @@ mod tests {
             }
             assert_eq!(obs.requests("GetStreamStatus").len(), 1);
             assert!(crate::core::outputs::streaming());
+            let cached = || crate::core::stream::cached_obs_inventories()[0].1.outputs[0].active;
+            assert_eq!(cached(), Some(true));
+            obs.answer("GetStreamStatus", json!({"outputActive":false}));
+            for event in ["output_stopped", "output_reconnected"] {
+                handle_obs_message(
+                    &engine,
+                    &info,
+                    &ev("VendorEvent", json!({"vendorName":"streamerz","eventType":event})),
+                    &mut p,
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(obs.requests("GetStreamStatus").len(), 2);
+            assert_eq!(cached(), Some(false));
             fire_disconnected(&engine, &info);
         });
     }

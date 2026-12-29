@@ -222,7 +222,22 @@ def check(kind, args):
         desk.click(x - 17, options["y"] + 17)
         wait(lambda: any(e.get("hide") for e in chat.events))
         assert desk.focused()
-        tell(locked=True, x=32, y=32, width=400, height=480)
+        # Its messages are styled in it. One fast pull of the names' column, and the core is told once.
+        tell(locked=False, x=32, y=32, width=400, height=480, look="columns", design={})
+        chat.send(clear=True, line={"text": "Pull the edge", "user": "Sam", "platform": "twitch"}, style=True)
+        looks = [e for e in chat.events if "look" in e]
+        time.sleep(.3)
+        desk.hand("to", 162, 496)
+        desk.hand("down")
+        desk.hand("by", 76, 0)
+        time.sleep(.1)
+        desk.hand("up")
+        wait(lambda: len([e for e in chat.events if "look" in e]) > len(looks))
+        told = [e for e in chat.events if "look" in e][-1]
+        assert 47 <= told["look"]["design"]["nameWidth"] <= 53, told
+        assert len([e for e in chat.events if "look" in e]) == len(looks) + 1
+        assert desk.focused()
+        tell(locked=True, look="default", design={})
 
         if args.out:
             gallery(args.out, desk, chat, tell, until, base)
@@ -255,7 +270,7 @@ def check(kind, args):
         # The display is gone: it ends, and the core starts it again once there is one.
         desk.kill()
         assert chat.app.wait(5) not in (0, 101), desk.log.read_text()[-2000:]
-        print(f"{kind}: see-through, clicks, focus, on top, fade, quiet, flood, emote, lock, drag, screens passed", flush=True)
+        print(f"{kind}: see-through, clicks, focus, on top, fade, quiet, flood, emote, lock, drag, styling, screens passed", flush=True)
 
 
 def moves(chat):
@@ -275,7 +290,7 @@ def gallery(out, desk, chat, tell, until, base):
         n = len(desk.events)
         desk.refresh()
         wait(lambda: len(desk.events) > n)
-        for look in ("default", "compact", "bubble"):
+        for look in ("default", "bubble", "columns", "cards", "retro", "outline"):
             for locked in (True, False):
                 tell(look=look, locked=locked)
                 chat.send(settings=chat.settings, title="Floating chat", lockLabel="Lock", **me)

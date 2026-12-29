@@ -15,6 +15,13 @@ declare namespace Streamerz {
     art?: string;
     /** A Lucide icon name when there is neither. */
     icon?: string;
+    /** Words written on the badge, beside its picture when it has one (TikTok's labels). */
+    text?: string;
+    /** The colour behind them, and the one of its edge. */
+    back?: string;
+    edge?: string;
+    /** It goes after the name. */
+    after?: boolean;
   }
 
   /** A piece of a message: text, or an emote with its picture, modifiers, overlays or cheer bits. */
@@ -24,6 +31,8 @@ declare namespace Streamerz {
         e: string;
         u: string;
         big?: boolean;
+        /** How wide it is for its height, when it isn't square. */
+        w?: number;
         mods?: string[];
         over?: { e: string; u: string }[];
         bits?: number;
@@ -64,6 +73,8 @@ declare namespace Streamerz {
     cost?: number;
     costIcon?: string;
     pending?: boolean;
+    /** Sent from Streamerz: by the Chat page, an action or an assistant. */
+    own?: boolean;
     deleted?: boolean;
     /** Original text of a deleted message, when kept. */
     original?: string;
@@ -240,6 +251,10 @@ declare namespace Streamerz {
 
   interface Api {
     /** The overlay's settings, always the current ones. A `file` setting is an address to load. */
+    /** Resolves when the page is revealed, after at most four seconds. */
+    readonly ready: Promise<void>;
+    /** Include an asynchronous first drawing in the wait. */
+    waitFor<T>(work: T): T;
     readonly settings: Record<string, Setting>;
     /** The overlay's name. */
     readonly group: string;

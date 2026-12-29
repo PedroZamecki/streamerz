@@ -9,14 +9,19 @@ const ready = new Promise(resolve => { readyResolve = resolve; });
 // The relayed live's frames go to the background on one open port, and its heartbeats and acks come back on
 // it. A message of its own for each costs the browser about three times the work.
 let port = null;
-function push(message) {
+function push(message, again = false) {
   if (!port) {
     port = chrome.runtime.connect({ name: "relay.v1" });
     port.onMessage.addListener(request => frame.contentWindow?.postMessage({ streamerz: true, request }, origin));
     // The worker stopped: the next frame wakes it, on a new port.
     port.onDisconnect.addListener(() => { port = null; });
   }
-  port.postMessage(message);
+  // It can stop just before it says so. A new port wakes it again, and the frame isn't lost.
+  try { port.postMessage(message); } catch (e) {
+    if (again) throw e;
+    port = null;
+    push(message, true);
+  }
 }
 window.addEventListener("message", e => {
   if (e.source !== frame.contentWindow || e.origin !== origin || e.data?.streamerz !== true) return;

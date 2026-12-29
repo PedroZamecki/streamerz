@@ -10,6 +10,7 @@
 
 use crate::commands::{self, Chat};
 use crate::emote_events::Abort;
+use crate::engine::badge::Badge;
 use crate::engine::Engine;
 use crate::model::Obj;
 use crate::runner::{ask, ConnectionCommand, Handle, ReplyErrors};
@@ -504,6 +505,7 @@ impl TwitchHandle {
         use_bot: bool,
         fallback: bool,
     ) -> Result<(), String> {
+        crate::engine::chatlog::sending("twitch", &text);
         ask(&self.tx, REPLY_ERRORS, |resp| TwitchCmd::SendMessage {
             text,
             reply_id,
@@ -1793,10 +1795,10 @@ async fn run_eventsub_loop(
                     let welcome = async {
                         let mut hist = hist_fut.await;
                         for l in &mut hist {
-                            for (k, u) in &mut l.badges {
-                                if u.is_empty() {
-                                    if let Some(found) = badge_url(k) {
-                                        *u = found;
+                            for badge in &mut l.badges {
+                                if badge.url.is_empty() {
+                                    if let Some(found) = badge_url(&badge.key) {
+                                        badge.url = found;
                                     }
                                 }
                             }
@@ -2712,7 +2714,7 @@ pub fn parse_irc_recent_message(raw: &str, broadcaster_id: &str) -> Option<crate
         }
         let key = format!("{set}/{ver}");
         let url = badge_url(&key).unwrap_or_default();
-        badges.push((key, url));
+        badges.push(Badge::new(key, url));
     }
 
     let chars: Vec<char> = text.chars().collect();
@@ -6682,7 +6684,7 @@ pub(crate) mod tests {
         assert_eq!(line.color, "#00FF7F");
         assert_eq!(line.text, "hey Kappa");
         assert!(line.broadcaster && line.subscriber && line.historical);
-        assert_eq!(line.badges[0].0, "broadcaster/1");
+        assert_eq!(line.badges[0].key, "broadcaster/1");
         assert_eq!(line.emotes.len(), 1);
         assert_eq!(line.emotes[0].0, "Kappa");
     }
@@ -7186,14 +7188,8 @@ mod gif_message_tests {
             assert_eq!(
                 shared.badges,
                 vec![
-                    (
-                        "moderator/1".into(),
-                        "https://static-cdn.jtvnw.net/badges/v1/mod/3".into()
-                    ),
-                    (
-                        "subscriber/12".into(),
-                        "https://static-cdn.jtvnw.net/badges/v1/global-sub/3".into()
-                    ),
+                    Badge::new("moderator/1", "https://static-cdn.jtvnw.net/badges/v1/mod/3"),
+                    Badge::new("subscriber/12", "https://static-cdn.jtvnw.net/badges/v1/global-sub/3"),
                 ]
             );
             // Local role still reflects local badges (VIP locally, not local moderator).
@@ -7204,9 +7200,9 @@ mod gif_message_tests {
             assert!(local.source_channel.is_none());
             assert_eq!(
                 local.badges,
-                vec![(
-                    "subscriber/12".into(),
-                    "https://static-cdn.jtvnw.net/badges/v1/local-sub-12/3".into()
+                vec![Badge::new(
+                    "subscriber/12",
+                    "https://static-cdn.jtvnw.net/badges/v1/local-sub-12/3"
                 )]
             );
 

@@ -430,6 +430,7 @@ impl ActionsPage {
                     self.asked = None;
                     self.form = None;
                     window.close_dialog(cx);
+                    super::list::then_form(&value, &self.route);
                 }
                 if value["values"].is_object() {
                     super::list::show_values(&value["values"], window, cx);
@@ -479,7 +480,6 @@ impl Render for ActionsPage {
             pane.set_options(
                 Options {
                     width: left_width,
-                    icons_first: false,
                     header: true,
                     in_header: true,
                     ..Options::default()
@@ -512,6 +512,8 @@ impl Render for ActionsPage {
                     Options {
                         width: right_width,
                         idle,
+                        // A few rows always, however many lines the buttons under them take.
+                        list_height: if stacked { 72. } else { 116. },
                         ..Options::default()
                     },
                     cx,
@@ -617,12 +619,7 @@ impl Render for ActionsPage {
                         .items_center()
                         .child(tr("actions.triggers_heading")),
                 )
-                .child(
-                    div()
-                        .h(px(if stacked { 88. } else { 152. }))
-                        .flex_shrink_0()
-                        .child(triggers.clone()),
-                )
+                .child(div().flex_shrink_0().child(triggers.clone()))
                 .child(
                     div()
                         .map(|subs| {

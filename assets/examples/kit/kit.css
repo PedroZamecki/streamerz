@@ -1,3 +1,4 @@
+@import "marks.css";
 /* What every page of the set needs. The look itself is in theme.css. */
 * { box-sizing:border-box }
 body { margin:0; overflow:hidden }
@@ -20,3 +21,29 @@ h1, h2, p { margin:0; font-weight:inherit; font-size:inherit }
 .sz-emote { height:1.3em; vertical-align:-.3em }
 .sz-picture { max-height:3em; max-width:100% }
 .sz-reply { font-size:.8em; opacity:.72 }
+
+/* The optional blocks fit around the camera in scenes.json. */
+.byline { display:flex; align-items:center; justify-content:center; gap:.7em; white-space:nowrap }
+.byline strong { font:1.5em/1.3 var(--hand) }
+.byline address { min-width:0; font-style:normal; display:flex; align-items:center; gap:.35em }
+.byline img { width:1em; height:1em; flex:none }
+section > .byline { position:absolute; top:calc(100% + 14px); left:50%; translate:-50% 0; max-width:100%; padding:0 28px }
+section.corner > .byline { font-size:21px; padding:0 14px }
+.credits { position:absolute; left:60px; right:60px; bottom:36px; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:24px }
+.credits > div { padding:10px 22px; position:relative }
+.credits small, .credits b { display:block }
+.credits b { font:40px/1.2 var(--display) }
+.messages { position:absolute; right:62px; width:464px; top:146px; height:718px; padding:24px; display:flex; flex-direction:column }
+.messages h2 { flex:none; font-size:50px }
+.messages .lines { display:flex; flex-direction:column; overflow:hidden; flex:1 }
+.messages .sz-line { font-size:27px; line-height:1.22; padding:10px 0; animation:appearLine .25s both }
+.messages .sz-name { color:var(--author,var(--ink)) !important; font-weight:800 }
+@keyframes appearLine { from { opacity:0; transform:translateX(-12px) } }
+.arrival { position:absolute; top:48px; right:56px; width:730px; padding:24px 36px; animation:leave 5s both }
+.arrival header { display:flex; align-items:center; font-size:34px }
+.arrival b { display:block; line-height:1.2 }
+.vertical .messages { top:902px; left:54px; width:972px; height:688px; padding:24px 46px }
+.vertical .messages .sz-line { font-size:40px }
+.vertical .credits { grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; bottom:50px }
+.vertical .credits small { font-size:29px }
+.vertical .arrival { top:80px; right:80px; width:920px; font-size:40px }

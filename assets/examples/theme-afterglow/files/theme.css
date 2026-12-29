@@ -1,3 +1,4 @@
+@import "marks.css";
 * { box-sizing:border-box }
 body { margin:0; overflow:hidden }
 [hidden] { display:none !important }
@@ -108,3 +109,5 @@ aside::after { content:""; width:26px; height:56px; background:repeating-linear-
 [data-canvas=vertical] article { padding-top:300px }
 [data-canvas=vertical] h1 { font-size:165px }
 [data-canvas=vertical] article footer { bottom:225px }
+
+main { --mark:linear-gradient(#fff799,#ff96cc 45%,#83eaff 55%,#3fafee); --tilt:skewX(-10deg) }

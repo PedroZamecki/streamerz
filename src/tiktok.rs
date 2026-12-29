@@ -4,6 +4,7 @@
 
 use crate::commands::Chat;
 use crate::core::status::{record_failure, Failure};
+use crate::engine::badge::Badge;
 use crate::engine::chatlog::{local_hhmm, normalize_line_emotes, Line};
 use crate::engine::Engine;
 use crate::model::Obj;
@@ -103,6 +104,9 @@ pub struct TikTokConfig {
     pub manual_connect: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub bridge_token: String,
+    /// Only the name picked in Accounts. The program and enabled profile are checked on each use.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub bridge_browser: String,
     /// The title for the next live, set while offline: TikTok makes each live a new room, so
     /// Streamerz sets it through the browser extension when the live starts.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -113,6 +117,9 @@ pub struct TikTokConfig {
     /// Read the live through a hidden Chromium too (off: it costs a browser while live).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub browser_feed: bool,
+    /// Don't start the browser in the background when its link is lost during a live.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub browser_reopen_off: bool,
     /// The wait between two messages sent to TikTok, in milliseconds (none: `SEND_GAP_MS`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub send_gap_ms: Option<u64>,
@@ -142,9 +149,11 @@ struct StoredTikTokConfig {
     channel: String,
     manual_connect: bool,
     bridge_token: String,
+    bridge_browser: String,
     next_title: String,
     extension_feed_off: bool,
     browser_feed: bool,
+    browser_reopen_off: bool,
     send_gap_ms: Option<u64>,
     broadcaster: Option<LegacyAccount>,
 }
@@ -166,9 +175,11 @@ impl From<StoredTikTokConfig> for TikTokConfig {
             channel,
             manual_connect: old.manual_connect,
             bridge_token: old.bridge_token,
+            bridge_browser: old.bridge_browser,
             next_title: old.next_title,
             extension_feed_off: old.extension_feed_off,
             browser_feed: old.browser_feed,
+            browser_reopen_off: old.browser_reopen_off,
             send_gap_ms: old.send_gap_ms,
         }
     }
@@ -417,6 +428,7 @@ impl Runner {
                     self.engine.chat_polls_clear("tiktok");
                     self.engine.chat_unpinned("tiktok", "");
                     crate::host::polls_changed();
+                    self.engine.tiktok_bridge.stop_recovery();
                     self.shared.set(TikTokStatus::Disconnected);
                     crate::say("TikTok: disconnected".into());
                 }
@@ -480,6 +492,7 @@ impl Runner {
                         } else {
                             format!("@{channel} isn't live, waiting")
                         };
+                        engine.tiktok_bridge.stop_recovery();
                         shared.set(TikTokStatus::Standby(label));
                         if let Some(since) = obs {
                             warn_obs_waiting(&mut warned_for, since, || {
@@ -511,6 +524,7 @@ impl Runner {
                             said.clone_from(&msg);
                             standby_logged = false;
                         }
+                        engine.tiktok_bridge.stop_recovery();
                         shared.set(TikTokStatus::Error(msg));
                         record_failure("tiktok", Failure::NotFound);
                         180
@@ -1082,6 +1096,7 @@ async fn live(
 fn joined(engine: &Rc<Engine>, channel: &str, room: u64, shared: &Shared) {
     engine.chat_welcome("tiktok", Vec::new());
     shared.set(TikTokStatus::Connected(format!("live @{channel}")));
+    crate::tiktok_bridge::recover(engine, false);
     crate::say(format!("TikTok: connected to @{channel}'s live (room {room})"));
     engine.settle_role("tiktok");
     engine.chat_stream("tiktok", true);
@@ -1112,6 +1127,8 @@ fn joined(engine: &Rc<Engine>, channel: &str, room: u64, shared: &Shared) {
         engine.emit("TikTok", "StreamOnline", || &args);
         engine.reset_first_words(Some("tiktok"));
         crate::core::stream::tiktok_live_started(engine);
+    } else {
+        crate::core::stream::tiktok_title_ready(engine);
     }
     engine.fire(T_TIKTOK_CONNECTED, "TikTokConnected", "TikTok", "tiktok", &args, |_| {
         true
@@ -1140,32 +1157,36 @@ fn is_prejoin_comment(d: &Value, joined_sec: u64) -> bool {
     ts > 0 && ts.saturating_add(2) < joined_sec
 }
 
-/// Extract TikTok badge list (platform CDN images + role badges) and TikTok Live dark-mode username color.
-pub fn tiktok_badges_and_color(channel: &str, d: &Value) -> (Vec<(String, String)>, String) {
+/// The badges of a TikTok event's sender, and the colour of their name. The ones TikTok sends are used as they
+/// are; a role it says without a badge for it gets the drawing Streamerz has.
+pub fn tiktok_badges_and_color(channel: &str, d: &Value) -> (Vec<Badge>, String) {
     let unique_id = d["uniqueId"].as_str().unwrap_or("");
     let broadcaster = !channel.is_empty() && unique_id.eq_ignore_ascii_case(channel);
     let moderator = d["isModerator"].as_bool().unwrap_or(false);
     let subscriber = d["isSubscriber"].as_bool().unwrap_or(false);
     let friend = d["followRole"].as_u64() == Some(2);
 
-    let mut badges: Vec<(String, String)> = Vec::new();
-    if broadcaster {
-        badges.push(("tiktok:host".into(), String::new()));
-    } else if moderator {
-        badges.push(("tiktok:moderator".into(), String::new()));
+    let mut badges: Vec<Badge> = match d["badgeList"].as_array() {
+        Some(list) => list.iter().filter_map(Badge::from_arg).collect(),
+        None => d["badgeUrls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|url| Badge::new("tiktok:badge", url))
+            .collect(),
+    };
+    badges.retain(|badge| badge.url.is_empty() || badge.url.starts_with("https://"));
+    let has = |badges: &[Badge], kinds: &[&str]| badges.iter().any(|b| kinds.contains(&&b.key[..]));
+    let role = if broadcaster { "tiktok:host" } else { "tiktok:moderator" };
+    if (broadcaster || moderator) && !has(&badges, &[role]) {
+        badges.insert(0, Badge::new(role, ""));
     }
-    let mut has_img_badge = false;
-    for u in d["badgeUrls"].as_array().into_iter().flatten() {
-        if let Some(url) = u.as_str().filter(|u| u.starts_with("https://")) {
-            badges.push(("tiktok:badge".into(), url.to_string()));
-            has_img_badge = true;
-        }
+    if subscriber && !has(&badges, &["tiktok:subscriber", "tiktok:fans", "tiktok:badge"]) {
+        badges.push(Badge::new("tiktok:subscriber", ""));
     }
-    if subscriber && !has_img_badge {
-        badges.push(("tiktok:subscriber".into(), String::new()));
-    }
-    if friend && !broadcaster {
-        badges.push(("tiktok:friend".into(), String::new()));
+    if friend && !broadcaster && !has(&badges, &["tiktok:friend"]) {
+        badges.push(Badge::new("tiktok:friend", ""));
     }
 
     let color = if broadcaster {
@@ -1345,15 +1366,14 @@ pub fn handle_tiktok_event(engine: &Rc<Engine>, channel: &str, event: &str, d: &
     args.insert("user".into(), user.clone().into());
     args.insert("channel".into(), channel.into());
     let (badges, color) = tiktok_badges_and_color(channel, d);
+    // The site shows them on what a person does too, not only on what they say.
+    if matches!(event, "chat" | "gift" | "follow" | "share" | "subscribe") {
+        args.insert("badges".into(), badges.iter().map(Badge::arg).collect());
+    }
     match event {
         "chat" => {
             args.insert("message".into(), s("comment").into());
             args.insert("color".into(), color.into());
-            let badge_json: Vec<Value> = badges
-                .iter()
-                .map(|(k, url)| json!({ "key": k, "name": k, "imageUrl": url }))
-                .collect();
-            args.insert("badges".into(), Value::Array(badge_json));
         }
         "gift" => {
             gifts::observe(d);
@@ -1713,14 +1733,22 @@ pub mod tests {
         });
         let (badges, color) = tiktok_badges_and_color("streamer", &d);
         assert_eq!(color, "#25F4EE");
-        assert_eq!(badges[0].0, "tiktok:moderator");
+        assert_eq!(badges[0], Badge::new("tiktok:moderator", ""));
         assert_eq!(
             badges[1],
-            (
-                "tiktok:badge".into(),
-                "https://p16-webcast.tiktokcdn.com/sub_lv1.png".into()
-            )
+            Badge::new("tiktok:badge", "https://p16-webcast.tiktokcdn.com/sub_lv1.png")
         );
+
+        // The platform's own badge of a role takes the place of ours.
+        let own = Badge::new("tiktok:moderator", "https://p16-webcast.tiktokcdn.com/moderator.png");
+        let mut d = d;
+        d["badgeList"] = json!([
+            own.arg(),
+            Badge::new("tiktok:fans", "https://p16-webcast.tiktokcdn.com/fans.png").arg()
+        ]);
+        let (badges, _) = tiktok_badges_and_color("streamer", &d);
+        assert_eq!(badges.len(), 2);
+        assert_eq!(badges[0], own);
     }
 
     /// A chat from TikTok's wire format runs a command, as the real stream would.

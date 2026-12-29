@@ -10,6 +10,13 @@
 //! - Linux on Wayland, clicks: the mice themselves (`devinput`), once the user allows it: Wayland gives
 //!   no program the clicks made in other windows.
 
+mod layout;
+pub mod shortcut;
+
+#[cfg(not(windows))]
+pub use layout::Layout;
+pub use layout::{by_code, by_name, offered};
+
 use crate::engine::Engine;
 use crate::model::Obj;
 use serde_json::{json, Value};
@@ -27,7 +34,8 @@ pub const ALT: i64 = 8;
 
 /// A key: SharpHook's code, its name, its X keysym name (the portal's and Hyprland's), the
 /// Windows virtual key, and the Linux evdev code (a key's place on the keyboard, read from
-/// the device where nothing else can give the key).
+/// the device where nothing else can give the key). `layout` says what this keyboard prints on it.
+#[derive(Clone)]
 pub struct Key {
     pub code: i64,
     pub name: String,
@@ -140,15 +148,17 @@ pub fn keys() -> &'static [Key] {
             (-8160, "Mute", "XF86AudioMute", 0xad, 113),
             (-8144, "Volume Down", "XF86AudioLowerVolume", 0xae, 114),
             (-8146, "Volume Up", "XF86AudioRaiseVolume", 0xaf, 115),
+            // Known by their place, without a keysym: on Linux the sign there is the key. The last two are the
+            // Brazilian keyboard's own, which SharpHook has no code for.
+            (153, "Key 102", "", 0xe2, 86),
+            (3585, "Key 8", "", 0xdf, 0),
+            (0x30c1, "Key C1", "", 0xc1, 89),
+            (0x30c2, "Num C2", "", 0xc2, 121),
         ] {
             v.push(k(code, name, keysym, vk, evdev));
         }
         v
     })
-}
-
-pub fn by_code(code: i64) -> Option<&'static Key> {
-    keys().iter().find(|k| k.code == code)
 }
 
 /// The mask with right-hand modifiers counted as left ones.
@@ -190,7 +200,7 @@ pub fn keys_field(code: i64, mask: i64) -> (Value, Value) {
             json!({"key": key, "label": name, "widget": {"kind": "bool"}, "value": on, "line": 0})
         })
         .collect();
-    let list: Vec<Value> = keys()
+    let list: Vec<Value> = offered(code)
         .iter()
         .map(|k| json!({"id": k.code.to_string(), "label": k.name}))
         .collect();
@@ -198,7 +208,10 @@ pub fn keys_field(code: i64, mask: i64) -> (Value, Value) {
         json!({"key": "key", "label": tr("field.key"), "widget": {"kind": "text"}, "value": value["key"],
         "choices": list, "strict": true, "allowEmpty": code == 0, "line": 1}),
     );
-    (json!({"kind": "parts", "parts": parts}), value)
+    (
+        json!({"kind": "parts", "parts": parts, "shortcut":shortcut::trigger(code,mask)}),
+        value,
+    )
 }
 
 /// The part of a trigger's form that says how it is caught here, with the button that allows reading
@@ -251,7 +264,10 @@ pub async fn change_access(req: &Value) -> Result<Value, String> {
 
 /// "Ctrl+Shift+F14", as the form shows it.
 pub fn label(code: i64, mask: i64) -> String {
-    let key = by_code(code).map_or_else(|| format!("key {code}"), |k| k.name.clone());
+    if code == 0 {
+        return crate::i18n::tr("floating.off").to_owned();
+    }
+    let key = by_code(code).map_or_else(|| format!("key {code}"), |k| k.name);
     let mut parts: Vec<String> = MODS
         .iter()
         .filter(|m| norm(mask) & m.0 != 0)
@@ -401,12 +417,31 @@ pub fn hyprland_lua() -> bool {
 /// Running listeners.
 #[derive(Default)]
 pub struct Live {
+    recording: bool,
     combos: Vec<(i64, i64)>,
     mouse: bool,
     #[cfg(not(windows))]
     task: Option<crate::emote_events::Abort>,
     #[cfg(windows)]
     thread: Option<win::Listener>,
+}
+
+/// Owned by one renderer pipe. Even a cancelled serve future puts the shortcuts back.
+pub struct Recording(Rc<Engine>);
+
+impl Recording {
+    pub fn start(engine: &Rc<Engine>) -> Self {
+        engine.hotkeys.borrow_mut().recording = true;
+        engine.hotkeys_sync();
+        Self(engine.clone())
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.0.hotkeys.borrow_mut().recording = false;
+        self.0.hotkeys_sync();
+    }
 }
 
 impl Engine {
@@ -442,7 +477,11 @@ impl Engine {
 
     /// Start, change or stop listening to match the triggers (cheap when nothing changed).
     pub fn hotkeys_sync(self: &Rc<Self>) {
-        let (combos, mouse) = self.hotkeys_wanted();
+        let (combos, mouse) = if self.hotkeys.borrow().recording {
+            (Vec::new(), self.uses_trigger(T_MOUSE_CLICK))
+        } else {
+            self.hotkeys_wanted()
+        };
         let mut live = self.hotkeys.borrow_mut();
         if live.combos == combos && live.mouse == mouse {
             return;
@@ -475,6 +514,10 @@ impl Engine {
 
     /// A combination was pressed: the Hotkey Press triggers for it.
     pub fn fire_hotkey(self: &Rc<Self>, code: i64, mask: i64) {
+        // A press already queued by the old listener must not run an action during capture.
+        if self.hotkeys.borrow().recording {
+            return;
+        }
         let n = norm(mask);
         let targets: Vec<_> = self
             .config()
@@ -594,10 +637,10 @@ async fn devices(e: Rc<Engine>, mouse: bool, combos: Vec<(i64, i64)>) {
         move |ev| match ev {
             Ev::Click(b, n) => drop(tx.send((b, n))),
             Ev::Key(code, mods) => {
-                if let Some(k) = keys().iter().find(|k| k.evdev == code) {
-                    if let Some(&(c, m)) = combos.iter().find(|(c, m)| *c == k.code && norm(*m) == mods) {
-                        e.fire_hotkey(c, m);
-                    }
+                // A form's key is the sign on it, so the layout says which one was pressed.
+                let hit = |&&(c, m): &&(i64, i64)| norm(m) == mods && layout::evdev_is(c, code);
+                if let Some(&(c, m)) = combos.iter().find(hit) {
+                    e.fire_hotkey(c, m);
                 }
             }
         }
@@ -1126,7 +1169,9 @@ mod win {
                         mods |= flag;
                     }
                 }
-                if RegisterHotKey(window, i as i32 + 1, mods, u32::from(key.vk)) == 0 {
+                if key.vk == 0 {
+                    crate::warn(format!("Hotkeys: this keyboard has no {}", key.name));
+                } else if RegisterHotKey(window, i as i32 + 1, mods, u32::from(key.vk)) == 0 {
                     crate::warn(format!("Hotkeys: {} is taken by another program", label(k, m)));
                 }
             }
@@ -1207,6 +1252,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn losing_the_recorder_restores_the_current_shortcuts() {
+        use crate::core::floating;
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions":[]}));
+            let set = |code| {
+                floating::request(
+                    &e,
+                    &json!({"op":"set","settings":{
+                        "enabled":true, "locked":false, "keyCode":code, "modifierMask":3
+                    }}),
+                )
+                .unwrap();
+                e.hotkeys_sync();
+            };
+            set(76);
+            assert_eq!(e.hotkeys.borrow().combos, [(76, 3)]);
+            let pipe = Recording::start(&e);
+            set(77);
+            assert!(e.hotkeys.borrow().combos.is_empty());
+            e.fire_hotkey(77, 3);
+            let locked = || floating::request(&e, &json!({})).unwrap()["settings"]["locked"].clone();
+            assert_eq!(locked(), false);
+            drop(pipe);
+            assert_eq!(e.hotkeys.borrow().combos, [(77, 3)]);
+            e.fire_hotkey(77, 3);
+            assert_eq!(locked(), true);
+            set(0);
+        });
+    }
+
+    #[test]
     fn every_modifier_has_its_check_box() {
         for mask in 0..16 {
             let (widget, value) = keys_field(65, mask);
@@ -1269,7 +1346,7 @@ mod tests {
         assert_eq!(hyprland_modmask(CTRL | SHIFT << 4), 5);
         assert_eq!(hyprland_modmask(ALT | META), 72);
         assert_eq!(parse_id(&id(-4095, 3)), Some((-4095, 3)));
-        assert_eq!(by_code(112).map(|k| k.name.as_str()), Some("F1"));
+        assert_eq!(by_code(112).map(|k| k.name).as_deref(), Some("F1"));
         assert_eq!(by_code(81).map(|k| k.vk), Some(0x51));
         // Codes are unique.
         let mut codes: Vec<i64> = keys().iter().map(|k| k.code).collect();
@@ -1277,10 +1354,11 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), keys().len());
         // So are the evdev codes, and the ones read from a keyboard match the names.
-        let mut ev: Vec<u16> = keys().iter().map(|k| k.evdev).collect();
+        let mut ev: Vec<u16> = keys().iter().map(|k| k.evdev).filter(|e| *e != 0).collect();
+        let known = ev.len();
         ev.sort_unstable();
         ev.dedup();
-        assert_eq!(ev.len(), keys().len());
+        assert_eq!(ev.len(), known);
         let evdev = |name: &str| keys().iter().find(|k| k.name == name).map(|k| k.evdev);
         assert_eq!(
             (evdev("Q"), evdev("A"), evdev("Z"), evdev("M")),
