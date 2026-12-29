@@ -19,6 +19,8 @@ JOURNEYS = {"shortcuts": windows.shortcuts, "abnt2": windows.abnt2, "first": stu
 JOURNEYS["chat-links"] = chat.links
 JOURNEYS["chat-links-pt"] = chat.links_pt
 JOURNEYS["tiktok-sending"] = chat.tiktok_sending
+JOURNEYS["tiktok-refusing"] = chat.tiktok_refusing
+JOURNEYS["tiktok-refusing-pt"] = chat.tiktok_refusing_pt
 JOURNEYS["ai"] = ai.answers
 JOURNEYS["ai-pt"] = ai.answers_pt
 JOURNEYS.update(dict.fromkeys(("face", "face-absent", "face-open", "face-failure", "face-cancel"), face.face))

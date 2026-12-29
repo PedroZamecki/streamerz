@@ -11,11 +11,12 @@ env.pop("WAYLAND_DISPLAY", None)
 
 
 class Ws:
-    def __init__(self, expected_name=None):
+    def __init__(self, expected_name=None, path="/", origin="", first=None):
         self.s = socket.create_connection(("127.0.0.1", PORT), timeout=15)
         try:
             key = base64.b64encode(os.urandom(16)).decode()
-            self.s.sendall(f"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+            origin = origin and f"Origin: {origin}\r\n"
+            self.s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n{origin}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
             headers = bytearray()
             while not headers.endswith(b"\r\n\r\n"):
                 if len(headers) == 16_384:
@@ -23,6 +24,8 @@ class Ws:
                 headers.extend(self._read_exactly(1))
             if headers.split(b"\r\n", 1)[0].split()[1:2] != [b"101"]:
                 raise ConnectionError("WebSocket upgrade was refused")
+            if first is not None:
+                self.send(first)
             self.hello = self.read()
             if expected_name is not None:
                 verify_instance(self.hello, expected_name)
@@ -48,7 +51,7 @@ class Ws:
             n = struct.unpack(">Q", self._read_exactly(8))[0]
         return json.loads(self._read_exactly(n))
 
-    def ask(self, req):
+    def send(self, req):
         data = json.dumps(req).encode()
         mask = os.urandom(4)
         size = len(data)
@@ -59,6 +62,9 @@ class Ws:
         else:
             hdr = bytes([0x81, 0x80 | 127]) + struct.pack(">Q", size)
         self.s.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def ask(self, req):
+        self.send(req)
         return self.read()
 
 

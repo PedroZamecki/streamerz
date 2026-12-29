@@ -416,6 +416,13 @@ For every item:
 - [x] Website: new sample streamers (none reused from Departures), widgets that really work (music, camera, hype
   train), the sound button on the overlay preview, previews shown when loaded, smooth on phones.
 
+## 1.17.2
+
+- [x] TikTok messages keep going when TikTok stops answering its page in the browser: a new page is opened and the
+  message goes from it, once.
+- [x] A Kick reply that is refused goes as a message of its own.
+- [x] A message that fails is an error in the log, with what the platform answered and how sending had gone before it.
+
 ## Open items
 
 ### Face filters (1.17.0)
