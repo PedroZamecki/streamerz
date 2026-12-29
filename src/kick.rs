@@ -776,7 +776,7 @@ impl Runner {
         if let Some(r) = reply_id.filter(|r| !r.is_empty()) {
             body["reply_to_message_id"] = json!(r);
         }
-        post_chat(&api_url("/chat")?, &token, &body).await
+        post_message(&api_url("/chat")?, &token, body).await
     }
 
     async fn set_channel_title_api(&self, title: &str) -> Result<(), String> {
@@ -1228,9 +1228,31 @@ fn api_answer(method: &str, path: &str, r: &crate::http::Response) -> Result<Val
     if (200..300).contains(&r.status) {
         Ok(v)
     } else {
-        let msg = v["message"].as_str().map_or_else(|| r.text(), String::from);
-        Err(format!("Kick {method} {path}: HTTP {} {msg}", r.status))
+        Err(format!("Kick {method} {path}: HTTP {} {}", r.status, refusal(&v, r)))
     }
+}
+
+/// Why Kick refused, with all it says beside the message: that alone is often only "Bad Request".
+fn refusal(answer: &Value, r: &crate::http::Response) -> String {
+    let Some(message) = answer["message"].as_str() else {
+        return r.text().chars().take(300).collect();
+    };
+    let mut why = message.to_owned();
+    for (key, value) in answer.as_object().into_iter().flatten() {
+        let empty = match value {
+            Value::Null => true,
+            Value::Object(o) => o.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::String(s) => s.is_empty(),
+            _ => false,
+        };
+        if key != "message" && !empty {
+            why.push_str(&format!(", {key}: {value}"));
+        }
+    }
+    let id = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cf-ray"));
+    let id = id.map(|(_, v)| format!(" [ray {v}]")).unwrap_or_default();
+    why.chars().take(300).chain(id.chars()).collect()
 }
 
 /// Kick chat limits: 500 characters and 2048 UTF-8 bytes.
@@ -1249,6 +1271,28 @@ pub(crate) fn validate_chat_message(text: &str) -> Result<(), String> {
         return Err(format!("Kick: message exceeds {MAX_CHAT_BYTES} bytes"));
     }
     Ok(())
+}
+
+/// Sends a chat message. A reply Kick refuses (what it answers may be deleted or too old) goes once more
+/// as a message of its own: the refused one was never posted.
+async fn post_message(url: &str, token: &str, mut body: Value) -> Result<(), String> {
+    let refused = match post_chat(url, token, &body).await {
+        Err(why) if why.contains(": HTTP 400 ") || why.contains(": HTTP 404 ") => why,
+        r => return r,
+    };
+    if body
+        .as_object_mut()
+        .and_then(|b| b.remove("reply_to_message_id"))
+        .is_none()
+    {
+        return Err(refused);
+    }
+    crate::warn(format!(
+        "Kick refused a reply, sending it as a message of its own ({refused})"
+    ));
+    post_chat(url, token, &body)
+        .await
+        .map_err(|why| format!("{why}, and as a reply before that: {refused}"))
 }
 
 /// Send one chat message.
@@ -3788,6 +3832,43 @@ mod tests {
                 Err("Kick did not send the chat message".into())
             );
             server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_refused_reply_goes_as_a_message_and_kick_s_reason_is_kept() {
+        crate::engine::tests::run(async {
+            let answer = |status: &str, body: &str| -> &'static str {
+                let len = body.len();
+                format!("HTTP/1.1 {status}\r\nCF-Ray: 9ab\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}")
+                    .leak()
+            };
+            let refused = answer(
+                "400 Bad Request",
+                r#"{"message":"Bad Request","data":{"reply_to_message_id":"not found"}}"#,
+            );
+            let sent = answer("200 OK", r#"{"data":{"is_sent":true}}"#);
+            let reply = json!({"content": "hi", "reply_to_message_id": "m1"});
+            let (base, server) = http_replies(&[refused, sent]).await;
+            assert_eq!(super::post_message(&base, "t", reply.clone()).await, Ok(()));
+            let asked = server.await.unwrap();
+            assert!(asked[0].contains("reply_to_message_id") && !asked[1].contains("reply_to_message_id"));
+            // Not a reply: nothing else to try, and Kick's whole reason is told.
+            let (base, server) = http_replies(&[refused]).await;
+            assert_eq!(
+                super::post_message(&base, "t", json!({"content": "hi"}))
+                    .await
+                    .unwrap_err(),
+                r#"Kick POST /chat: HTTP 400 Bad Request, data: {"reply_to_message_id":"not found"} [ray 9ab]"#
+            );
+            assert_eq!(server.await.unwrap().len(), 1);
+            // Kick's own trouble says nothing about the message: it isn't sent again.
+            let (base, server) = http_replies(&[answer("500 Internal Server Error", "{}")]).await;
+            assert!(super::post_message(&base, "t", reply)
+                .await
+                .unwrap_err()
+                .contains("500"));
+            assert_eq!(server.await.unwrap().len(), 1);
         });
     }
 
