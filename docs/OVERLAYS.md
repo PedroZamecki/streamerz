@@ -200,7 +200,7 @@ settings form draws each kind with its own control:
 
 | Kind | Holds | Drawn as |
 | --- | --- | --- |
-| `text` | text | a box |
+| `text` | text; `accept` is `ai.agents` or `ai.models` for one of the AIs connected | a box, or the list |
 | `lines` | text of several lines (a list, one item per line) | a tall box |
 | `integer`, `number` | a number | a box |
 | `slider` | a number from `min` to `max`, in steps of `step` | a slider, with its value |

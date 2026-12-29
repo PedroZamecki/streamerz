@@ -53,6 +53,7 @@ fn meta() -> Meta {
             author: "Streamerz".into(),
             icon: "lucide:sparkles".into(),
             category: "chat".into(),
+            requires: vec!["ai".into()],
             ..Default::default()
         },
         ..Default::default()

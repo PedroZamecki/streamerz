@@ -2388,6 +2388,22 @@ pub(super) fn group_settings_form_with(config: &crate::Config, group: &str, over
                     "tip": trf("forms.list.tip", &[("columns", &cells)]),
                     "value": def.show(&value)})
             }
+            // One of the AIs connected, or a model of theirs.
+            crate::groups::Kind::Text if !def.accept.is_empty() => {
+                crate::core::ai_assistant::once::list(config, &def.accept);
+                let models = def.accept == "ai.models";
+                let known = crate::catalog::choices(&def.accept);
+                let default = (!models).then(|| (String::new(), tr("answers.default").to_owned()));
+                let choices: Vec<Value> = default
+                    .into_iter()
+                    .chain(known)
+                    .map(|(id, label)| json!({"id": id, "label": label}))
+                    .collect();
+                json!({"key": def.name, "label": label, "widget": {"kind": "text"}, "choices": choices,
+                    "strict": !models, "allowEmpty": false, "placeholder": if models { tr("answers.model_hint") } else { "" },
+                    "holds": "one of the ids listed (the catalog tool has them), or empty for the default one",
+                    "value": value.as_str().unwrap_or_default()})
+            }
             kind => json!({"key": def.name, "label": label, "widget": {"kind": "text"}, "holds": kind.name(),
                 "value": kind.show(&value)}),
         };
@@ -3769,6 +3785,12 @@ mod tests {
             assert_eq!(settings["title"], crate::templates::answers::GROUP);
             assert_eq!(settings["hint"], tr("automation.recipe_answers_about"));
             assert_eq!(fields[0]["hidden"], true);
+            // Which AI is picked from what is connected, with the default one first.
+            let agent = fields.iter().find(|field| field["key"] == "agent").unwrap();
+            assert_eq!(
+                (&agent["strict"], &agent["choices"][0]["id"]),
+                (&json!(true), &json!(""))
+            );
             // The form of a gift's thanks asks for its only setting, the reply, already.
             let (notes, then) = install("automation.template_gifts");
             assert!(!notes.as_array().unwrap().contains(&json!(next)), "{notes}");

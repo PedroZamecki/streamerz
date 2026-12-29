@@ -206,7 +206,7 @@ formulário de configurações desenha cada tipo com seu próprio controle:
 
 | Tipo | Guarda | Desenhado como |
 | --- | --- | --- |
-| `text` | texto | uma caixa |
+| `text` | texto; `accept` é `ai.agents` ou `ai.models` para uma das IAs conectadas | uma caixa, ou a lista |
 | `lines` | texto de várias linhas (uma lista, um item por linha) | uma caixa alta |
 | `integer`, `number` | um número | uma caixa |
 | `slider` | um número de `min` a `max`, em passos de `step` | um controle deslizante, com o valor |

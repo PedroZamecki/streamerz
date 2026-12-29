@@ -399,7 +399,8 @@ pub struct Def {
     /// Shown in the form only while another setting (a choice or a check box) has this value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_if: Option<ShowIf>,
-    /// What a `file` may be: `image`, `sound`, `video` or `font` (empty: any file).
+    /// What a `file` may be: `image`, `sound`, `video` or `font` (empty: any file). On a `text`, the list it is
+    /// picked from: `ai.agents` or `ai.models`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub accept: String,
     /// The columns of a `list`: each a setting of a simple kind (its `default` fills a new row).
@@ -804,7 +805,7 @@ pub fn control_values(c: &Config, group: &str) -> Value {
     )
 }
 
-pub const REQUIRES: &[&str] = &["twitch", "youtube", "kick", "tiktok", "obs", "spotify", "pear"];
+pub const REQUIRES: &[&str] = &["twitch", "youtube", "kick", "tiktok", "obs", "spotify", "pear", "ai"];
 
 /// The categories the Templates page sorts by. Another one is kept as given and shown as Other.
 pub const CATEGORIES: &[&str] = &["chat", "music", "alerts", "overlays", "tools", "other"];
@@ -1116,9 +1117,10 @@ impl Meta {
                 return Err(format!("{} has columns but is not a list", d.name));
             }
             let code = d.kind == Kind::Code && matches!(d.accept.as_str(), "css" | "html" | "js");
-            if !d.accept.is_empty() && !code && (d.kind != Kind::File || accepted(&d.accept).is_empty()) {
+            let listed = d.kind == Kind::Text && matches!(d.accept.as_str(), "ai.agents" | "ai.models");
+            if !d.accept.is_empty() && !code && !listed && (d.kind != Kind::File || accepted(&d.accept).is_empty()) {
                 return Err(format!(
-                    "{}: accept is image, sound, video or font on a file, css, html or js on code",
+                    "{}: accept is image, sound, video or font on a file, css, html or js on code, ai.agents or ai.models on text",
                     d.name
                 ));
             }

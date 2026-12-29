@@ -2770,6 +2770,16 @@ impl Render for List {
                                 .child(body_text),
                         );
                     }
+                    // What it still needs stands out alone: the rest of the text isn't a problem.
+                    if let Some(missing) = row["detailMissing"].as_str().filter(|text| !text.is_empty()) {
+                        detail_card = detail_card.child(
+                            div()
+                                .text_size(px(FONT_BODY))
+                                .line_height(px(LINE_BODY))
+                                .text_color(cx.theme().warning)
+                                .child(missing.to_owned()),
+                        );
+                    }
                     if !note_text.is_empty() {
                         detail_card = detail_card.child(
                             div()

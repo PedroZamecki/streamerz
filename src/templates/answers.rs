@@ -91,15 +91,21 @@ fn meta() -> Meta {
                 "answers.often",
                 number("wait", "answers.wait", 10, 120.0, tr("answers.wait_tip")),
             ),
-            number("most", "answers.most", 15, 50.0, ""),
+            number("most", "answers.most", 15, 50.0, tr("answers.most_tip")),
             number("answers", "answers.answers", 3, 10.0, ""),
-            number("pause", "answers.pause", 20, 600.0, ""),
-            number("viewerPause", "answers.viewer", 60, 1800.0, ""),
+            number("pause", "answers.pause", 20, 600.0, tr("answers.pause_tip")),
+            number("viewerPause", "answers.viewer", 60, 1800.0, tr("answers.viewer_tip")),
             section(
                 "answers.which",
-                def("agent", "answers.agent", Kind::Text, json!(""), tr("answers.agent_tip")),
+                Def {
+                    accept: "ai.agents".into(),
+                    ..def("agent", "answers.agent", Kind::Text, json!(""), tr("answers.agent_tip"))
+                },
             ),
-            def("model", "answers.model", Kind::Text, json!(""), tr("answers.model_tip")),
+            Def {
+                accept: "ai.models".into(),
+                ..def("model", "answers.model", Kind::Text, json!(""), tr("answers.model_tip"))
+            },
         ],
         template: crate::groups::Template {
             id: "streamerz.ai-answers-chat".into(),
@@ -107,6 +113,7 @@ fn meta() -> Meta {
             author: "Streamerz".into(),
             icon: "lucide:sparkles".into(),
             category: "chat".into(),
+            requires: vec!["ai".into()],
             ..Default::default()
         },
         ..Default::default()
