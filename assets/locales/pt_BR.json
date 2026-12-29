@@ -2955,6 +2955,7 @@
   "automation.recipe_reward": "Recompensa do canal",
   "automation.recipe_obs": "Conexão OBS",
   "automation.recipe_draft_hint": "Escolha as plataformas e preencha as configurações necessárias. Depois, crie e ative ou salve um rascunho.",
+  "automation.recipe_settings_next": "As configurações dele abrem em seguida.",
   "automation.recipe_platform_required": "Escolha pelo menos uma plataforma.",
   "automation.recipe_required": "Preencha a resposta, recompensa ou configurações do OBS antes de ativar o modelo.",
   "automation.last_test": "Último teste {when}: {result}",

@@ -1154,6 +1154,7 @@ impl List {
                     });
                     return false;
                 }
+                then_form(&value, &self.route);
                 true
             }
             "act" => {
@@ -1175,6 +1176,12 @@ impl List {
             "toggle" | "delete" | "connection" => true,
             _ => false,
         }
+    }
+}
+/// What was saved has more to set (a template with settings): its form comes next.
+pub(super) fn then_form(value: &Value, route: &str) {
+    if let Some(kind) = value["thenForm"].as_str() {
+        send(json!({"request": "StreamerzEntityForm", "kind": kind, "itemId": "", "id": format!("{route}:form")}));
     }
 }
 impl List {

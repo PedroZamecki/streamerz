@@ -2955,6 +2955,7 @@
   "automation.recipe_reward": "Channel reward",
   "automation.recipe_obs": "OBS connection",
   "automation.recipe_draft_hint": "Choose platforms and complete the required settings, then create and enable or save a draft.",
+  "automation.recipe_settings_next": "Its settings open next.",
   "automation.recipe_platform_required": "Choose at least one platform.",
   "automation.recipe_required": "Fill in the required reply, reward or OBS settings before enabling this template.",
   "automation.last_test": "Last test {when}: {result}",

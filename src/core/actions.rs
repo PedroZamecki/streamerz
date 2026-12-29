@@ -908,8 +908,17 @@ pub(crate) fn add_template(
     )
 }
 
-/// [`add_template`], choosing what an update of Song requests may do; with `preview` only says
-/// what it would do (`plan`).
+/// The settings form of what a template makes, when it has settings its own form didn't ask for: it opens once
+/// the template is added.
+fn settings_after(made: &crate::templates::Made) -> Option<String> {
+    let (group, _) = made.groups.iter().find(|(_, meta)| {
+        meta.variables
+            .iter()
+            .any(|def| !TEMPLATE_FIELDS.iter().any(|(key, ..)| *key == def.name))
+    })?;
+    Some(kind_of(&["act".into(), "group_settings".into(), group.clone()]))
+}
+
 /// Says that the template's actions are already here: a second copy answers everything twice.
 fn had_already(config: &crate::Config, made: &crate::templates::Made) -> Option<String> {
     let action = made.actions.iter().find(|made| {
@@ -922,6 +931,8 @@ fn had_already(config: &crate::Config, made: &crate::templates::Made) -> Option<
     Some(trf("automation.recipe_had", &[("name", &action.name)]))
 }
 
+/// [`add_template`], choosing what an update of Song requests may do; with `preview` only says
+/// what it would do (`plan`).
 pub(crate) fn add_template_with(
     engine: &Rc<Engine>,
     template: &crate::templates::Template,
@@ -1011,12 +1022,13 @@ pub(crate) fn add_template_with(
             }
         }
     }
+    let settings = settings_after(&made).filter(|_| !updating_songs);
     if let Some(spec) = template.song_spec() {
         let mut result = Err(String::new());
         engine.change(|config| result = crate::templates::songs::install_with_of(config, made, update, spec));
         let (first, plan) = result?;
         return Ok(
-            json!({"accepted": true, "saved": format!("a:{first}"), "plan": plan.to_value(), "notes": plan.lines()}),
+            json!({"accepted": true, "saved": format!("a:{first}"), "thenForm": settings, "plan": plan.to_value(), "notes": plan.lines()}),
         );
     }
     let first = made.actions.first().map(|a| format!("a:{}", a.id)).unwrap_or_default();
@@ -1034,7 +1046,7 @@ pub(crate) fn add_template_with(
     if timers {
         engine.timers();
     }
-    Ok(json!({"accepted": true, "saved": first, "created": created, "notes": notes}))
+    Ok(json!({"accepted": true, "saved": first, "thenForm": settings, "created": created, "notes": notes}))
 }
 
 fn shown(label: &'static str) -> &'static str {
@@ -1665,8 +1677,18 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
                 }
             }
             form["okLabel"] = tr("btn.add").into();
-            let mut notes = vec![tr("automation.recipe_draft_hint").to_owned()];
-            notes.splice(0..0, had_already(&config, &made));
+            let asks = form["fields"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|field| field["hidden"] != true && field["key"] != "enable");
+            let mut notes: Vec<String> = had_already(&config, &made).into_iter().collect();
+            if asks {
+                notes.push(tr("automation.recipe_draft_hint").into());
+            }
+            if settings_after(&made).is_some() {
+                notes.push(tr("automation.recipe_settings_next").into());
+            }
             form["notes"] = json!(notes);
             crate::automation::entities::activation_buttons(&mut form);
             Ok(form)
@@ -2168,7 +2190,16 @@ fn save_form(engine: &Rc<Engine>, parts: &[String], item: Obj) -> Result<Value, 
 // Group settings: the description and the values by form, the definitions, files and members as JSON.
 
 pub(super) fn group_settings_form(config: &crate::Config, group: &str) -> Value {
-    group_settings_form_with(config, group, &Obj::new())
+    let mut form = group_settings_form_with(config, group, &Obj::new());
+    form["okLabel"] = tr("btn.save").into();
+    // Whoever installed a template reads what it does; how groups keep settings is for who makes one.
+    let meta = crate::groups::meta(config, group);
+    if crate::groups::is_template(&meta) {
+        form["title"] = group.into();
+        form["hint"] = meta.description.into();
+        form["fields"][0]["hidden"] = true.into();
+    }
+    form
 }
 
 fn chat_like_field(name: &str) -> Option<(&'static str, &'static str)> {
@@ -3707,6 +3738,41 @@ mod tests {
             );
             assert_eq!(added["status"], "ok", "{added}");
             assert!(!engine.config().actions.actions.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_template_with_settings_leads_to_them_and_one_without_does_not() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let next = tr("automation.recipe_settings_next");
+            let install = |name: &str| {
+                let form = ask(
+                    &engine,
+                    json!({"request": "StreamerzEntityForm", "kind": format!("act:template_add::{}", enc(name))}),
+                );
+                let done = ask(
+                    &engine,
+                    json!({"request": "StreamerzEditEntity", "kind": form["kind"], "itemId": "", "changes": []}),
+                );
+                assert_eq!(done["status"], "ok", "{done}");
+                (form["notes"].clone(), done["thenForm"].clone())
+            };
+            let (notes, then) = install(crate::templates::answers::GROUP);
+            // It has nothing to fill in here, so it only says what comes next.
+            assert_eq!(notes, json!([next]));
+            let settings = ask(&engine, json!({"request": "StreamerzEntityForm", "kind": then}));
+            let fields = settings["fields"].as_array().unwrap();
+            assert!(fields.iter().any(|field| field["key"] == "words"), "{settings}");
+            // It says what the template does, and not how groups keep their settings.
+            assert_eq!(settings["title"], crate::templates::answers::GROUP);
+            assert_eq!(settings["hint"], tr("automation.recipe_answers_about"));
+            assert_eq!(fields[0]["hidden"], true);
+            // The form of a gift's thanks asks for its only setting, the reply, already.
+            let (notes, then) = install("automation.template_gifts");
+            assert!(!notes.as_array().unwrap().contains(&json!(next)), "{notes}");
+            assert_eq!(then, Value::Null);
         });
     }
 

@@ -430,6 +430,7 @@ impl ActionsPage {
                     self.asked = None;
                     self.form = None;
                     window.close_dialog(cx);
+                    super::list::then_form(&value, &self.route);
                 }
                 if value["values"].is_object() {
                     super::list::show_values(&value["values"], window, cx);
