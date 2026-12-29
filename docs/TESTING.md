@@ -447,3 +447,22 @@ The pass found two shortcut problems, fixed and checked again the same day:
 - `cargo test -j 6 --workspace -- core::links:: core::chat:: core::images:: core::sections:: core::boundary:: http::tests:: mcp::tests::link_preview_settings_reach_chat controls::chat::tests::preview_artwork controls::markdown::`
   passed, 94 core tests and four frontend tests.
 - `cargo clippy --workspace --all-targets -j 6 -- -D warnings` passed.
+
+## Floating chat styled in its window, badges, placeholders, 2026-12-28
+
+Linux (i7-1355U), private settings, `env -u WAYLAND_DISPLAY DISPLAY=:99`.
+
+| What | Result |
+|---|---|
+| `python3 -P dev/check.py --windows --release` | 27 of 28 steps passed: 2,044 tests of the program, 57, 28, 9 and 10 of its crates, 156 of the window, lint, format, secrets with the history, audit, locales, workflows, voice, `cargo xwin check`, scenarios, release build, AppImage and packages |
+| `dev/check-packages.sh` | Couldn't run: `dpkg-deb` and `rpm` aren't on this computer. The same files were found in the .deb and .rpm with `bsdtar`, in the Arch package with `tar`, and `flatpak repo` read the repository |
+| `dev/floating-test.py` | Passed on x11, composite, wayland and scaled. It now pulls the edge of the names' column fast, and expects one change told |
+| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed, 12.7 MB and 0.00% idle. It failed once on a count of sections that was out of date |
+| Journeys `styling`, `styling-pt`, `windows`, `windows-kinds`, `windows-recovery`, `chat-links`, `chat-links-pt` | Passed and looked at. Beside the smoke, some first changes took over 200 ms; alone, none did |
+| Real chats of a Kick and a TikTok live, read only, beside their own pages | Looked at: badges, labels, emotes, held places, every look, small alerts, the chat overlay |
+| The floating window alone, against the build before it | 8.5 MB before, 8.6 to 8.8 MB after, 2.6 MB its own in both. With the list of fonts open 15.0 MB, locked again 10.4 MB. 0.00% idle |
+| `dev/hidden.py` on the release build, three times | 6.5 to 6.7 MB alone, 13.5 to 13.8 MB with OBS, 6.6 and 6.7 MB with Kick alone, 0.00% idle: the same as 1.17.0 |
+| `dev/busy.py` on the release build | A start in 5 ms, 16 to 176 us a message, the slowest 0.4 to 0.5 ms |
+| `dev/crash.py` on the release build | Back with OBS within 0.9 s after each crash, stays closed after the fourth |
+| The floating window's Windows build under Wine, in a prefix of its own | The tools, pulling the column's edge and the retro windows look the same as on Linux, picture by picture |
+| Not run | Windows itself: the laptop didn't answer. `dev/windows-floating.py` has a step for the styling, never run yet. TikTok's smileys in the picker were checked by request and tests, not sent to a live. Signing and GitHub-only checks |
