@@ -321,6 +321,7 @@ fn event_of(kind: u32, a: &Obj) -> Option<Ev> {
         4014 => ev("youtube", "gift", MEMBERS, "chat.ev.member_gift", None),
         41002 => Ev {
             cost: Some("coins"),
+            cost_icon: "coins",
             picture: Some("giftPictureUrl"),
             ..ev("tiktok", "gift", TIKTOK, "chat.ev.tiktok_gift", None)
         },
@@ -3525,6 +3526,9 @@ mod tests {
         assert!(event_of(472, &a(serde_json::json!({"streak": 3}))).is_some());
         // The alert carries the words even when the same redemption arrives as a chat message.
         let reward = event_line(112, &a(serde_json::json!({"rawInput": "drink!"}))).unwrap();
+        // A gift's coins too: a bare number beside "x5" says nothing.
+        let ev = event_of(41002, &a(serde_json::json!({"giftName": "Rose", "coins": 5}))).unwrap();
+        assert_eq!((ev.cost, ev.cost_icon), (Some("coins"), "coins"));
         assert_eq!(reward.text, "drink!");
         let ev = event_of(112, &a(serde_json::json!({"rawInput": "", "rewardImage": "i"}))).unwrap();
         assert_eq!((ev.picture, ev.color), (Some("rewardImage"), Some("rewardColor")));
