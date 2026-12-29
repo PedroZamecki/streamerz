@@ -466,3 +466,25 @@ Linux (i7-1355U), private settings, `env -u WAYLAND_DISPLAY DISPLAY=:99`.
 | `dev/crash.py` on the release build | Back with OBS within 0.9 s after each crash, stays closed after the fourth |
 | The floating window's Windows build under Wine, in a prefix of its own | The tools, pulling the column's edge and the retro windows look the same as on Linux, picture by picture |
 | Not run | Windows itself: the laptop didn't answer. `dev/windows-floating.py` has a step for the styling, never run yet. TikTok's smileys in the picker were checked by request and tests, not sent to a live. Signing and GitHub-only checks |
+
+## Styling tools that fill the window, waiting by MCP, AI services, 2026-12-29
+
+Linux (i7-1355U), private settings, `env -u WAYLAND_DISPLAY DISPLAY=:99`. The AI service was a pretend one on this
+computer with a made-up key: no real provider was asked and nothing was sent to a real chat.
+
+| What | Result |
+|---|---|
+| `STREAMERZ_VERSION=v1.17.1 python3 -P dev/check.py --windows --release` | 27 of 28 steps passed: 2,494 tests, lint, format, secrets with the history, audit, locales, workflows, voice, `cargo xwin check`, scenarios, release build, AppImage and packages |
+| `dev/check-packages.sh` | Couldn't run: `dpkg-deb` and `rpm` aren't on this computer. The files of the .deb, .rpm and Arch package were listed with `bsdtar` and `tar` |
+| `dev/check.py --fast`, after the last changes | All 15 steps passed |
+| Three Stream page tests failed at random beside others | A window closed by another test ended theirs. They hold the tests' lock now: four runs in a row passed |
+| Journeys `ai`, `ai-pt`: add a service, its small model picked, test it, install AI answers chat, its settings, one question asked for three messages and answered as a reply | Passed and looked at, also 620 and 900 wide. Found and fixed: installing a template never opened its settings, labels cut off, the AI had to be typed by name, nothing said that an AI was missing |
+| 16 journeys, two at a time | 12 passed. Four had a first change at 200 to 203 ms or none in time; alone, all passed |
+| `dev/ui-smoke.py`, and with `--locale pt_BR`; the Templates page again after its last change | Passed, 12.7 MB and 0.00% idle |
+| `dev/mcp_smoke.py` | Passed, 135 tools |
+| `dev/floating-test.py` | Passed on x11, composite, wayland and scaled |
+| `dev/hidden.py` on release builds, the day before and now | The same: 6.5 MB alone, 13.5 MB with OBS, 0.00% idle |
+| `dev/busy.py` on the same builds | The same: a start in 7 ms, 16 to 186 us a message, the slowest 0.4 ms |
+| `dev/crash.py` on the release build | Back with OBS after each crash, stays closed after the fourth and after quit |
+| The floating window's Windows build under Wine, in a prefix of its own | The tools at 400 to 760 wide, pulling the column's edge and the retro windows, looked at |
+| Not run | Windows itself: the laptop didn't answer. A real AI provider, a real Ollama or LM Studio, and an answer sent to a live chat. Signing and GitHub-only checks |
