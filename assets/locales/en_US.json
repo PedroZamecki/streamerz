@@ -5934,5 +5934,20 @@
   "look.font.own": "Each overlay's own",
   "look.everywhere": "Also where I changed them",
   "look.everywhere.tip": "Overlays with their own colors, fonts or name go back to following My look.",
-  "look.saved": "Your overlays have your look"
+  "look.saved": "Your overlays have your look",
+  "badge.level": "Level {level}",
+  "badge.sub_gifter": "Sub gifter: {count}",
+  "badge.subscriber_months": "Subscriber, {months} months",
+  "badge.tiktok.host": "Host",
+  "badge.tiktok.moderator": "Moderator",
+  "badge.tiktok.guardian": "Guardian",
+  "badge.tiktok.level": "Level",
+  "badge.tiktok.fans": "Fan club",
+  "badge.tiktok.subscriber": "Subscriber",
+  "badge.tiktok.friend": "Friend",
+  "badge.tiktok.ranking": "Ranking",
+  "badge.tiktok.top_gifter": "Top gifter",
+  "badge.tiktok.new_gifter": "New gifter",
+  "chat.opt_badge_limit": "Badges per person",
+  "chat.opt_badge_limit.about": "From 1 to 10. Click a name to see all of them."
 }

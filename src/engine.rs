@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
 mod ai;
+pub mod badge;
 pub mod builtins;
 pub mod chatlog;
 mod chatters;

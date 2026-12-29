@@ -383,6 +383,10 @@ pub const CHEER: u32 = 1 << 29;
 /// FFZ's `Hidden` modifier bit: when set, the modifier emote hides its own picture after modifying
 /// the emote before it.
 pub const FFZ_HIDDEN: u32 = 1 << 0;
+/// The low bits of a `kind` that isn't a modifier: how wide the emote is, in parts of `SQUARE` of its height
+/// (0: as wide as it is tall).
+const WIDTH: u32 = 0xFF;
+const SQUARE: f64 = 32.;
 
 /// FFZ's modifier flags (`MODIFIER_FLAGS` in its source) the window draws, and what it calls them.
 /// Moving modifiers (slide, spin, shake, jam, bounce, rainbow...) leave the emote still.
@@ -499,6 +503,22 @@ pub fn kind(url: &str) -> u32 {
         .and_then(|s| s.lock().ok())
         .and_then(|known| known.get(url).copied())
         .unwrap_or(0)
+}
+
+/// Keeps how wide an emote is, as its provider says, so its place is right before its picture comes.
+fn note_width(kinds: &mut HashMap<String, u32>, url: &str, width: &Value, height: &Value) {
+    if let (Some(width), Some(height)) = (width.as_f64(), height.as_f64()) {
+        let part = (width / height * SQUARE).round();
+        if part.is_finite() && part >= 1. && part != SQUARE {
+            *kinds.entry(url.to_owned()).or_default() |= (part as u32).min(WIDTH);
+        }
+    }
+}
+
+/// How wide the emote of this `kind` is for its height, when it isn't square.
+pub fn width(kind: u32) -> Option<f64> {
+    let part = kind & WIDTH;
+    (kind & (MODIFIER | CHEER) == 0 && part != 0).then(|| f64::from(part) / SQUARE)
 }
 
 /// The effects of an FFZ modifier the window draws, by the names it knows them by.
@@ -819,12 +839,12 @@ async fn fetch_7tv_personal(platform: &str, uid: &str, x: u8) -> Option<(Vec<(St
     let mut kinds = HashMap::new();
     for page in 1..=5 {
         let special = if page == 1 {
-            " specialEmoteSets { emotes(perPage: 1000) { items { alias flags { zeroWidth } emote { id defaultName flags { defaultZeroWidth } } } } }"
+            " specialEmoteSets { emotes(perPage: 1000) { items { alias flags { zeroWidth } emote { id defaultName aspectRatio flags { defaultZeroWidth } } } } }"
         } else {
             ""
         };
         let v = gql_7tv(&format!(
-            "{{ users {{ userByConnection(platform: {platform}, platformId: {}) {{ personalEmoteSet {{ emotes(page: {page}, perPage: 1000) {{ items {{ alias flags {{ zeroWidth }} emote {{ id defaultName flags {{ defaultZeroWidth }} }} }} pageCount }} }}{special} }} }} }}",
+            "{{ users {{ userByConnection(platform: {platform}, platformId: {}) {{ personalEmoteSet {{ emotes(page: {page}, perPage: 1000) {{ items {{ alias flags {{ zeroWidth }} emote {{ id defaultName aspectRatio flags {{ defaultZeroWidth }} }} }} pageCount }} }}{special} }} }} }}",
             json!(uid)
         ))
         .await?;
@@ -1566,6 +1586,7 @@ fn parse_bttv_vec(list: &Value, x: u8, kinds: &mut HashMap<String, u32>) -> Vec<
             if BTTV_ZERO_WIDTH.contains(&code) {
                 kinds.insert(url.clone(), ZERO_WIDTH);
             }
+            note_width(kinds, &url, &e["width"], &e["height"]);
             out.push((code.into(), url));
         }
     }
@@ -1596,6 +1617,8 @@ fn parse_ffz_vec(
                 if e["modifier"].as_bool() == Some(true) {
                     let flags = e["modifier_flags"].as_u64().unwrap_or(0) as u32;
                     kinds.insert(full.clone(), MODIFIER | (flags & 0x0FFF_FFFF));
+                } else {
+                    note_width(kinds, &full, &e["width"], &e["height"]);
                 }
                 if !urls["4"].is_string() {
                     let scale = if urls["2"].is_string() { 2 } else { 1 };
@@ -1622,6 +1645,9 @@ fn parse_7tv_vec(set: &Value, x: u8, kinds: &mut HashMap<String, u32>) -> Vec<(S
             let data_zw = (e.pointer("/data/flags").and_then(Value::as_u64).unwrap_or(0) & 256) != 0;
             if item_zw || data_zw {
                 kinds.insert(url.clone(), ZERO_WIDTH);
+            }
+            if let Some(file) = e.pointer("/data/host/files/0") {
+                note_width(kinds, &url, &file["width"], &file["height"]);
             }
             out.push((name.into(), url));
         }
@@ -2037,6 +2063,7 @@ fn parse_7tv_items(items: &Value, x: u8, kinds: &mut HashMap<String, u32>) -> Ve
             if set_zw || default_zw {
                 kinds.insert(url.clone(), ZERO_WIDTH);
             }
+            note_width(kinds, &url, &e["emote"]["aspectRatio"], &json!(1));
             Some((name.to_string(), url))
         })
         .collect()
@@ -2055,7 +2082,7 @@ async fn fetch_7tv_user_set(
     let (mut name, mut out, mut kinds, mut gql_failed) = (String::new(), Vec::new(), HashMap::new(), false);
     for page in 1..=10 {
         let Some(v) = gql_7tv(&format!(
-            "{{ users {{ userByConnection(platform: {}, platformId: {}) {{ style {{ activeEmoteSet {{ name emotes(page: {page}, perPage: 1000) {{ items {{ alias flags {{ zeroWidth }} emote {{ id defaultName flags {{ defaultZeroWidth }} }} }} pageCount }} }} }} }} }} }}",
+            "{{ users {{ userByConnection(platform: {}, platformId: {}) {{ style {{ activeEmoteSet {{ name emotes(page: {page}, perPage: 1000) {{ items {{ alias flags {{ zeroWidth }} emote {{ id defaultName aspectRatio flags {{ defaultZeroWidth }} }} }} pageCount }} }} }} }} }} }}",
             platform.to_uppercase(),
             json!(uid)
         ))

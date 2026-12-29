@@ -5,6 +5,7 @@
 //! closes, and an animated one asks for a new frame on every refresh of the screen while the window is
 //! focused. Here decoded pictures past a budget are let go (the oldest not drawn lately first), and a
 //! window with animations is drawn again only when one of them reaches its next frame, focused or not.
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::*;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -518,6 +519,20 @@ fn transform_image(src: &RenderImage, bits: u8) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(frames.collect::<Vec<_>>()))
 }
 
+/// The place of a picture that isn't there yet: a quiet block of its size, so nothing moves when it comes. It
+/// doesn't move either: a shimmer would draw the page again and again for as long as it waits.
+pub fn placeholder(width: Pixels, height: Pixels, cx: &App) -> Div {
+    div()
+        .w(width)
+        .h(height)
+        .flex_shrink_0()
+        .rounded(ROUND.min(height / 4.))
+        .bg(cx.theme().muted)
+}
+
+/// The corners of a placeholder.
+const ROUND: Pixels = px(4.);
+
 /// A downloaded picture `height` tall (its width follows its shape), played if it moves and `still`
 /// is off. Drawn from the window's picture cache.
 pub fn picture(file: impl Into<PathBuf>, height: Pixels) -> Picture {
@@ -555,6 +570,12 @@ impl Picture {
     /// A fixed box (the picture fits inside it, keeping its shape).
     pub fn square(mut self) -> Self {
         self.width = Some(self.height);
+        self
+    }
+
+    /// As wide as this many times its height, whatever the file says: the place kept for it before.
+    pub fn ratio(mut self, ratio: f32) -> Self {
+        self.width = Some(self.height * ratio);
         self
     }
 
@@ -675,6 +696,11 @@ impl Element for Picture {
             return;
         }
         let Some(data) = self.data(window, cx) else {
+            // Still being read: its place, as `placeholder` draws it. One that can't be read stays empty.
+            if self.load(window, cx).is_none() {
+                let corner = ROUND.min(bounds.size.height / 4.);
+                window.paint_quad(fill(bounds, cx.theme().muted).corner_radii(corner));
+            }
             return;
         };
         if data.frame_count() == 0 {

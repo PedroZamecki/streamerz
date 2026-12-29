@@ -6,6 +6,7 @@
 //! bumps the generation and the next answer is the whole list. `StreamerzChat` carries the operations
 //! (`send`, `act`, `card`, `clear`, `show`, `images`), the same for any frontend and for MCP.
 
+use crate::engine::badge::{self, Badge};
 use crate::{
     engine::{
         chatlog::{platform_name, Line, Moderate, SourceChannel, PLATFORMS},
@@ -335,11 +336,15 @@ fn fold_emote(out: &mut Vec<Value>, plain: &mut String, word: &str, url: String,
             return;
         }
     }
-    out.push(json!({"e": word, "u": url, "big": big}));
+    let mut part = json!({"e": word, "u": url, "big": big});
+    if let Some(width) = crate::emotes::width(kind) {
+        part["w"] = width.into();
+    }
+    out.push(part);
 }
 
 /// What words are made of: text and pictures (emotes, emoji), in order. A part is `{"t": text}` or
-/// `{"e": name, "u": picture URL}` (with optional `mods`, `over`, `bits`, `color`, `raw` when `fold`
+/// `{"e": name, "u": picture URL}` (with optional `w`, its width for its height, `mods`, `over`, `bits`, `color`, `raw` when `fold`
 /// is true); `big` marks the emote drawn large (the word at `big_word`).
 fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value> {
     build_parts_with(text, lookup, big_word, true)
@@ -479,8 +484,9 @@ pub fn preview(engine: &Rc<Engine>, platform: &str, text: &str) -> Vec<Value> {
     }
 }
 
-/// The badges a chatter wears: key, the name to show, the picture (empty: draw an icon instead).
-fn badges(engine: &Rc<Engine>, line: &Line) -> Vec<Value> {
+/// The badges a chatter wears, `most` of them: key, the name to show, the picture (empty: draw an icon instead),
+/// and for TikTok's labels the words in them and their colours.
+fn badges(engine: &Rc<Engine>, line: &Line, most: usize) -> Vec<Value> {
     let roles;
     let wearing = if line.badges.is_empty() {
         if line.source_channel.is_some() {
@@ -494,18 +500,18 @@ fn badges(engine: &Rc<Engine>, line: &Line) -> Vec<Value> {
         ]
         .into_iter()
         .filter(|role| role.1)
-        .map(|role| (role.0.to_owned(), String::new()))
-        .collect();
+        .map(|role| Badge::new(role.0, ""))
+        .collect::<Vec<_>>();
         &roles
     } else {
         &line.badges
     };
     let shared = line.source_channel.is_some();
-    wearing
-        .iter()
-        .take(6)
-        .map(|(key, url)| {
-            let url = if url.is_empty() && line.platform == "twitch" {
+    badge::shown(wearing, most)
+        .into_iter()
+        .map(|badge| {
+            let key = &badge.key;
+            let url = if badge.url.is_empty() && line.platform == "twitch" {
                 if shared {
                     let set = key.split('/').next().unwrap_or(key);
                     crate::twitch::global_badge_url(key)
@@ -518,7 +524,7 @@ fn badges(engine: &Rc<Engine>, line: &Line) -> Vec<Value> {
                         .unwrap_or_default()
                 }
             } else {
-                url.clone()
+                badge.url.clone()
             };
             let icon = match key.split('/').next().unwrap_or_default() {
                 "broadcaster" | "owner" => "video",
@@ -530,15 +536,64 @@ fn badges(engine: &Rc<Engine>, line: &Line) -> Vec<Value> {
                 "premium" | "prime" => "crown",
                 _ => "award",
             };
-            let mut badge =
-                json!({"key": key, "label": engine.badge_label(&line.platform, key), "url": url, "icon": icon});
+            let look = badge.look.as_deref();
+            let label = match look {
+                Some(look) if !look.name.is_empty() => look.name.clone(),
+                _ => engine.badge_label(&line.platform, key),
+            };
+            let mut model = json!({"key": key, "label": label, "url": url, "icon": icon});
             if let Some(art) = badge_art(&line.platform, key) {
-                badge["art"] = art.into();
+                model["art"] = art.into();
             }
-            badge
+            if let Some(look) = look {
+                for (key, value) in [("text", &look.text), ("back", &look.back), ("edge", &look.edge)] {
+                    if !value.is_empty() {
+                        model[key] = value.as_str().into();
+                    }
+                }
+                if !look.text.is_empty() && look.name.is_empty() && !label.eq_ignore_ascii_case(&look.text) {
+                    model["label"] = format!("{label}: {}", look.text).into();
+                }
+                if look.after {
+                    model["after"] = true.into();
+                }
+            }
+            model
         })
         .collect()
 }
+
+/// kick.com's drawing for who gave this many subs or more.
+const GIFTERS: [(u32, &str); 28] = [
+    (1, "kick-gift-1"),
+    (5, "kick-gift-5"),
+    (10, "kick-gift-10"),
+    (25, "kick-gift-25"),
+    (50, "kick-gift-50"),
+    (100, "kick-gift-100"),
+    (150, "kick-gift-150"),
+    (200, "kick-gift-200"),
+    (250, "kick-gift-250"),
+    (300, "kick-gift-300"),
+    (350, "kick-gift-350"),
+    (400, "kick-gift-400"),
+    (450, "kick-gift-450"),
+    (500, "kick-gift-500"),
+    (550, "kick-gift-550"),
+    (600, "kick-gift-600"),
+    (650, "kick-gift-650"),
+    (700, "kick-gift-700"),
+    (750, "kick-gift-750"),
+    (800, "kick-gift-800"),
+    (850, "kick-gift-850"),
+    (900, "kick-gift-900"),
+    (950, "kick-gift-950"),
+    (1000, "kick-gift-1000"),
+    (2000, "kick-gift-2000"),
+    (3000, "kick-gift-3000"),
+    (4000, "kick-gift-4000"),
+    (5000, "kick-gift-5000"),
+];
 
 /// The platform's own drawing of a badge (a file in `assets/badges`), for the ones that have no picture to fetch.
 pub fn badge_art(platform: &str, key: &str) -> Option<&'static str> {
@@ -565,7 +620,14 @@ pub fn badge_art(platform: &str, key: &str) -> Option<&'static str> {
         ("kick", "staff") => "kick-staff",
         ("kick", "sidekick") => "kick-sidekick",
         ("kick", "subscriber") => "kick-subscriber",
-        ("kick", base) if base.starts_with("sub_gifter") => "kick-sub_gifter",
+        ("kick", "sub_gifter") => {
+            let given = key.split('/').nth(1).and_then(|count| count.parse().ok()).unwrap_or(1);
+            GIFTERS
+                .iter()
+                .rev()
+                .find(|(from, _)| given >= *from)
+                .map_or(GIFTERS[0].1, |(_, art)| art)
+        }
         ("youtube", "owner" | "broadcaster") => "youtube-owner",
         ("youtube", "moderator") => "youtube-moderator",
         ("youtube", "verified") => "youtube-verified",
@@ -650,7 +712,7 @@ fn look_with(engine: &Rc<Engine>, config: &crate::Config, roles: &[(u8, String);
         .map(|(platform, source)| source_avatar(engine, platform, source))
         .collect();
     let hash = super::protocol::fingerprint(&(
-        (&window.chat_hidden, window.chat_no_time, window.chat_no_badges),
+        (&window.chat_hidden, window.chat_no_time, window.badges_shown()),
         (window.chat_youtube_tag, window.chat.save_history, crate::memory_saver()),
         crate::emotes::REV.load(std::sync::atomic::Ordering::Relaxed),
         crate::i18n::active(),
@@ -686,8 +748,8 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
     if !line.msg_id.is_empty() {
         put("msgId", line.msg_id.clone().into());
     }
-    if show.badges {
-        let list = badges(engine, line);
+    if show.badges > 0 {
+        let list = badges(engine, line, show.badges);
         if !list.is_empty() {
             put("badges", list.into());
         }
@@ -773,7 +835,7 @@ pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
     let youtube_tag = engine.config().window.chat_youtube_tag;
     let show = Show {
         time: true,
-        badges: true,
+        badges: engine.config().window.badges_shown(),
     };
     let mut model = line_model(engine, line, youtube_tag, false, &show);
     if let Some(model) = model.as_object_mut() {
@@ -806,7 +868,8 @@ pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
 /// What the page shows of each line (the chat options).
 struct Show {
     time: bool,
-    badges: bool,
+    /// How many of each person's (0: none).
+    badges: usize,
 }
 
 fn word_start(text: &str) -> usize {
@@ -1539,7 +1602,7 @@ fn read_page(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let first_kept = visible_count.saturating_sub(MOST);
     let show = Show {
         time: !window.chat_no_time,
-        badges: !window.chat_no_badges,
+        badges: window.badges_shown(),
     };
     let can_reply = window.chat.save_history && !memory_saver;
     let youtube_tag = window.chat_youtube_tag;
@@ -2842,7 +2905,7 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let config = engine.config();
     let show = Show {
         time: !config.window.chat_no_time,
-        badges: !config.window.chat_no_badges,
+        badges: config.window.badges_shown(),
     };
     let messages: Vec<Value> = said
         .iter()
@@ -2893,7 +2956,7 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "platform": platform, "platformName": platform_name(&platform), "color": name_color(&line), "role": role,
         "quickActions": quick_actions(&config, QUICK_SCOPES[1]),
         "picture": picture, "banner": banner, "created": created, "facts": shown, "messages": messages, "groups": groups,
-        "badges": badges(engine, &line), "acts": actions(&line, false).into_iter().filter(|act| !matches!(*act, "copy" | "pin" | "unpin")).chain(card_extras(engine, &line)).collect::<Vec<_>>(),
+        "badges": badges(engine, &line, usize::MAX), "acts": actions(&line, false).into_iter().filter(|act| !matches!(*act, "copy" | "pin" | "unpin")).chain(card_extras(engine, &line)).collect::<Vec<_>>(),
         "handle": handle(&line), "createdText": if created.is_empty() { String::new() } else { trf("card.created_on", &[("date", &created)]) }, "groupsLabel": tr("card.groups"), "noGroups": tr("card.no_groups"),
         "groupsTip": tr("card.groups_tip"), "recent": tr("card.recent"),
         // TikTok's card mutes for 5 minutes (its longest timed mute) and blocks instead of banning.
@@ -2945,6 +3008,12 @@ pub fn options(engine: &Rc<Engine>) -> Vec<Value> {
             tr("chat.opt_badges"),
             "",
             json!({"type": "switch", "value": !window.chat_no_badges}),
+        ),
+        row(
+            "chat_badge_limit",
+            tr("chat.opt_badge_limit"),
+            tr("chat.opt_badge_limit.about"),
+            json!({"type": "text", "value": window.chat_badge_limit.to_string()}),
         ),
         row(
             "chat_animated",
@@ -3047,6 +3116,10 @@ pub fn set_option(engine: &Rc<Engine>, key: &str, value: &Value) -> Result<Value
         "chat_badges" => {
             let on = on()?;
             engine.change(|config| config.window.chat_no_badges = !on);
+        }
+        "chat_badge_limit" => {
+            let most = number()?.clamp(1, u64::from(crate::MOST_BADGES)) as u8;
+            engine.change(|config| config.window.chat_badge_limit = most);
         }
         "chat_animated" => {
             let on = on()?;
@@ -3552,7 +3625,7 @@ mod tests {
     fn badges_without_a_picture_have_their_platforms_own_art() {
         assert_eq!(badge_art("kick", "kick:broadcaster"), Some("kick-broadcaster"));
         assert_eq!(badge_art("kick", "moderator"), Some("kick-moderator"));
-        assert_eq!(badge_art("kick", "sub_gifter/25"), Some("kick-sub_gifter"));
+        assert_eq!(badge_art("kick", "sub_gifter/25"), Some("kick-gift-25"));
         assert_eq!(badge_art("youtube", "owner"), Some("youtube-owner"));
         assert_eq!(badge_art("tiktok", "tiktok:host"), Some("tiktok-host"));
         // Twitch has real pictures only; another platform's art is never used for it.
@@ -4746,16 +4819,7 @@ mod tests {
             crate::core::images::cache_for_test(picture_url, fake_avatar);
             engine.chatter_cache_for_test("twitch", "2000", vec![("Picture".into(), picture_url.into())]);
             raw.msg_id = "shared-overlay-check".into();
-            let ui_line = line_model(
-                &engine,
-                &raw,
-                false,
-                false,
-                &Show {
-                    time: true,
-                    badges: true,
-                },
-            );
+            let ui_line = line_model(&engine, &raw, false, false, &Show { time: true, badges: 3 });
             assert!(
                 ui_line["sourceChannel"]["avatar"].is_string(),
                 "native UI line keeps cached disk avatar: {ui_line}"

@@ -9,7 +9,9 @@ pub(crate) mod follows;
 pub(crate) mod session;
 
 use crate::commands::Chat;
+use crate::engine::badge::Badge;
 use crate::engine::Engine;
+use crate::i18n::trf;
 use crate::model::Obj;
 use crate::runner::{ask, signed_out, ConnectionCommand, Handle, ReplyErrors};
 use crate::Config;
@@ -1684,43 +1686,11 @@ fn cache_sub_badges(arr: &Value) {
     SUB_BADGES.with_borrow_mut(|s| *s = list);
 }
 
-/// Build Kick's authentic `(badge_key, image_url)` list from a chatter's `sender.identity`.
-pub fn kick_badge_list(identity: &Value) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for b in identity["badges"].as_array().into_iter().flatten() {
-        if b.get("active").and_then(Value::as_bool) == Some(false) {
-            continue;
-        }
-        let kind = b["type"].as_str().unwrap_or("");
-        let count = b["count"].as_u64().unwrap_or(0);
-        let (key, url) = match kind {
-            "broadcaster" => ("kick:broadcaster", String::new()),
-            "moderator" => ("kick:moderator", String::new()),
-            "vip" => ("kick:vip", String::new()),
-            "og" => ("kick:og", String::new()),
-            "founder" => ("kick:founder", String::new()),
-            "verified" => ("kick:verified", String::new()),
-            "staff" => ("kick:staff", String::new()),
-            "sidekick" => ("kick:sidekick", String::new()),
-            // ponytail: one gifter badge; kick.com has ~30 tiers by count, add them if they matter.
-            "sub_gifter" => ("kick:sub_gifter", String::new()),
-            "subscriber" => {
-                let months = count.max(1);
-                let custom = SUB_BADGES.with_borrow(|s| {
-                    s.iter()
-                        .find(|(m, _)| months >= *m)
-                        .or_else(|| s.last())
-                        .map(|(_, u)| u.clone())
-                        .unwrap_or_default()
-                });
-                ("kick:subscriber", custom)
-            }
-            _ => continue,
-        };
-        out.push((key.to_string(), url));
-    }
-    // kick.com's own order.
-    const ORDER: [&str; 11] = [
+/// The badges a chatter wears, from `sender.identity`, in kick.com's own order. The old list (`badges`) names
+/// roles and counts; the new one (`badges_v2`) has levels and collectibles, with their pictures.
+pub fn kick_badge_list(identity: &Value) -> Vec<Badge> {
+    // For the badges sent without a place of their own.
+    const ORDER: [&str; 10] = [
         "staff",
         "broadcaster",
         "moderator",
@@ -1731,25 +1701,57 @@ pub fn kick_badge_list(identity: &Value) -> Vec<(String, String)> {
         "sub_gifter",
         "sidekick",
         "verified",
-        "custom",
     ];
-    out.sort_by_key(|(k, _)| {
-        ORDER
-            .iter()
-            .position(|o| k.strip_prefix("kick:") == Some(o))
-            .unwrap_or(ORDER.len())
-    });
-    for b in identity["badges_v2"].as_array().into_iter().flatten() {
-        if b.get("selected").and_then(Value::as_bool) == Some(false) {
+    let mut out: Vec<((u64, usize), Badge)> = Vec::new();
+    let place = |b: &Value, kind: &str| {
+        let known = ORDER.iter().position(|known| *known == kind).unwrap_or(ORDER.len());
+        (b["sort_order"].as_u64().unwrap_or(u64::MAX), known)
+    };
+    for b in identity["badges"].as_array().into_iter().flatten() {
+        let kind = b["type"].as_str().unwrap_or("");
+        if b["active"] == false || !ORDER.contains(&kind) {
             continue;
         }
-        if let Some(url) = b["image_url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            if !out.iter().any(|(_, u)| u == url) {
-                out.push(("kick:custom".into(), url.to_string()));
+        let count = b["count"].as_u64().unwrap_or(0);
+        let badge = match kind {
+            "subscriber" => {
+                let months = count.max(1);
+                let custom = SUB_BADGES.with_borrow(|s| {
+                    s.iter()
+                        .find(|(m, _)| months >= *m)
+                        .or_else(|| s.last())
+                        .map(|(_, u)| u.clone())
+                        .unwrap_or_default()
+                });
+                let badge = Badge::new("kick:subscriber", custom);
+                if count > 1 {
+                    badge.named(trf("badge.subscriber_months", &[("months", &count.to_string())]))
+                } else {
+                    badge
+                }
             }
-        }
+            // Its drawing changes with how many were given.
+            "sub_gifter" if count > 0 => Badge::new(format!("kick:sub_gifter/{count}"), "")
+                .named(trf("badge.sub_gifter", &[("count", &count.to_string())])),
+            _ => Badge::new(format!("kick:{kind}"), ""),
+        };
+        out.push((place(b, kind), badge));
     }
-    out
+    for b in identity["badges_v2"].as_array().into_iter().flatten() {
+        let url = b["image_url"].as_str().map(str::trim).unwrap_or_default();
+        if b["selected"] == false || !url.starts_with("https://") || out.iter().any(|(_, badge)| badge.url == url) {
+            continue;
+        }
+        let name = b["name"].as_str().unwrap_or_default();
+        let badge = match b["metadata"]["level"].as_u64() {
+            Some(level) => Badge::new("kick:level", url).named(trf("badge.level", &[("level", &level.to_string())])),
+            None if name.is_empty() => Badge::new("kick:custom", url),
+            None => Badge::new("kick:custom", url).named(name),
+        };
+        out.push((place(b, ""), badge));
+    }
+    out.sort_by_key(|(place, _)| *place);
+    out.into_iter().map(|(_, badge)| badge).collect()
 }
 
 /// Convert a Kick `/api/v2/channels/{id}/messages` item into a historical chat `Line`.
@@ -1801,15 +1803,13 @@ pub fn parse_kick_message_line(data: &Value, channel: &str) -> Option<crate::eng
         .filter(|s| !s.is_empty())
         .map(|u| crate::engine::chatlog::Reply {
             user: u.to_string(),
-            text: meta["original_message"]["content"]
-                .as_str()
-                .or_else(|| meta["original_message"]["body"].as_str())
-                .or_else(|| meta["original_message"]["text"].as_str())
-                .unwrap_or("")
-                .split(' ')
-                .map(crate::engine::chatlog::shown)
-                .collect::<Vec<_>>()
-                .join(" "),
+            text: crate::engine::chatlog::without_tags(
+                meta["original_message"]["content"]
+                    .as_str()
+                    .or_else(|| meta["original_message"]["body"].as_str())
+                    .or_else(|| meta["original_message"]["text"].as_str())
+                    .unwrap_or(""),
+            ),
         });
     let text = match reply.as_ref() {
         Some(r) => r.strip(&text),
@@ -1898,11 +1898,7 @@ pub fn kick_pin(d: &Value) -> Option<crate::engine::chatlog::Pin> {
         msg_id: id.into(),
         user: m["sender"]["username"].as_str().unwrap_or("").into(),
         // Emotes as their names.
-        text: text
-            .split(' ')
-            .map(crate::engine::chatlog::shown)
-            .collect::<Vec<_>>()
-            .join(" "),
+        text: crate::engine::chatlog::without_tags(text),
         by: by.into(),
         until: ends.or_else(|| secs.and_then(|s| s.checked_mul(1000)?.checked_add(now))),
     })
@@ -2110,10 +2106,7 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
             let is_broadcaster = has("broadcaster") || username.eq_ignore_ascii_case(channel);
             let (is_moderator, is_subscriber, is_vip) =
                 (has("moderator"), has("subscriber") || has("founder"), has("vip"));
-            let ui_badges: Vec<Value> = kick_badge_list(identity)
-                .into_iter()
-                .map(|(k, u)| json!({"key": k, "name": k, "imageUrl": u}))
-                .collect();
+            let ui_badges: Vec<Value> = kick_badge_list(identity).iter().map(Badge::arg).collect();
             // The message without its emote tags (Streamer.bot's messageStripped).
             let mut stripped = content.clone();
             for (tag, _) in &emotes {
@@ -3640,15 +3633,46 @@ mod tests {
         assert_eq!(l.text, "hello KEKW");
         assert_eq!(l.color, "#B27CFF");
         assert_eq!(l.emotes[0].0, "KEKW");
-        assert_eq!(l.badges[0], ("kick:broadcaster".into(), String::new()));
-        assert_eq!(
-            l.badges[1],
-            ("kick:subscriber".into(), "https://files.kick.com/sub6.png".into())
-        );
-        assert_eq!(l.badges[2], ("kick:sub_gifter".into(), String::new()));
+        assert_eq!(l.badges[0], Badge::new("kick:broadcaster", ""));
+        assert_eq!(l.badges[1].key, "kick:subscriber");
+        assert_eq!(l.badges[1].url, "https://files.kick.com/sub6.png");
+        assert_eq!(l.badges[2].key, "kick:sub_gifter/55");
         assert_eq!(
             l.badges[3],
-            ("kick:custom".into(), "https://files.kick.com/seasonal.webp".into())
+            Badge::new("kick:custom", "https://files.kick.com/seasonal.webp")
+        );
+    }
+
+    /// As kick.com sent them on 2026-12-28: the place each one says decides, across the two lists.
+    #[test]
+    fn kick_badges_follow_the_order_the_site_uses() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let list = kick_badge_list(&json!({
+            "badges": [
+                {"type": "moderator", "text": "Moderator", "sort_order": 12},
+                {"type": "subscriber", "text": "Subscriber", "count": 2, "sort_order": 9},
+                {"type": "sub_gifter", "text": "Sub Gifter", "count": 1, "sort_order": 8},
+                {"type": "og", "text": "OG", "active": false, "sort_order": 7}
+            ],
+            "badges_v2": [
+                {"name": "Flyby", "image_url": "https://ext.cdn.kick.com/chat/badges/Flyby.png", "selected": true, "sort_order": 4},
+                {"name": "level", "image_url": "https://ext.cdn.kick.com/chat/badges/26.png", "metadata": {"level": 26}, "selected": true, "sort_order": 1},
+                {"name": "Ghost", "image_url": "https://ext.cdn.kick.com/chat/badges/Ghost.png", "selected": false, "sort_order": 4}
+            ]
+        }));
+        let names: Vec<_> = list
+            .iter()
+            .map(|b| (b.key.as_str(), b.look.as_ref().map_or("", |look| look.name.as_str())))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("kick:level", "Level 26"),
+                ("kick:custom", "Flyby"),
+                ("kick:sub_gifter/1", "Sub gifter: 1"),
+                ("kick:subscriber", "Subscriber, 2 months"),
+                ("kick:moderator", ""),
+            ]
         );
     }
 

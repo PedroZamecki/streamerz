@@ -94,9 +94,9 @@ pub struct Line {
     pub vip: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub subscriber: bool,
-    /// The badges the chatter wears, directly from the platform: (badge key or name, image URL).
+    /// The badges the chatter wears, directly from the platform.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub badges: Vec<(String, String)>,
+    pub badges: Vec<super::badge::Badge>,
     /// The name's colour ("#RRGGBB") from the platform.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub color: String,
@@ -382,17 +382,7 @@ fn live_line(c: &Chat) -> Line {
         color: c.args.get("color").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         tag,
         accent,
-        badges: c
-            .args
-            .get("badges")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|b| {
-                let k = b["key"].as_str().or_else(|| b["name"].as_str())?;
-                Some((k.to_string(), b["imageUrl"].as_str().unwrap_or("").to_string()))
-            })
-            .collect(),
+        badges: super::badge::of_args(&c.args),
         ..Default::default()
     };
     // A message sent with a channel reward: the reward over it, with its picture and price.
@@ -463,7 +453,7 @@ impl Reply {
             .or_else(|| s("replyToMessage").map(String::from))
             .unwrap_or_default();
         // Kick's emotes as their names.
-        let text = text.split(' ').map(shown).collect::<Vec<_>>().join(" ");
+        let text = without_tags(&text);
         Some(Reply {
             user: user.to_string(),
             text,
@@ -660,6 +650,33 @@ pub fn shown(token: &str) -> &str {
         .and_then(|t| t.strip_suffix(']'))
         .and_then(|t| t.split_once(':'))
         .map_or(token, |x| x.1)
+}
+
+/// `text` with every Kick tag in it as its emote's name, also the ones written against another word or tag.
+pub fn without_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("[emote:") {
+        let (before, tag) = rest.split_at(at);
+        let Some(end) = tag.find(']') else { break };
+        let (tag, after) = tag.split_at(end + 1);
+        let name = shown(tag);
+        out.push_str(before);
+        if name.is_empty() || name == tag {
+            out.push_str(tag);
+        } else {
+            if out.chars().last().is_some_and(|c| !c.is_whitespace()) {
+                out.push(' ');
+            }
+            out.push_str(name);
+            if after.chars().next().is_some_and(|c| !c.is_whitespace()) {
+                out.push(' ');
+            }
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `text` written for `platform`: Kick emotes as Kick's tags (from `known` or Kick's loaded emote
@@ -932,6 +949,24 @@ fn twitch_pin(d: &Value) -> Option<Pin> {
 /// A Kick username as its page's address has it: "Some_Name" is "some-name".
 fn kick_slug(name: &str) -> String {
     name.trim().to_lowercase().replace('_', "-")
+}
+
+/// What TikTok's badges are, by their kind.
+fn tiktok_badge(key: &str) -> Option<String> {
+    let name = match key.strip_prefix("tiktok:")? {
+        "host" => tr("badge.tiktok.host"),
+        "moderator" => tr("badge.tiktok.moderator"),
+        "guardian" => tr("badge.tiktok.guardian"),
+        "level" => tr("badge.tiktok.level"),
+        "fans" => tr("badge.tiktok.fans"),
+        "subscriber" => tr("badge.tiktok.subscriber"),
+        "friend" => tr("badge.tiktok.friend"),
+        "ranking" => tr("badge.tiktok.ranking"),
+        "top_gifter" => tr("badge.tiktok.top_gifter"),
+        "new_gifter" => tr("badge.tiktok.new_gifter"),
+        _ => return None,
+    };
+    Some(name.to_owned())
 }
 
 /// A badge's name from its key, when the platform didn't give one: "kick:sub_gifter" is "Sub gifter",
@@ -1485,10 +1520,10 @@ impl Engine {
                 .iter_mut()
                 .filter(|l| l.platform == platform && !l.note && l.source_channel.is_none())
             {
-                for (name, url) in &mut l.badges {
-                    if url.is_empty() {
-                        if let Some(u) = resolve(name) {
-                            *url = u;
+                for badge in &mut l.badges {
+                    if badge.url.is_empty() {
+                        if let Some(url) = resolve(&badge.key) {
+                            badge.url = url;
                             changed = true;
                         }
                     }
@@ -1522,6 +1557,7 @@ impl Engine {
     pub fn badge_label(&self, platform: &str, key: &str) -> String {
         match platform {
             "twitch" => crate::twitch::badge_title(key),
+            "tiktok" => tiktok_badge(key),
             _ => None,
         }
         .unwrap_or_else(|| badge_name(key))
@@ -2319,7 +2355,7 @@ impl Engine {
         let Some(l) = lines.iter().rev().find(|l| l.user_id == me && !l.note) else {
             return;
         };
-        let lead = l.badges.iter().any(|b| b.0.contains("lead_moderator"));
+        let lead = l.badges.iter().any(|b| b.key.contains("lead_moderator"));
         let role = crate::roles::Role::from_flags(l.broadcaster, lead, l.moderator, l.vip);
         if crate::roles::seen_self(platform, &me, role) {
             crate::say(format!("{platform}: this account is a {} here", role.name()));
@@ -2954,6 +2990,7 @@ pub fn event_line(kind: u32, a: &Obj) -> Option<Line> {
         text,
         emotes,
         event: says,
+        badges: super::badge::of_args(a),
         cost: ev.cost.and_then(|k| a.get(k)).and_then(Value::as_u64).unwrap_or(0),
         cost_icon,
         picture: ev.picture.map(get).unwrap_or_default(),
@@ -3637,11 +3674,14 @@ mod tests {
                                 ("Kappa".into(), "https://static-cdn.jtvnw.net/emotes/v1/25/1.0".into()),
                             ],
                             badges: vec![
-                                (
-                                    "subscriber".into(),
-                                    "https://static-cdn.jtvnw.net/badges/v1/sub.png".into(),
+                                crate::engine::badge::Badge::new(
+                                    "subscriber",
+                                    "https://static-cdn.jtvnw.net/badges/v1/sub.png",
                                 ),
-                                ("vip".into(), "https://static-cdn.jtvnw.net/badges/v1/vip.png".into()),
+                                crate::engine::badge::Badge::new(
+                                    "vip",
+                                    "https://static-cdn.jtvnw.net/badges/v1/vip.png",
+                                ),
                             ],
                             msg_id: format!("msg_id_{}", i),
                             color: "#1E90FF".into(),
@@ -4190,6 +4230,15 @@ mod tests {
     fn kick_names_as_their_page_has_them() {
         assert_eq!(kick_slug("AlphaWujuu"), "alphawujuu");
         assert_eq!(kick_slug("Some_Name"), "some-name");
+    }
+
+    #[test]
+    fn emote_tags_written_together_are_named() {
+        assert_eq!(
+            without_tags("oi[emote:4586288:absi18][emote:37226:KEKW] [emote:1:A]!"),
+            "oi absi18 KEKW A !"
+        );
+        assert_eq!(without_tags("[emote:9] [emote:2:"), "[emote:9] [emote:2:");
     }
 
     #[test]

@@ -462,6 +462,9 @@ pub struct WindowState {
     /// Chat: hide the time, hide the badges.
     pub chat_no_time: bool,
     pub chat_no_badges: bool,
+    /// The most badges drawn beside a name (all of them are in the person's card).
+    #[serde(default = "badge_limit_default")]
+    pub chat_badge_limit: u8,
     /// Emotes keep still (their first frame) in the chat and the user card.
     pub chat_still_emotes: bool,
     /// The chat doesn't hold still under the mouse (it does by default, as on Twitch).
@@ -620,6 +623,24 @@ pub struct EmoteUse {
     pub count: u32,
 }
 
+/// The most badges the Chat options take.
+const MOST_BADGES: u8 = 10;
+
+fn badge_limit_default() -> u8 {
+    3
+}
+
+impl WindowState {
+    /// How many badges a chat line has at most (0: they are off).
+    fn badges_shown(&self) -> usize {
+        if self.chat_no_badges {
+            0
+        } else {
+            usize::from(self.chat_badge_limit.clamp(1, MOST_BADGES))
+        }
+    }
+}
+
 fn chat_youtube_tag_default() -> bool {
     true
 }
@@ -636,6 +657,7 @@ impl Default for WindowState {
             maximized: false,
             chat_no_time: false,
             chat_no_badges: false,
+            chat_badge_limit: badge_limit_default(),
             chat_still_emotes: false,
             chat_no_hover_pause: false,
             chat_youtube_tag: true,

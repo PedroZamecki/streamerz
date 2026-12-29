@@ -5,6 +5,7 @@
 //! - Triggers (4001..=4031) and sub-actions (4001..=4012).
 
 use crate::commands::Chat;
+use crate::engine::badge::Badge;
 use crate::engine::Engine;
 use crate::model::Obj;
 use crate::runner::{ask, signed_out, ConnectionCommand, Handle, ReplyErrors};
@@ -2526,20 +2527,25 @@ pub fn youtube_author_color(r: &Value, owner: bool, moderator: bool, member: boo
     }
 }
 
-/// Extract YouTube Live Chat's authentic `(badge_key, image_url)` list from `authorBadges`.
-pub fn yt_badge_list(r: &Value) -> Vec<(String, String)> {
+/// YouTube Live Chat's own badges from `authorBadges`.
+pub fn yt_badge_list(r: &Value) -> Vec<Badge> {
     let mut out = Vec::new();
     for b in r["authorBadges"].as_array().into_iter().flatten() {
         let br = &b["liveChatAuthorBadgeRenderer"];
         let custom = thumb(&br["customThumbnail"]);
         if !custom.is_empty() {
-            out.push(("youtube:member".into(), custom));
+            let badge = Badge::new("youtube:member", custom);
+            // "Member (6 months)", in the language YouTube answered in.
+            out.push(match br["tooltip"].as_str().filter(|tip| !tip.is_empty()) {
+                Some(tip) => badge.named(tip),
+                None => badge,
+            });
             continue;
         }
         match br.pointer("/icon/iconType").and_then(Value::as_str).unwrap_or("") {
-            "OWNER" => out.push(("youtube:owner".into(), String::new())),
-            "MODERATOR" => out.push(("youtube:moderator".into(), String::new())),
-            "VERIFIED" => out.push(("youtube:verified".into(), String::new())),
+            "OWNER" => out.push(Badge::new("youtube:owner", "")),
+            "MODERATOR" => out.push(Badge::new("youtube:moderator", "")),
+            "VERIFIED" => out.push(Badge::new("youtube:verified", "")),
             _ => {}
         }
     }
@@ -2562,9 +2568,9 @@ pub fn innertube_action_to_line(act: &Value) -> Option<crate::engine::chatlog::L
         return None;
     }
     let badges = yt_badge_list(msg);
-    let owner = badges.iter().any(|(k, _)| k == "youtube:owner");
-    let moderator = badges.iter().any(|(k, _)| k == "youtube:moderator");
-    let member = badges.iter().any(|(k, _)| k == "youtube:member");
+    let owner = badges.iter().any(|b| b.key == "youtube:owner");
+    let moderator = badges.iter().any(|b| b.key == "youtube:moderator");
+    let member = badges.iter().any(|b| b.key == "youtube:member");
     let color = youtube_author_color(msg, owner, moderator, member);
     let usec = msg["timestampUsec"]
         .as_str()
@@ -2609,10 +2615,7 @@ fn yt_base(engine: &Rc<Engine>, r: &Value) -> (Obj, bool, bool, bool) {
     let member = badges
         .iter()
         .any(|b| b.pointer("/liveChatAuthorBadgeRenderer/customThumbnail").is_some());
-    let ui_badges: Vec<Value> = yt_badge_list(r)
-        .into_iter()
-        .map(|(k, u)| json!({"key": k, "name": k, "imageUrl": u}))
-        .collect();
+    let ui_badges: Vec<Value> = yt_badge_list(r).iter().map(Badge::arg).collect();
     let color = youtube_author_color(r, owner, moderator, member);
     let name = text_of(&r["authorName"]);
     let mut a = Obj::new();
@@ -4486,7 +4489,7 @@ mod tests {
                         "message": {"runs": [{"text": "welcome!"}]},
                         "authorBadges": [
                             {"liveChatAuthorBadgeRenderer": {"icon": {"iconType": "MODERATOR"}}},
-                            {"liveChatAuthorBadgeRenderer": {"customThumbnail": {"thumbnails": [{"url": "https://yt3.ggpht.com/member.png"}]}}}
+                            {"liveChatAuthorBadgeRenderer": {"tooltip": "Member (6 months)", "customThumbnail": {"thumbnails": [{"url": "https://yt3.ggpht.com/member.png"}]}}}
                         ]
                     }
                 }
@@ -4496,10 +4499,10 @@ mod tests {
         assert_eq!(l.user, "ModPerson");
         assert_eq!(l.color, "#5E84F1");
         assert!(l.moderator && l.subscriber && l.historical);
-        assert_eq!(l.badges[0], ("youtube:moderator".into(), String::new()));
+        assert_eq!(l.badges[0], Badge::new("youtube:moderator", ""));
         assert_eq!(
             l.badges[1],
-            ("youtube:member".into(), "https://yt3.ggpht.com/member.png".into())
+            Badge::new("youtube:member", "https://yt3.ggpht.com/member.png").named("Member (6 months)")
         );
 
         let html = format!(

@@ -187,6 +187,8 @@ fn fetch(url: String, stem: String) {
             crate::host::images_changed();
         } else {
             record_failure(&url);
+            // What waits for it with a placeholder shows its name instead.
+            crate::host::images_changed();
         }
     });
 }
@@ -370,12 +372,20 @@ fn prune(folder: &std::path::Path, keep: u64) {
     }
 }
 
-/// `{url: file}` for the pictures that are on disk now; the others are fetched.
+/// No picture will come for `url` now: it isn't one, it failed lately, or none are fetched.
+pub fn gone(url: &str) -> bool {
+    crate::memory_saver() || !(url.starts_with("http") || url.starts_with("/overlays/")) || recently_failed(url)
+}
+
+/// `{url: file}` for the pictures that are on disk now, `{url: false}` for the ones that won't come; the others
+/// are being fetched.
 pub fn files(urls: &[&str]) -> Value {
     let mut found = serde_json::Map::new();
     for url in urls.iter().take(256) {
         if let Some(path) = lookup(url) {
             found.insert((*url).to_owned(), json!(path.display().to_string()));
+        } else if gone(url) {
+            found.insert((*url).to_owned(), false.into());
         }
     }
     Value::Object(found)
@@ -479,7 +489,13 @@ mod tests {
     fn nothing_is_fetched_for_a_non_web_address() {
         assert!(lookup("").is_none());
         assert!(lookup("file:///etc/passwd").is_none());
-        assert_eq!(files(&["ftp://x"]), json!({}));
+        // A frontend that holds a place for it is told that nothing will come.
+        assert_eq!(files(&["ftp://x"]), json!({"ftp://x": false}));
+        assert!(ASKED.with_borrow(|asked| asked.is_empty()));
+        let url = "https://example.invalid/gone.png";
+        record_failure(url);
+        assert_eq!(files(&[url]), json!({url: false}));
+        FAILED.with_borrow_mut(|f| f.remove(url));
     }
 
     #[test]
