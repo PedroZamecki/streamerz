@@ -908,7 +908,8 @@ def main():
                 assert ws.ask({"request": "StreamerzChat", "op": "show", "platform": "kick", "shown": True, "id": "chat-show"})["status"] == "ok"
                 assert ws.ask({"request": "StreamerzChat", "op": "clear", "id": "chat-clear"})["status"] == "ok"
                 options = ws.ask({"request": "StreamerzCoreView", "domain": "chat_options", "id": "chat-options"})
-                assert len(options["sections"]) == 2, options
+                keys = {row["key"] for section in options["sections"] for row in section["rows"]}
+                assert len(options["sections"]) == 3 and {"chat_badge_limit", "keep_history", "chat_links"} <= keys, options
                 assert ws.ask({"request": "StreamerzCoreSetting", "domain": "chat_options", "key": "chat_time", "value": True, "id": "chat-time"})["status"] == "ok"
                 # Polls: with no account every button is off and says why; the form refuses an empty poll.
                 polls = ws.ask({"request": "StreamerzCoreView", "domain": "polls", "id": "polls"})

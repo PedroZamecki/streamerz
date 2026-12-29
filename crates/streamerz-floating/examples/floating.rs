@@ -5,6 +5,7 @@ use std::borrow::Cow;
 #[path = "../../../assets/lucide.rs"]
 #[allow(dead_code)]
 mod lucide;
+static ICONS: streamerz_common::pack::Pack = streamerz_common::pack::Pack(include_bytes!("../../../assets/icons.pack"));
 
 fn asset(path: &str) -> Option<Cow<'static, [u8]>> {
     // Beside the program, for one taken to another computer. Else where it was built.
@@ -15,7 +16,9 @@ fn asset(path: &str) -> Option<Cow<'static, [u8]>> {
         ("brands", name) => format!("{root}/icons/{name}"),
         ("icons", name) => {
             let name = name.trim_end_matches(".svg");
-            let body = lucide::ICONS.iter().find(|(own, _)| *own == name)?.1;
+            let Some((_, body)) = lucide::ICONS.iter().find(|(own, _)| *own == name) else {
+                return ICONS.get(name).map(Cow::Owned);
+            };
             return Some(Cow::Owned(format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">{body}</svg>").into_bytes()));
         }
         _ => format!("{root}/{path}"),

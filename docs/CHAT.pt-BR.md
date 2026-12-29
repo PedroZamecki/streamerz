@@ -123,7 +123,7 @@ nada é enviado: o chat mostra o que teria sido.
   o tempo que falta e, por um tempo curto depois que termina, o resultado.
 - Recompensas e power-ups (veja "Recompensas, power-ups e presentes" abaixo).
 - Os emblemas são as imagens e etiquetas da própria plataforma, e a acompanham quando ela os muda. Até 3 de cada pessoa
-  aparecem no chat (**Opções** tem o número, 0 os oculta). O cartão do usuário mostra todos.
+  aparecem no chat (**Opções** tem o número, de 1 a 10, e uma chave para ocultá-los). O cartão do usuário mostra todos.
 - A dica de um emblema diz o que ele significa; a de um emote, de onde vem (Twitch, 7TV, BetterTTV...).
 
 ## Recompensas, power-ups e presentes

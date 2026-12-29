@@ -342,6 +342,31 @@ def test(binary, env, folder, out):
         assert foreground() == game
         step("drags, resizes, Lock and Close")
 
+        # Its messages are styled in it. One fast pull of the names' column, and the core is told once.
+        looks = lambda: [e["look"] for e in app.events if "look" in e]
+        tell(locked=False, x=32, y=32, width=400, height=480, look="columns", design={})
+        app.send(clear=True, line={"text": "Pull the edge", "user": "Sam", "platform": "twitch"}, style=True)
+        pump(.4)
+        picture(out, "styling", chat, scale, opts)
+        told = len(looks())
+        to(point(162, 496), chat)
+        press(True)
+        pump(.03)
+        to(point(238, 496), chat)
+        press(False)
+        until("the column wasn't told", lambda: len(looks()) > told)
+        pump(.2)
+        wide = looks()[-1]["design"]["nameWidth"]
+        assert 47 <= wide <= 53 and len(looks()) == told + 1, (wide, len(looks()) - told)
+        assert foreground() == game, "styling took the keyboard"
+        for look in ("retro", "desk", "cards", "columns"):
+            tell(locked=True, look=look, design={})
+            pump(.2)
+            picture(out, "look-" + look, chat, scale, opts)
+        save_pictures()
+        tell(locked=False, look="default", design={})
+        step("styled in its own window")
+
         tell(x=32, y=32, width=400, height=480, opacity=100)
         pump(.3)
         trail("the chat, moved", point(130, 47), scale, 0, [point(0, 58).y], ours=(chat,))

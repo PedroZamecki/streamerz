@@ -122,7 +122,7 @@ nothing is sent: the chat shows what would have been.
   the time left, and for a short while after it ends, the result.
 - Rewards and power-ups (see "Rewards, power-ups and gifts" below).
 - Badges are the platform's own pictures and labels, and follow it when it changes them. Up to 3 for each person
-  show in the chat (**Options** has the number, 0 hides them). The user card shows them all.
+  show in the chat (**Options** has the number, 1 to 10, and a switch to hide them). The user card shows them all.
 - A badge's tooltip says what it means; an emote's, where it comes from (Twitch, 7TV, BetterTTV...).
 
 ## Rewards, power-ups and gifts
