@@ -489,3 +489,25 @@ computer with a made-up key: no real provider was asked and nothing was sent to 
 | The floating window's Windows build under Wine, in a prefix of its own | The tools at 400 to 760 wide, pulling the column's edge and the retro windows, looked at |
 | Not run | Windows itself: the laptop didn't answer. A real AI provider, a real Ollama or LM Studio, and an answer sent to a live chat. Signing and GitHub-only checks |
 | The moving emote's test, after it failed once on the Windows of the CI | It counted pictures in 400 ms, which a busy computer misses. It now waits for seven moves and fails only when they come too fast or never: 120 of 120 passed here under full load |
+
+## Chat messages that fail: TikTok's page, Kick's refusals, the log, 2026-12-29
+
+Linux (i7-1355U), private settings, `env -u WAYLAND_DISPLAY DISPLAY=:99`. The browser, TikTok's answers and Kick's were
+pretend ones: nothing was sent to a real chat.
+
+| What | Result |
+|---|---|
+| The extension as it was, with five messages answered by an empty 200, a page of HTML or a failed request | It kept the same dead page every time. Only a 30 second timeout replaced it |
+| `npm run check` in streamerz-extension | Passed, 133 tests |
+| `python3 -P dev/check.py --fast --windows` | All 16 steps passed, `cargo xwin check` included |
+| `dev/scan_secrets.py --history`, `cargo audit`, `target/release/Streamerz --scenario tests/scenarios` | Passed, 197 of 197 scenarios |
+| Release build, `dev/appimage.sh`, `dev/packages.sh` | Built. `dev/check-packages.sh` wasn't run: `dpkg-deb` and `rpm` aren't on this computer |
+| Journeys `tiktok-refusing`, `tiktok-refusing-pt` (new, 1152 and 640 wide) and `tiktok-sending` | Passed and looked at |
+| Journeys `command`, `ai`, `chat-links` | Passed alone. Beside a release build some first changes took over 200 ms |
+| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed, 12.7 MB and 0.00% idle |
+| `dev/hidden.py`, 1.17.1 and now | 6.8 and 6.7 MB alone, 13.8 and 13.5 MB with OBS, 0.00% idle in both |
+| `dev/busy.py`, 1.17.1 and now | The same: 22 to 24 us a message, the slowest 0.8 to 1.0 ms. Compare builds from the same disk: one in `/tmp` looked 3 ms faster on its slowest message |
+| `dev/crash.py` on the release build | Back with OBS within 0.4 s after each crash, stays closed after the fourth and after quit |
+| `dev/windows.sh scenarios` (Wine) | 197 of 197 |
+| `dev/windows.sh tests` (Wine) | It ended in a stack overflow, since only cargo gave the tests their stack: the script does now. 2,039 passed and three failed. One passes alone. A folder watched again and an open module replaced fail alone too, in code this version doesn't change: they passed on the Windows of 1.17.1's CI |
+| Not run | Windows itself: the laptop didn't answer. A real TikTok live, a real Kick chat, and what made TikTok stop answering: the log didn't say, and now it does. Signing and GitHub-only checks |
