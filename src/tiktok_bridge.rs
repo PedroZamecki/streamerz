@@ -4,6 +4,7 @@
 //! The extension connects to the WebSocket server on [`PATH`] with the
 //! token Streamerz wrote next to it, and its hidden context closes when Streamerz does.
 
+mod page;
 mod recovery;
 pub(crate) use recovery::recover;
 
@@ -26,7 +27,7 @@ pub const EXTENSION_ID: &str = "lhijoeeghjcohapolkfkacipklhbnecc";
 /// The extension version this Streamerz is built with: what it writes to disk, and the signed Firefox
 /// add-on it downloads. Store copies update themselves and may be newer; they work while their
 /// protocol is in [`MIN_PROTOCOL`]..=[`PROTOCOL`].
-pub const EXTENSION_VERSION: &str = "1.7.2";
+pub const EXTENSION_VERSION: &str = "1.7.3";
 /// The published Google Chrome Web Store extension ID.
 pub const CHROME_STORE_ID: &str = "anckdakmhognoancpeefjlgicihplcjc";
 /// The Chrome Web Store installation URL.
@@ -744,6 +745,9 @@ pub enum SendError {
     NotSent(String),
     /// It may have reached TikTok.
     Unknown(String),
+    /// TikTok's side turned the request away without a word about the message: its page needs replacing.
+    /// `sure` when the answer itself says that nothing was posted.
+    Blocked { why: String, sure: bool },
     /// TikTok said no.
     Refused(String),
     /// Only the person can fix it (log in, set the extension up).
@@ -753,7 +757,11 @@ pub enum SendError {
 impl SendError {
     pub fn reason(&self) -> &str {
         match self {
-            Self::NotSent(why) | Self::Unknown(why) | Self::Refused(why) | Self::NeedsPerson(why) => why,
+            Self::NotSent(why)
+            | Self::Unknown(why)
+            | Self::Blocked { why, .. }
+            | Self::Refused(why)
+            | Self::NeedsPerson(why) => why,
         }
     }
 }
@@ -762,6 +770,7 @@ impl SendError {
 #[derive(Default)]
 pub struct Bridge {
     recovery: recovery::Recovery,
+    care: page::Care,
     /// The room and title saved at the start of this live, until an attempt may have reached TikTok.
     pub(crate) pending_title: RefCell<Option<(String, String)>>,
     link: RefCell<Option<Link>>,
@@ -1520,14 +1529,22 @@ pub async fn send_message(e: &Rc<Engine>, text: &str, key: &str) -> Result<(), S
     let reply = match b.call_raw_with_timeout(request, SEND).await {
         Ok(reply) => reply,
         Err(HandoffError::NotConnected) => return Err(SendError::NotSent(NOT_CONNECTED.into())),
-        Err(HandoffError::Timeout) => return Err(SendError::Unknown(NO_ANSWER.into())),
-        Err(_) => return Err(SendError::Unknown(LINK_LOST.into())),
+        Err(HandoffError::Timeout) => {
+            b.note_said(format!("no answer from the browser in {} s", SEND.as_secs()));
+            return Err(SendError::Unknown(NO_ANSWER.into()));
+        }
+        Err(_) => {
+            b.note_said(LINK_LOST.into());
+            return Err(SendError::Unknown(LINK_LOST.into()));
+        }
     };
+    b.note_said(page::describe(&reply));
     let result = sent(&reply);
     match &result {
         Ok(()) => {
             b.ready.set(true);
             b.error.borrow_mut().clear();
+            b.page_worked();
         }
         Err(SendError::NeedsPerson(why)) => {
             b.ready.set(false);
@@ -1560,6 +1577,10 @@ fn sent(reply: &Value) -> Result<(), SendError> {
         // A status code is TikTok's word on it. Without one, nobody knows.
         if body["status_code"].is_i64() {
             SendError::Refused(why)
+        } else if (400..500).contains(&status) {
+            SendError::Blocked { why, sure: true }
+        } else if (200..300).contains(&status) && body.is_null() {
+            SendError::Blocked { why, sure: false }
         } else {
             SendError::Unknown(why)
         }
@@ -1595,10 +1616,25 @@ async fn webcast_try(e: &Rc<Engine>, endpoint: &str, mut body: Value) -> Result<
     let url = format!("https://webcast.tiktok.com/webcast/room/{endpoint}/?{}", q.join("&"));
     body["room_id"] = room.into();
     let init = json!({"method": "POST", "headers": {"content-type": "application/json; charset=UTF-8"}, "body": body.to_string()});
-    let (status, json) = b.fetch(&url, init).await.map_err(SendError::Unknown)?;
+    let serial = b.serial();
+    let (status, json) = match b.fetch(&url, init).await {
+        Ok(answer) => answer,
+        Err(why) => {
+            b.note_said(format!("{endpoint}: {why}"));
+            if b.serial() == serial {
+                b.replace_page().await;
+            }
+            return Err(SendError::Unknown(why));
+        }
+    };
     let r = answer(status, &json);
     if r.is_err() {
         b.params.borrow_mut().take();
+        // Nothing TikTok would say: the page is what fails, for this and for the messages too.
+        if json.is_null() && status < 500 {
+            b.note_said(format!("{endpoint}: TikTok answered HTTP {status} with nothing in it"));
+            b.replace_page().await;
+        }
     }
     r.map_err(SendError::Refused)
 }
@@ -2280,6 +2316,19 @@ mod tests {
         assert!(matches!(said(login), Err(SendError::NeedsPerson(_))));
         let refused = json!({"status": 200, "body": "{\"status_code\":4003,\"data\":{\"prompts\":\"muted\"}}"});
         assert!(matches!(said(refused), Err(SendError::Refused(_))));
+        // TikTok's side answered, and not about the message.
+        for (status, body, sure) in [
+            (200, "", false),
+            (200, "<html>", false),
+            (403, "<html>", true),
+            (403, "{}", true),
+        ] {
+            let blocked = said(json!({"status": status, "body": body}));
+            assert!(
+                matches!(blocked, Err(SendError::Blocked { sure: said, .. }) if said == sure),
+                "{status} {body}"
+            );
+        }
         assert!(matches!(
             said(json!({"status": 502, "body": "<html>"})),
             Err(SendError::Unknown(_))

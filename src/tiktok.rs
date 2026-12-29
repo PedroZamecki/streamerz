@@ -369,6 +369,12 @@ impl TikTokHandle {
         self.state.drop_room();
     }
 
+    /// The live is read by Streamerz's own connection (or by none).
+    #[cfg(test)]
+    pub(crate) fn set_native(&self, up: bool) {
+        self.state.feeds.lock().unwrap()[Feed::Native as usize] = if up { FeedState::Up } else { FeedState::Off };
+    }
+
     #[cfg(test)]
     pub(crate) fn set_room(&self, room: Option<&str>) {
         *self.state.room_id.lock().unwrap() = room.map(str::to_owned);

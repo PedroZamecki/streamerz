@@ -1565,6 +1565,10 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                     } else {
                         e.tiktok_bridge.stop_recovery();
                     }
+                    // As when TikTok took nothing from a new page either.
+                    if req.get("refusing").and_then(Value::as_bool) == Some(true) {
+                        e.tiktok_bridge.page_refused();
+                    }
                 }
                 ok(&id, json!({}))
             }

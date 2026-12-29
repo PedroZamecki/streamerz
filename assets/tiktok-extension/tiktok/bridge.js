@@ -487,9 +487,12 @@ export function createBridge(env) {
   const askPage = (m, epoch = generation) => hasOffscreen ? askOffscreen(m, epoch) : askFrame(m);
 
   // Whether the page itself is the problem. One that answered "that request failed" is fine, unless it
-  // keeps saying so.
-  function broken(result) {
-    if (!result?.error) { stumbles = 0; return false; }
+  // keeps saying so. What the page says about itself ("page") reaches no TikTok, so it proves nothing.
+  function broken(m, result) {
+    if (!result?.error) {
+      if (m.op !== "page") stumbles = 0;
+      return false;
+    }
     if (result.code === "request_failed") return ++stumbles >= 2;
     return true;
   }
@@ -510,7 +513,7 @@ export function createBridge(env) {
         throw error;
       }
       if (epoch === generation && m.op !== "relay_open") observe(m, result);
-      if (m.op !== "relay_open" && broken(result)) await closeContext();
+      if (m.op !== "relay_open" && broken(m, result)) await closeContext();
       if (m.op === "relay_open" && result?.ok) relaying = true;
       if (m.op === "page" && result?.params && pageId) return { ...result, page: pageId };
       return result;

@@ -96,13 +96,19 @@ impl Engine {
                     tokio::time::sleep(wait.min(KEEP.saturating_sub(message.at.elapsed()))).await;
                 }
                 let started = Instant::now();
+                e.tiktok_bridge.start_message();
                 let result = e.tiktok_deliver(&message, &mut told).await;
                 e.st.borrow_mut().tiktok_sent_at = Some(Instant::now());
                 crate::tiktok_bridge::push_desktop_state(&e);
+                let about = if result.is_ok() {
+                    String::new()
+                } else {
+                    e.tiktok_about(&message)
+                };
                 match result {
-                    Ok(()) => e.chat_sent("tiktok", message.local, started, Ok(())),
-                    Err(Failed::NotSent(why)) => e.chat_sent("tiktok", message.local, started, Err(why)),
-                    Err(Failed::Unsure) => e.chat_unsure("tiktok", message.local),
+                    Ok(()) => e.chat_sent("tiktok", message.local, started, Ok(()), about),
+                    Err(Failed::NotSent(why)) => e.chat_sent("tiktok", message.local, started, Err(why), about),
+                    Err(Failed::Unsure) => e.chat_unsure("tiktok", message.local, &about),
                 }
             }
         });
@@ -129,7 +135,8 @@ impl Engine {
         let mut lost: Option<Option<String>> = None;
         let mut why = String::new();
         let waiting = Instant::now();
-        let key = b.message_id();
+        let mut key = b.message_id();
+        let mut blocked = false;
         loop {
             let late = message.at.elapsed() >= KEEP;
             // Asked again with the same key, the browser says what became of it, or sends it now if it
@@ -168,6 +175,7 @@ impl Engine {
             if let (Some(seq), 0) = (message.local, tries) {
                 self.chat_expect_echo(seq);
             }
+            let serial = b.serial();
             let failed = match crate::tiktok_bridge::send_message(self, &message.text, &key).await {
                 Ok(()) => {
                     *told = false;
@@ -188,11 +196,33 @@ impl Engine {
                     let left = KEEP.saturating_sub(message.at.elapsed());
                     tokio::time::sleep(Duration::from_secs(secs).min(left)).await;
                 }
+                // The page is what fails, not the message: once more from a new page, as a new message,
+                // when it surely isn't in the live.
+                SendError::Blocked { why, sure } => {
+                    if self.tiktok_arrived(message.local).await {
+                        return Ok(());
+                    }
+                    let fresh = !blocked && b.serial() == serial && b.replace_page().await;
+                    if !sure && (message.local.is_none() || !self.tiktok_read_elsewhere()) {
+                        return Err(Failed::Unsure);
+                    }
+                    if !fresh {
+                        self.tiktok_refusing();
+                        return Err(Failed::NotSent(trf("chat.tiktok_blocked", &[("why", &why)])));
+                    }
+                    blocked = true;
+                    lost = None;
+                    key = b.message_id();
+                }
                 SendError::Unknown(_) => {
                     if self.tiktok_arrived(message.local).await {
                         return Ok(());
                     }
                     if lost.is_some() {
+                        // This message is given up, and the next one gets a page that works.
+                        if b.serial() == serial {
+                            b.replace_page().await;
+                        }
                         return Err(Failed::Unsure);
                     }
                     lost = Some(ledger);
@@ -222,6 +252,56 @@ impl Engine {
             }
             tokio::time::sleep(LOOK).await;
         }
+    }
+
+    /// Whether the live is read some way that doesn't need the browser's page, so a message that is in it
+    /// would have been seen.
+    fn tiktok_read_elsewhere(&self) -> bool {
+        use crate::tiktok::{feeds::Feed, FeedState};
+        self.tiktok().is_some_and(|t| {
+            t.feeds()
+                .iter()
+                .any(|(feed, state)| *feed != Feed::Extension && *state == FeedState::Up)
+        })
+    }
+
+    /// A new page didn't help: said once, until a message goes through.
+    fn tiktok_refusing(&self) {
+        if self.tiktok_bridge.page_refused() && !cfg!(test) && !self.dev() {
+            let why = tr("accounts.tiktok_sending.refusing");
+            crate::notify::send(crate::notify::Kind::Login, "Streamerz", why);
+        }
+    }
+
+    /// The facts a log needs about a message that failed, never what it said.
+    fn tiktok_about(&self, message: &Waiting) -> String {
+        use crate::tiktok::FeedState;
+        let b = &self.tiktok_bridge;
+        let ways: Vec<&str> = self.tiktok().map_or_else(Vec::new, |t| {
+            let up = t.feeds().into_iter().filter(|(_, state)| *state == FeedState::Up);
+            up.map(|(feed, _)| feed.name()).collect()
+        });
+        let said = b.said();
+        format!(
+            "{}; {} characters, {} after it was written; live read through {}; extension {}",
+            if said.is_empty() {
+                "it never left Streamerz"
+            } else {
+                &said
+            },
+            message.text.chars().count(),
+            super::chatlog::span(message.at.elapsed().as_secs()),
+            if ways.is_empty() {
+                "nothing".into()
+            } else {
+                ways.join(" and ")
+            },
+            if b.is_connected() {
+                b.version()
+            } else {
+                "not connected".into()
+            },
+        )
     }
 
     /// Why nothing can be sent, when waiting won't help.
@@ -387,6 +467,158 @@ mod tests {
             assert_eq!(first["key"], again["key"], "the extension knows it is the same message");
             reply(&e, &again, accepted()).await;
             assert!(notes(&e).is_empty());
+        });
+    }
+
+    /// What TikTok's page is asked next: "close", or the text of a message.
+    async fn next(e: &Rc<Engine>, wire: &mut UnboundedReceiver<String>, wait_ms: u64) -> Option<Value> {
+        loop {
+            let text = tokio::time::timeout(Duration::from_millis(wait_ms), wire.recv())
+                .await
+                .ok()??;
+            let asked: Value = serde_json::from_str(&text).unwrap();
+            let Some(id) = asked["id"].as_u64() else { continue };
+            if asked["op"] == "close" || asked["url"].as_str().is_some_and(|url| url.contains("/room/chat/")) {
+                return Some(asked);
+            }
+            e.tiktok_bridge.test_reply(
+                id,
+                json!({"params": {"aid": "1988", "device_id": "42"}, "page": "page-1"}),
+            );
+        }
+    }
+
+    fn empty() -> Value {
+        json!({"status": 200, "body": "", "trace": {"page": 3480, "ms": 212, "type": "text/plain", "size": 0}})
+    }
+
+    /// The same page was asked for the rest of a live after TikTok stopped answering it.
+    #[test]
+    fn a_page_tiktok_stopped_answering_is_replaced_and_the_message_goes() {
+        run(async {
+            crate::capture(true);
+            let (e, tiktok) = live("1");
+            tiktok.set_native(true);
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
+            say(&e, "hello");
+            let first = next(&e, &mut wire, 1000).await.unwrap();
+            reply(&e, &first, empty()).await;
+            let close = next(&e, &mut wire, 1000).await.expect("a new page");
+            assert_eq!(close["op"], "close");
+            reply(&e, &close, json!({})).await;
+            let second = next(&e, &mut wire, 2000).await.expect("sent from the new page");
+            assert_ne!(
+                first["key"], second["key"],
+                "asked with the first key, the browser repeats its answer"
+            );
+            reply(&e, &second, accepted()).await;
+            assert!(notes(&e).is_empty(), "{:?}", notes(&e));
+            assert!(e.tiktok_bridge.sending_warning().is_none());
+            let log = crate::capture(false).join("\n");
+            assert!(
+                log.contains("opening a new TikTok page") && log.contains("on a page open for 58 min"),
+                "{log}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_message_that_did_arrive_is_not_sent_from_the_new_page() {
+        run(async {
+            let (e, tiktok) = live("1");
+            tiktok.set_native(true);
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
+            say(&e, "hello");
+            let first = next(&e, &mut wire, 1000).await.unwrap();
+            e.log_chat(&copy(&e, "hello"));
+            reply(&e, &first, empty()).await;
+            assert!(next(&e, &mut wire, 900).await.is_none(), "it is in the live");
+            assert!(notes(&e).is_empty());
+        });
+    }
+
+    /// With nothing else reading the live nobody can say that an empty answer posted nothing.
+    #[test]
+    fn a_message_nobody_can_look_for_is_not_sent_twice() {
+        run(async {
+            let (e, _tiktok) = live("1");
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
+            say(&e, "hello");
+            let first = next(&e, &mut wire, 1000).await.unwrap();
+            reply(&e, &first, empty()).await;
+            let close = next(&e, &mut wire, 1000)
+                .await
+                .expect("the next message gets a new page");
+            assert_eq!(close["op"], "close");
+            reply(&e, &close, json!({})).await;
+            assert!(next(&e, &mut wire, 900).await.is_none());
+            assert_eq!(notes(&e), [tr("chat.tiktok_unsure")]);
+        });
+    }
+
+    /// Both pages turned away: said with its facts, once in Accounts, and not tried in a loop.
+    #[test]
+    fn a_new_page_that_does_not_help_is_told_with_the_facts() {
+        run(async {
+            crate::capture(true);
+            let (e, tiktok) = live("1");
+            tiktok.set_native(true);
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
+            say(&e, "hello secret");
+            for _ in 0..2 {
+                let asked = next(&e, &mut wire, 2000).await.unwrap();
+                reply(&e, &asked, json!({"status": 403, "body": "<html>"})).await;
+                if let Some(close) = next(&e, &mut wire, 900).await {
+                    assert_eq!(close["op"], "close");
+                    reply(&e, &close, json!({})).await;
+                }
+            }
+            assert!(next(&e, &mut wire, 900).await.is_none(), "not in a loop");
+            assert!(notes(&e)[0].contains("HTTP 403"), "{:?}", notes(&e));
+            assert_eq!(
+                e.tiktok_bridge.sending_warning(),
+                Some(tr("accounts.tiktok_sending.refusing"))
+            );
+            let log = crate::capture(false).join("\n");
+            for fact in [
+                "TikTok answered HTTP 403",
+                "12 characters",
+                "the direct connection",
+                "1 in a row, 0 went before",
+            ] {
+                assert!(log.contains(fact), "{fact}: {log}");
+            }
+            assert!(!log.contains("secret"));
+            // The next message still tries, and one that goes ends it.
+            say(&e, "again");
+            let asked = next(&e, &mut wire, 2000).await.unwrap();
+            reply(&e, &asked, accepted()).await;
+            assert!(e.tiktok_bridge.sending_warning().is_none());
+        });
+    }
+
+    /// A page whose requests fail is replaced for the next message; this one may have been posted.
+    #[test]
+    fn a_page_that_fails_is_replaced_for_the_next_message() {
+        run(async {
+            let (e, tiktok) = live("1");
+            tiktok.set_native(true);
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
+            say(&e, "hello");
+            for _ in 0..2 {
+                let asked = next(&e, &mut wire, 2000).await.unwrap();
+                assert!(asked["key"].is_string());
+                reply(
+                    &e,
+                    &asked,
+                    json!({"error": "Failed to fetch", "code": "request_failed"}),
+                )
+                .await;
+            }
+            let close = next(&e, &mut wire, 2000).await.unwrap();
+            assert_eq!(close["op"], "close");
+            reply(&e, &close, json!({})).await;
+            assert_eq!(notes(&e), [tr("chat.tiktok_unsure")]);
         });
     }
 

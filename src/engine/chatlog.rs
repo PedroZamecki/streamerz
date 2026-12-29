@@ -554,6 +554,27 @@ pub struct Log {
     /// The sent lines whose platform copy came, the last few: a line can leave the chat before that.
     echoed: VecDeque<u64>,
     trimmed_total: u64,
+    /// How sending goes on each platform, for the log.
+    sends: std::collections::HashMap<&'static str, Sends>,
+}
+
+/// How sending goes on one platform since Streamerz started.
+#[derive(Default)]
+struct Sends {
+    sent: u32,
+    last: Option<std::time::Instant>,
+    /// Failed in a row, and since when.
+    failed: u32,
+    since: Option<std::time::Instant>,
+}
+
+/// A stretch of time as the log says it.
+pub(crate) fn span(secs: u64) -> String {
+    match secs {
+        0..=119 => format!("{secs} s"),
+        120..=7199 => format!("{} min", secs / 60),
+        _ => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
+    }
 }
 
 /// A line trimmed off for the limits: its seq and platform.
@@ -2796,6 +2817,18 @@ impl Engine {
                 .then(|| self.chat_local(p, &text, bot, reply_target))
                 .flatten();
             let started = std::time::Instant::now();
+            let about = {
+                let reply = match reply_target.filter(|_| reply_id.is_some()) {
+                    Some(l) if l.ts > 0 => {
+                        let ago = (crate::fmt::now_ms() as i64 - l.ts).max(0) as u64 / 1000;
+                        format!(", a reply to a message from {} before", span(ago))
+                    }
+                    Some(_) => ", a reply".into(),
+                    None => String::new(),
+                };
+                let who = if bot { "bot" } else { "broadcaster" };
+                format!("{} characters as the {who}{reply}", text.chars().count())
+            };
             // Twitch's chat commands (/commercial, /timeout...) are calls, not text.
             if p == "twitch" && crate::slash::is_command(&text) {
                 tokio::task::spawn_local(async move {
@@ -2834,19 +2867,50 @@ impl Engine {
                     },
                     _ => Err(format!("{p}: can't send there")),
                 };
-                e.chat_sent(p, local, started, r);
+                e.chat_sent(p, local, started, r, about);
             });
         }
         queued
     }
 
     /// A message nobody can say was sent or not: its line goes, and the person is told to look.
-    pub(super) fn chat_unsure(&self, p: &'static str, local: Option<u64>) {
+    pub(super) fn chat_unsure(&self, p: &'static str, local: Option<u64>, about: &str) {
         if let Some(seq) = local {
             self.chat_unlocal(seq);
         }
-        crate::warn(format!("{p}: a message was not confirmed"));
+        let before = self.note_send(p, false);
+        crate::error(format!("{p}: a message was not confirmed ({about}; {before})"));
         self.chat_note(p, tr("chat.tiktok_unsure").to_string());
+    }
+
+    /// Counts a message that went or failed. What to add to the log about the ones before a failed one.
+    fn note_send(&self, p: &'static str, went: bool) -> String {
+        let mut log = self.chat_log_mut();
+        let sends = log.sends.entry(p).or_default();
+        let now = std::time::Instant::now();
+        let ago = |at: std::time::Instant| span(at.elapsed().as_secs());
+        if went {
+            let (failed, since) = (std::mem::take(&mut sends.failed), sends.since.take());
+            sends.sent = sends.sent.saturating_add(1);
+            sends.last = Some(now);
+            drop(log);
+            if let Some(since) = since {
+                crate::say(format!(
+                    "{p}: messages go through again, {failed} failed in {}",
+                    ago(since)
+                ));
+            }
+            return String::new();
+        }
+        sends.failed = sends.failed.saturating_add(1);
+        sends.since.get_or_insert(now);
+        let last = sends.last.map(|at| format!(", the last one {} ago", ago(at)));
+        format!(
+            "{} in a row, {} went before{}",
+            sends.failed,
+            sends.sent,
+            last.unwrap_or_default()
+        )
     }
 
     /// What became of a message sent from here: the line shown for it waits for the platform's copy
@@ -2857,9 +2921,11 @@ impl Engine {
         local: Option<u64>,
         started: std::time::Instant,
         r: Result<(), String>,
+        about: String,
     ) {
         match r {
             Ok(()) => {
+                self.note_send(p, true);
                 crate::debug(format!("{p}: message sent in {} ms", started.elapsed().as_millis()));
                 if let Some(seq) = local {
                     let e = self.clone();
@@ -2892,7 +2958,8 @@ impl Engine {
                 if let Some(seq) = local {
                     self.chat_unlocal(seq);
                 }
-                crate::warn(format!("{p}: a message was not sent: {err}"));
+                let before = self.note_send(p, false);
+                crate::error(format!("{p}: a message was not sent: {err} ({about}; {before})"));
                 self.chat_note(p, format!("not sent: {err}"));
             }
         }
