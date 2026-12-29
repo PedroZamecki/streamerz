@@ -265,6 +265,31 @@
     img.alt = alt || "";
     return img;
   };
+  // A badge: its picture, or the platform's own label, with its words on its colour.
+  const medal = b => {
+    const src = b.url || (b.art ? asset("badges/" + b.art + ".svg") : streamerz.icon(b.icon || "award"));
+    if (!b.text && !b.back) {
+      const badge = picture("sz-badge", src, b.label);
+      badge.title = b.label || "";
+      return badge;
+    }
+    const pill = make("span", "sz-badge sz-pill");
+    pill.title = b.label || "";
+    if (b.url || !b.text) {
+      const img = picture("", src);
+      // A label says the same without its picture.
+      if (b.text) img.onerror = () => img.remove();
+      img.style.cssText = "height:1.3em;width:1.3em;object-fit:contain;margin:0 0 0 -.45em";
+      pill.append(img);
+    }
+    if (b.text) pill.append(b.text);
+    pill.style.cssText = "display:inline-flex;align-items:center;justify-content:center;gap:.2em;box-sizing:border-box;" +
+      "height:1.5em;width:auto;padding:0 .55em;border-radius:1em;color:#fff;font-size:.72em;font-weight:700;line-height:1;white-space:nowrap;vertical-align:.1em";
+    if (!b.text) pill.style.padding = "0 .1em 0 .55em";
+    pill.style.background = b.back || "#3f3f46";
+    if (b.edge) pill.style.border = "1px solid " + b.edge;
+    return pill;
+  };
   const avatars = new Map();
   const MAX_AVATARS = 500;
   // Hands fn the history, then the live lines: those that arrive while the history is on its way wait
@@ -362,6 +387,8 @@
           if (f.length) img.style.filter = f.join(" ");
         };
         const base = picture("sz-emote" + (part.big ? " sz-big" : ""), part.u, part.e);
+        // Its shape before it comes, so the words after it stay where they are.
+        base.style.aspectRatio = "auto " + (part.w || 1);
         applyStyle(base, true);
         let node = base;
         if (Array.isArray(part.over) && part.over.length) {
@@ -459,15 +486,8 @@
         what.append(name(), " " + line.event);
         el.append(what);
       } else {
-        if (options.badges !== false) {
-          for (const b of line.badges || []) {
-            const src = b.url || (b.art ? asset("badges/" + b.art + ".svg") : streamerz.icon(b.icon || "award"));
-            const badge = picture("sz-badge", src, b.label);
-            badge.title = b.label || "";
-            head.append(badge);
-          }
-        }
-        head.append(name());
+        const badges = options.badges === false ? [] : line.badges || [];
+        head.append(...badges.filter(b => !b.after).map(medal), name(), ...badges.filter(b => b.after).map(medal));
         el.append(head);
       }
       if (line.tag) el.append(make("span", "sz-tag", line.tag));

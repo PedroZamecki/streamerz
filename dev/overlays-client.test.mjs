@@ -603,6 +603,29 @@ test("line renders tags and costs on messages and alerts", () => {
   }
 });
 
+test("line draws a platform's labels as they are, on their side of the name", () => {
+  const { streamerz } = loadClient();
+  const line = streamerz.line({
+    platform: "tiktok", user: "Ana", parts: [{ e: "Wave", u: "https://x/wave.png", w: 1.6 }],
+    badges: [
+      { key: "fans", label: "Fan club", url: "https://x/fans.png", text: "Zong", back: "#b43a1c", edge: "#ffffff" },
+      { key: "vip", label: "VIP", url: "https://x/vip.png" },
+      { key: "host", label: "Host", text: "Host", back: "#202021", after: true },
+    ],
+  }, { platform: false });
+  const [fans, vip, name, host] = line.children[0].children;
+  assert.deepEqual([fans.className, vip.className, name.className, host.className],
+    ["sz-badge sz-pill", "sz-badge", "sz-name", "sz-badge sz-pill"]);
+  assert.equal(fans.children[0].src, "https://x/fans.png");
+  assert.equal(fans.children[1], "Zong");
+  assert.equal(fans.style.background, "#b43a1c");
+  assert.equal(fans.style.border, "1px solid #ffffff");
+  // Words of its own and no picture: only the words.
+  assert.deepEqual(host.children, ["Host"]);
+  // An emote has its shape before its picture comes.
+  assert.equal(line.children[1].children[0].style.aspectRatio, "auto 1.6");
+});
+
 test("offEvent keeps other listeners and removes the topic from the connection after the last one", () => {
   const { streamerz, state, flushNextTimer } = loadClient();
   const a = () => assert.fail("removed likes listener called");

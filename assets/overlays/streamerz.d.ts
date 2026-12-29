@@ -15,6 +15,13 @@ declare namespace Streamerz {
     art?: string;
     /** A Lucide icon name when there is neither. */
     icon?: string;
+    /** Words written on the badge, beside its picture when it has one (TikTok's labels). */
+    text?: string;
+    /** The colour behind them, and the one of its edge. */
+    back?: string;
+    edge?: string;
+    /** It goes after the name. */
+    after?: boolean;
   }
 
   /** A piece of a message: text, or an emote with its picture, modifiers, overlays or cheer bits. */
@@ -24,6 +31,8 @@ declare namespace Streamerz {
         e: string;
         u: string;
         big?: boolean;
+        /** How wide it is for its height, when it isn't square. */
+        w?: number;
         mods?: string[];
         over?: { e: string; u: string }[];
         bits?: number;
