@@ -125,6 +125,8 @@ struct Chat {
     drag: Option<Drag>,
     /// The look the core has.
     told: Value,
+    /// Messages nobody wrote keep coming, as far as the core knows.
+    flow: bool,
     #[cfg(feature = "test-support")]
     frames: u64,
 }
@@ -164,6 +166,7 @@ impl Chat {
             until: None,
             drag: None,
             told: Value::Null,
+            flow: false,
             #[cfg(feature = "test-support")]
             frames: 0,
         })
@@ -179,6 +182,9 @@ impl Chat {
                 return unsafe { web.shot() };
             }
             return say(json!({"shot": self.paint.shot()}));
+        }
+        if v["fonts"] == true {
+            return say(json!({"fonts": self.paint.fonts()}));
         }
         if v["style"] == true {
             self.paint.edit.show(None);
@@ -274,6 +280,15 @@ impl Chat {
 
     fn frame(&mut self) -> Frame {
         (self.dirty, self.urgent) = (false, false);
+        let edit = &mut self.paint.edit;
+        if std::mem::take(&mut edit.test) {
+            say(json!({"test": true}));
+        }
+        // They end with the tools, however these are closed.
+        let flow = edit.open && edit.flow && !self.locked;
+        if std::mem::replace(&mut self.flow, flow) != flow {
+            say(json!({"flow": flow}));
+        }
         self.place.fit(self.bounds);
         if self.paint.edit.open && !self.editing {
             if self.rest.is_none() {

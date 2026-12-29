@@ -277,6 +277,20 @@ pub fn merge(all: &mut Value, more: &Value) {
     }
 }
 
+/// Takes the changes that say nothing (null) out of a design, and the parts left without any.
+pub fn tidy(design: &mut Value) {
+    fn clean(value: &mut Value) {
+        if let Some(all) = value.as_object_mut() {
+            all.values_mut().for_each(clean);
+            all.retain(|_, value| !value.is_null() && value.as_object().is_none_or(|all| !all.is_empty()));
+        }
+    }
+    clean(design);
+    if !design.is_object() {
+        *design = json!({});
+    }
+}
+
 impl Design {
     /// A look with the user's changes over it. Changes that make no sense are left out.
     pub fn of(look: &str, changes: &Value) -> Self {

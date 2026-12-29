@@ -863,6 +863,10 @@ impl Paint {
         self.edit.draw(&mut self.canvas, top, &mut kit);
     }
 
+    /// Every font it can write with.
+    pub fn fonts(&mut self) -> Vec<String> {
+        self.text.families()
+    }
     pub fn shot(&self) -> Option<String> {
         encoded(&self.canvas)
     }

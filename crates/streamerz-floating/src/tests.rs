@@ -418,6 +418,91 @@ fn whatever_the_tools_do_can_be_saved_and_drawn() {
 }
 
 #[test]
+fn the_tools_fill_every_line_at_any_size_and_stay_put_while_a_number_is_counted() {
+    let languages = [
+        words(include_str!("../../../assets/locales/en_US.json")),
+        words(include_str!("../../../assets/locales/pt_BR.json")),
+    ];
+    let parts = [
+        None,
+        Some(Part::Name),
+        Some(Part::Row),
+        Some(Part::Emotes),
+        Some(Part::Avatar),
+        Some(Part::Time),
+    ];
+    std::thread::scope(|scope| {
+        for words in &languages {
+            for part in parts {
+                scope.spawn(move || {
+                    let mut paint = styling("cards", part);
+                    paint
+                        .edit
+                        .configure(Some(words), &json!({"look": "cards", "textSize": 16, "opacity": 90}));
+                    for (wide, scale) in [
+                        (400, 1.),
+                        (470, 1.),
+                        (560, 1.),
+                        (700, 1.),
+                        (900, 1.),
+                        (1600, 1.),
+                        (600, 1.5),
+                        (1100, 2.),
+                    ] {
+                        paint.resize(wide, 900, scale);
+                        paint.edit.show(part);
+                        paint.draw();
+                        paint.draw();
+                        let all = paint.edit.places();
+                        let side = (8. * scale).round() as i32;
+                        let mut lines: Vec<i32> = all.iter().map(|(area, _)| area.y).collect();
+                        lines.sort_unstable();
+                        lines.dedup();
+                        for y in &lines {
+                            let line: Vec<Area> =
+                                all.iter().map(|(area, _)| *area).filter(|area| area.y == *y).collect();
+                            let (first, last) = (line.iter().map(|a| a.x).min(), line.iter().map(|a| a.x + a.w).max());
+                            let ends = (first.unwrap(), last.unwrap());
+                            assert_eq!(ends, (side, wide - side), "{part:?} {wide} {y}: a line with a gap");
+                            for (n, a) in line.iter().enumerate() {
+                                assert!(
+                                    a.w >= (24. * scale) as i32,
+                                    "{part:?} {wide}: a tool too small to press"
+                                );
+                                assert!(
+                                    line[..n].iter().all(|b| a.meet(*b).is_empty()),
+                                    "{part:?} {wide}: one over another"
+                                );
+                            }
+                        }
+                        assert!(
+                            paint.edit.tall <= (220. * scale) as i32,
+                            "{part:?} {wide}: {} tall",
+                            paint.edit.tall
+                        );
+                        // From one figure to two, nothing goes anywhere.
+                        if let Some((at, _)) = all
+                            .iter()
+                            .find(|(_, act)| act.starts_with("Step") && act.ends_with("1)"))
+                        {
+                            let at = (at.x + at.w / 2, at.y + at.h / 2);
+                            let before: Vec<Area> = all.iter().map(|(area, _)| *area).collect();
+                            for _ in 0..12 {
+                                paint.press(at);
+                                paint.edit.release();
+                                paint.draw();
+                            }
+                            let after: Vec<Area> = paint.edit.places().iter().map(|(area, _)| *area).collect();
+                            assert_eq!(before, after, "{part:?} {wide}");
+                        }
+                    }
+                });
+            }
+        }
+    });
+}
+
+#[test]
 fn a_change_is_undone_done_again_and_taken_back_whole() {
     let mut paint = styling("default", Some(Part::Name));
     let before = paint.looks();
@@ -427,6 +512,12 @@ fn a_change_is_undone_done_again_and_taken_back_whole() {
     press(&mut paint, "undo");
     assert_eq!(paint.looks(), before);
     press(&mut paint, "redo");
+    assert_eq!(paint.looks(), slanted);
+    // A test message isn't a change.
+    press(&mut paint, "test");
+    assert!(std::mem::take(&mut paint.edit.test));
+    press(&mut paint, "flow");
+    assert!(paint.edit.flow);
     assert_eq!(paint.looks(), slanted);
     // On and off again is nothing to keep.
     press(&mut paint, "italic");
@@ -506,6 +597,14 @@ fn a_link_gets_its_card_and_a_picture_that_never_comes_gives_its_place_up() {
     assert!(high(&paint) < waiting && high(&paint) > bare);
 }
 
+/// What the tools say in a language.
+fn words(locale: &str) -> Value {
+    let all = serde_json::from_str::<Value>(locale).unwrap();
+    let all = all["strings"].as_object().or(all.as_object()).unwrap();
+    let style = |(key, value): (&String, &Value)| Some((key.strip_prefix("style.")?.to_owned(), value.clone()));
+    all.iter().filter_map(style).collect::<serde_json::Map<_, _>>().into()
+}
+
 /// Pictures of every look and of the tools, to look at: `SHOW=/tmp/looks cargo test -p streamerz-floating -- --ignored`.
 #[test]
 #[ignore]
@@ -514,10 +613,8 @@ fn show() {
         return;
     };
     std::fs::create_dir_all(&folder).unwrap();
-    let words = serde_json::from_str::<Value>(include_str!("../../../assets/locales/en_US.json")).unwrap();
-    let words: serde_json::Map<String, Value> = (words["strings"].as_object().or(words.as_object()).unwrap().iter())
-        .filter_map(|(key, value)| Some((key.strip_prefix("style.")?.to_owned(), value.clone())))
-        .collect();
+    let pt = words(include_str!("../../../assets/locales/pt_BR.json"));
+    let words = words(include_str!("../../../assets/locales/en_US.json"));
     let lines = [
         json!({"platform": "twitch", "time": "18:25", "user": "Ana", "color": "#ff7f50", "text": "Is that the new boss? It looks huge", "badges": [{"art": "kick-vip"}]}),
         json!({"platform": "tiktok", "time": "18:25", "user": "luz_e_som", "color": "#53fc18", "event": "Sent a rose", "icon": "gift", "accent": "#53fc18", "cost": 5, "costIcon": "gem"}),
@@ -562,6 +659,24 @@ fn show() {
         paint.draw();
         save(&paint, format!("tools-{name}.png"));
     }
+    for (name, part) in [
+        ("all", None),
+        ("name", Some(Part::Name)),
+        ("row", Some(Part::Row)),
+        ("emotes", Some(Part::Emotes)),
+    ] {
+        for (language, words) in [("en", &words), ("pt", &pt)] {
+            for wide in [400, 560, 760, 1000, 1400] {
+                let mut paint = Paint::new(assets);
+                paint.configure(&json!({"settings": settings("columns"), "title": "Floating chat", "lockLabel": "Lock", "words": words, "samples": lines}));
+                paint.resize(wide, 440, 1.);
+                paint.edit.show(part);
+                paint.draw();
+                paint.draw();
+                save(&paint, format!("wide-{name}-{language}-{wide}.png"));
+            }
+        }
+    }
     for (name, tip) in [
         ("looks", "look"),
         ("fonts", "font"),
@@ -576,5 +691,12 @@ fn show() {
         paint.press(at);
         paint.draw();
         save(&paint, format!("open-{name}.png"));
+        paint.resize(1000, 500, 1.);
+        paint.edit.show(Some(Part::Name));
+        paint.draw();
+        paint.draw();
+        paint.press(paint.edit.find(tip).unwrap());
+        paint.draw();
+        save(&paint, format!("open-wide-{name}.png"));
     }
 }

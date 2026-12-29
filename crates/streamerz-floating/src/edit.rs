@@ -6,7 +6,7 @@ use crate::row::{self, Style};
 use crate::text::{Font, Text};
 use serde_json::{json, Value};
 use streamerz_common::color::{mix, parse_hex, to_hex, Rgb, Tones};
-use streamerz_common::design::{along, Arrange, Design, Frame, Part, EVEN, LOOKS, MARKS, PERSON};
+use streamerz_common::design::{along, tidy, Arrange, Design, Frame, Part, EVEN, LOOKS, MARKS, PERSON};
 
 /// The settings that are the look. The core saves these when the window says them.
 pub const KEYS: [&str; 12] = [
@@ -24,9 +24,11 @@ pub const KEYS: [&str; 12] = [
     "links",
 ];
 const STEPS: usize = 60;
-/// The room the tools need to be used, in points. A smaller window is lent it while they are open.
+/// Of a tool, in points.
+const HIGH: f32 = 28.;
 /// What is said in parts of a hundred.
 const PERCENT: [&str; 2] = ["opacity", "design.nameWidth"];
+/// The room the tools need to be used, in points. A smaller window is lent it while they are open.
 pub const LEAST: (i32, i32) = (400, 440);
 const PARTS: [Part; 11] = [
     Part::Name,
@@ -67,6 +69,9 @@ enum Act {
     Shade,
     Hue,
     Scroll,
+    /// A message nobody wrote, and one after another.
+    Test,
+    Flow,
 }
 #[derive(Clone, PartialEq, Debug)]
 enum Pop {
@@ -85,7 +90,8 @@ enum Face {
     Item(String),
     /// A colour, and what it is of. None: picked by itself.
     Swatch(&'static str, Option<Rgb>),
-    Count(String),
+    /// What it says, and the longest it can: counting moves nothing.
+    Count(String, String),
     /// Drawn in that font.
     InFont(String, String),
     Picture(Canvas),
@@ -100,6 +106,8 @@ struct Tool {
     tip: &'static str,
     on: bool,
     off: bool,
+    /// Beside its icon, when there is room for it.
+    word: String,
 }
 struct Opened {
     pop: Pop,
@@ -113,6 +121,8 @@ struct Opened {
     seen: i32,
     /// Hue, how strong, how bright.
     hsv: (f32, f32, f32),
+    /// The list is this many side by side.
+    across: i32,
 }
 /// What the pointer holds: the tool, where it was taken, and what it was then.
 struct Held {
@@ -141,6 +151,111 @@ pub struct Editor {
     pub tall: i32,
     /// How many changes were told to the core: an answer to an older one isn't news.
     pub turn: u64,
+    /// Asked of the core: another message to try the look with.
+    pub test: bool,
+    /// They keep coming.
+    pub flow: bool,
+    /// A window of one text has no messages to try.
+    lone: bool,
+}
+
+/// The first groups are there whatever is picked: what is picked, the look, back and forth, and trying it.
+const HEAD: usize = 4;
+/// Where the groups of tools go. Every line is as wide as there is room: none ends before the others.
+struct Plan {
+    lines: Vec<Line>,
+    tall: i32,
+}
+struct Line {
+    x: i32,
+    y: i32,
+    wide: i32,
+    groups: usize,
+}
+impl Plan {
+    /// For groups this wide, the first `head` of them always there.
+    fn of(wide: &[i32], head: usize, room: i32, space: i32) -> Self {
+        let (head, rest) = wide.split_at(head.min(wide.len()));
+        let long = |all: &[i32]| all.iter().sum::<i32>() + space * (all.len() as i32 - 1).max(0);
+        let put = |x: i32, y: i32, wide: i32, lines: Vec<usize>| {
+            let line = move |(n, groups): (usize, usize)| Line {
+                x,
+                y: y + n as i32,
+                wide,
+                groups,
+            };
+            lines.into_iter().enumerate().map(line)
+        };
+        let above = Self::broken(head, room, space);
+        let under = Self::broken(rest, room, space);
+        let tall = above.len() + under.len();
+        // Beside the others when that is shorter.
+        for lines in 1..=2 {
+            let least = if lines == 1 {
+                long(head)
+            } else {
+                long(&head[..2]).max(long(&head[2..]))
+            };
+            let left = room - least - space * 2;
+            if left < least.max(1) {
+                continue;
+            }
+            let first = Self::broken(head, least, space);
+            let mut beside = Self::broken(rest, left, space);
+            if beside.len() < lines && rest.len() > 1 {
+                // In two, as even as can be.
+                let uneven = |at: &usize| (long(&rest[..*at]) - long(&rest[*at..])).abs();
+                let at = (1..rest.len()).min_by_key(uneven).unwrap_or(1);
+                beside = vec![at, rest.len() - at];
+            }
+            let fits = rest.iter().all(|wide| *wide <= left);
+            // As many lines on both sides: none has nothing under it.
+            if fits && beside.len() == lines && first.len() == lines && lines <= tall {
+                let tall = lines as i32;
+                let mut all: Vec<Line> = put(0, 0, least, first).collect();
+                all.extend(put(least + space * 2, 0, left, beside));
+                return Self { lines: all, tall };
+            }
+        }
+        let start = above.len() as i32;
+        let mut all: Vec<Line> = put(0, 0, room, above).collect();
+        all.extend(put(0, start, room, under));
+        Self {
+            lines: all,
+            tall: tall as i32,
+        }
+    }
+    /// Whether it takes no more room than `other`, and everything is where it was: above, or beside.
+    fn fits(&self, other: &Self) -> bool {
+        let aside = |plan: &Self| plan.lines.iter().any(|line| line.x > 0);
+        self.tall <= other.tall && aside(self) == aside(other)
+    }
+    /// How many go on each line: as few lines as can be, and those as full as one another.
+    fn broken(wide: &[i32], room: i32, space: i32) -> Vec<usize> {
+        // For the groups from each one on: how bad the best way is, and how many its first line has.
+        let mut best = vec![(0u64, 0usize); wide.len() + 1];
+        for from in (0..wide.len()).rev() {
+            let mut long = -space;
+            best[from] = (u64::MAX, 1);
+            for (n, group) in wide[from..].iter().enumerate() {
+                long += group + space;
+                if long > room && n > 0 {
+                    break;
+                }
+                let empty = (room - long).unsigned_abs() as u64;
+                let bad = best[from + n + 1].0 + (1 << 40) + empty * empty;
+                if bad < best[from].0 {
+                    best[from] = (bad, n + 1);
+                }
+            }
+        }
+        let (mut at, mut lines) = (0, Vec::new());
+        while at < wide.len() {
+            lines.push(best[at].1);
+            at += best[at].1;
+        }
+        lines
+    }
 }
 
 /// What drawing needs from the window.
@@ -207,6 +322,7 @@ impl Editor {
         if let Some(words) = words {
             self.words.clone_from(words);
         }
+        self.lone = settings["content"] == "text";
         self.now = KEYS
             .iter()
             .filter_map(|key| Some(((*key).to_owned(), settings.get(key)?.clone())))
@@ -233,6 +349,7 @@ impl Editor {
             now: self.now.take(),
             words: self.words.take(),
             turn: self.turn,
+            lone: self.lone,
             ..Default::default()
         };
     }
@@ -284,21 +401,9 @@ impl Editor {
             }
             _ => {}
         }
-        self.tidy();
+        // Looking for what isn't there leaves nothings behind.
+        tidy(&mut self.now["design"]);
         put(&mut self.now, key, value);
-    }
-    /// Looking for what isn't there leaves nothings behind.
-    fn tidy(&mut self) {
-        fn clean(value: &mut Value) {
-            if let Some(all) = value.as_object_mut() {
-                all.values_mut().for_each(clean);
-                all.retain(|_, value| !value.is_null() && value.as_object().is_none_or(|all| !all.is_empty()));
-            }
-        }
-        clean(&mut self.now["design"]);
-        if !self.now["design"].is_object() {
-            self.now["design"] = json!({});
-        }
     }
     fn step(&mut self, key: &str, by: i32, style: &Style) {
         let (least, most, step) = range(key);
@@ -422,6 +527,8 @@ impl Editor {
                 self.close();
             }
             Act::Shade | Act::Hue => self.remember(),
+            Act::Test => self.test = true,
+            Act::Flow => self.flow = !self.flow,
             Act::Scroll => was = self.opened.as_ref().map_or(0., |opened| opened.scroll as f32),
             Act::Open(_) => {}
         }
@@ -564,6 +671,7 @@ impl Editor {
             long: 0,
             seen: 0,
             hsv: hsv(color.unwrap_or([0.2, 0.5, 1.])),
+            across: 1,
         });
     }
     fn color(&self, key: &str, style: &Style) -> Option<Rgb> {
@@ -581,6 +689,13 @@ impl Editor {
     pub fn find(&self, tip: &str) -> Option<(i32, i32)> {
         let area = self.tools.iter().find(|tool| tool.tip == tip)?.area;
         Some((area.x + area.w / 2, area.y + area.h / 2))
+    }
+
+    /// Where each tool is, and what it does.
+    #[cfg(test)]
+    pub fn places(&self) -> Vec<(Area, String)> {
+        let place = |tool: &Tool| (tool.area, format!("{:?}", tool.act));
+        self.tools.iter().map(place).collect()
     }
 
     /// The middle of every tool, and of everything that hangs from the open one.
@@ -604,6 +719,7 @@ impl Editor {
             tip,
             on: false,
             off: false,
+            word: String::new(),
         };
         let toggle = |key: &'static str, icon: &'static str, tip: &'static str| Tool {
             on: self.value(key, style) == true,
@@ -620,20 +736,16 @@ impl Editor {
         let count = |key: &str, tip: &'static str| {
             let now = self.number(key, style);
             let (least, most, _) = range(key);
+            let says = |n: i32| {
+                let sign = if PERCENT.contains(&key) { "%" } else { "" };
+                format!("{} {n}{sign}", self.word(tip))
+            };
             vec![
                 Tool {
                     off: now <= least,
                     ..tool(Act::Step(key.into(), -1), Face::Icon("minus"), tip)
                 },
-                tool(
-                    Act::Scrub(key.into()),
-                    Face::Count(format!(
-                        "{} {now}{}",
-                        self.word(tip),
-                        if PERCENT.contains(&key) { "%" } else { "" }
-                    )),
-                    "pull",
-                ),
+                tool(Act::Scrub(key.into()), Face::Count(says(now), says(most)), "pull"),
                 Tool {
                     off: now >= most,
                     ..tool(Act::Step(key.into(), 1), Face::Icon("plus"), tip)
@@ -714,7 +826,24 @@ impl Editor {
                 },
                 tool(Act::Reset, Face::Icon("rotate-ccw"), "reset"),
             ],
+            // The last of those that are always there.
+            vec![
+                tool(Act::Test, Face::Icon("message-square-plus"), "test"),
+                Tool {
+                    on: self.flow,
+                    ..tool(Act::Flow, Face::Icon(if self.flow { "pause" } else { "play" }), "flow")
+                },
+            ],
         ];
+        if self.lone {
+            groups.truncate(HEAD - 1);
+        }
+        // What it is of may not be there, and its place stays: what is pressed never moves away.
+        let dim = |off: bool, tool: Tool| Tool {
+            off,
+            on: tool.on && !off,
+            ..tool
+        };
         let arrange = || {
             list(
                 "design.arrange",
@@ -757,9 +886,8 @@ impl Editor {
         let outline = |groups: &mut Vec<Vec<Tool>>, part: &str| {
             let key = format!("design.{part}.outline");
             let mut group = count(&key, "outline");
-            if self.number(&key, style) > 0 {
-                group.push(color(&format!("design.{part}.outlineColor"), "pencil", "outline_color"));
-            }
+            let color = color(&format!("design.{part}.outlineColor"), "pencil", "outline_color");
+            group.push(dim(self.number(&key, style) == 0, color));
             groups.push(group);
         };
         match self.part {
@@ -857,18 +985,16 @@ impl Editor {
                 ];
                 groups.push(vec![list("design.row.frame", frames, "frame"), arrange()]);
                 let mut border = count("design.row.border", "border");
-                if d.row.border > 0 {
-                    border.push(color("design.row.borderColor", "pencil", "border_color"));
-                }
+                let color = color("design.row.borderColor", "pencil", "border_color");
+                border.push(dim(d.row.border == 0, color));
                 groups.push(border);
                 groups.push(count("design.row.round", "corners"));
                 groups.push(count("design.row.padX", "pad_x"));
                 groups.push(count("design.row.padY", "pad_y"));
                 groups.push(count("design.row.gap", "gap"));
                 let mut fit = vec![toggle("design.row.fit", "fold-horizontal", "fit")];
-                if d.row.fit {
-                    fit.extend(aligns("design.row.align", &["left", "center", "right"]));
-                }
+                let sides = aligns("design.row.align", &["left", "center", "right"]);
+                fit.extend(sides.into_iter().map(|side| dim(!d.row.fit, side)));
                 groups.push(fit);
             }
         }
@@ -886,38 +1012,80 @@ impl Editor {
             italic: false,
             family: 0,
         };
-        let (high, icon, space, side) = (u(26.), u(14.), u(6.), u(8.));
-        let room = canvas.w - side * 2;
-        let (mut x, mut y) = (side, top + side);
-        let mut placed: Vec<Tool> = Vec::new();
-        let groups = self.groups(kit.style);
-        for (n, mut group) in groups.into_iter().enumerate() {
-            let mut wide = 0;
-            for tool in &mut group {
-                tool.area.w = match &tool.face {
-                    Face::Icon(_) => high,
-                    Face::Swatch(..) => u(34.),
-                    Face::Drop(name) => (kit.text.word(name, font).w as i32 + u(30.)).min(u(150.)),
-                    Face::Count(name) => kit.text.word(name, font).w as i32 + u(8.),
-                    _ => 0,
-                };
-                wide += tool.area.w;
-            }
-            // What is picked changes from the second line on.
-            if x > side && (x + wide > side + room || n == 3) {
-                (x, y) = (side, y + high + space);
-            }
-            for mut tool in group {
-                if x + tool.area.w > side + room && x > side {
-                    (x, y) = (side, y + high + space);
-                }
-                tool.area = Area::new(x, y, tool.area.w, high);
-                x += tool.area.w;
-                placed.push(tool);
-            }
-            x += space;
+        let (high, icon, space, side) = (u(HIGH), u(14.), u(6.), u(8.));
+        let mut groups = self.groups(kit.style);
+        for tool in groups.iter_mut().flatten() {
+            tool.area.w = match &tool.face {
+                Face::Icon(_) => high,
+                Face::Swatch(..) => u(34.),
+                Face::Drop(name) => (kit.text.word(name, font).w as i32 + u(32.)).min(u(150.)),
+                Face::Count(_, longest) => kit.text.word(longest, font).w as i32 + u(8.),
+                _ => 0,
+            };
         }
-        self.tall = y + high + side - top;
+        // The same words beside their icons, where that takes no line more.
+        let mut worded = Vec::new();
+        for group in &groups {
+            let more = group.iter().map(|tool| {
+                let said = match (&tool.face, &tool.act) {
+                    (_, Act::Undo | Act::Redo | Act::Reset | Act::Step(..) | Act::Flow) => None,
+                    (Face::Icon(_) | Face::Swatch(..), _) => Some(self.word(tool.tip)),
+                    _ => None,
+                };
+                said.map_or((String::new(), 0), |said| {
+                    let wide = kit.text.word(&said, font).w as i32 + u(5. + 12.) + icon - tool.area.w;
+                    (said, wide.max(0))
+                })
+            });
+            worded.push(more.collect::<Vec<_>>());
+        }
+        let room = canvas.w - side * 2;
+        let mut wide: Vec<i32> = (groups.iter())
+            .map(|group| group.iter().map(|tool| tool.area.w).sum())
+            .collect();
+        let head = if self.lone { HEAD - 1 } else { HEAD };
+        let plan = Plan::of(&wide, head, room, space);
+        // What is always there first: it is the same whatever is picked.
+        for (n, words) in worded.into_iter().enumerate() {
+            let more: i32 = words.iter().map(|(_, more)| more).sum();
+            wide[n] += more;
+            if more > 0 && Plan::of(&wide, head, room, space).fits(&plan) {
+                for (tool, (word, more)) in groups[n].iter_mut().zip(words) {
+                    tool.area.w += more;
+                    tool.word = word;
+                }
+            } else {
+                wide[n] -= more;
+            }
+        }
+        let plan = Plan::of(&wide, head, room, space);
+        let mut placed: Vec<Tool> = Vec::new();
+        let mut groups = groups.into_iter();
+        for line in &plan.lines {
+            let mut group: Vec<Vec<Tool>> = groups.by_ref().take(line.groups).collect();
+            let gaps = space * (line.groups as i32 - 1);
+            let taken: i32 = group.iter().flatten().map(|tool| tool.area.w).sum();
+            let spare = (line.wide - gaps - taken) as f32;
+            // What is read takes the room there is. Signs grow little.
+            let grows = |tool: &Tool| match tool.act {
+                _ if spare < 0. => tool.area.w as f32,
+                Act::Step(..) | Act::Undo | Act::Redo | Act::Reset | Act::Flow => tool.area.w as f32 / 4.,
+                _ => tool.area.w as f32,
+            };
+            let all: f32 = group.iter().flatten().map(grows).sum();
+            let (mut at, y) = ((side + line.x) as f32, top + side + line.y * (high + space));
+            for group in &mut group {
+                for tool in group {
+                    let wide = tool.area.w as f32 + spare * grows(tool) / all.max(1.);
+                    let x = at.round() as i32;
+                    at += wide;
+                    tool.area = Area::new(x, y, at.round() as i32 - x, high);
+                }
+                at += space as f32;
+            }
+            placed.extend(group.into_iter().flatten());
+        }
+        self.tall = side * 2 + plan.tall * (high + space) - space;
         self.tools = placed;
         let back = Area::new(0, top, canvas.w, self.tall);
         canvas.fill(back, 0., ink(tones.sidebar), 255, None);
@@ -945,13 +1113,20 @@ impl Editor {
             for (n, tool) in self.tools[at..end].iter().enumerate() {
                 let lit = over == Some((false, at + n));
                 Self::face(canvas, tool, lit, kit, font, icon);
+                // Between two that say something of their own.
+                let next = self.tools[..end].get(at + n + 1);
+                if next.is_some_and(|next| !matches!((&tool.act, &next.act), (Act::Step(..), _) | (_, Act::Step(_, 1))))
+                {
+                    let line = Area::new(right(tool.area), tool.area.y + u(7.), u(1.).max(1), high - u(14.));
+                    canvas.fill(line, 0., ink(tones.border), 255, None);
+                }
             }
             canvas.fill(whole, u(6.) as f32, ink(tones.border), 255, Some(u(1.).max(1) as f32));
             at = end;
         }
         if self.opened.is_some() {
             self.hang(canvas, kit, font);
-        } else if let Some(tool) = over.and_then(|at| self.tool(at)) {
+        } else if let Some(tool) = over.and_then(|at| self.tool(at)).filter(|tool| tool.word.is_empty()) {
             let said = self.word(tool.tip);
             Self::tip(canvas, &said, tool.area, &tones, kit, font);
         }
@@ -990,7 +1165,22 @@ impl Editor {
         };
         let y = (area.y + (area.h - font.line as i32) / 2) as f32;
         match &tool.face {
-            Face::Icon(name) => sign(canvas, name, area.x + (area.w - icon) / 2, icon, letters),
+            Face::Icon(name) if tool.word.is_empty() => sign(canvas, name, area.x + (area.w - icon) / 2, icon, letters),
+            Face::Icon(name) | Face::Swatch(name, _) if !tool.word.is_empty() => {
+                let word = kit.text.cut(&tool.word, font, (area.w - icon - u(5. + 8.)) as f32);
+                let x = area.x + (area.w - icon - u(5.) - word.w as i32) / 2;
+                sign(canvas, name, x, icon, letters);
+                if let Face::Swatch(_, color) = &tool.face {
+                    let strip = Area::new(x - u(1.), area.y + area.h - u(6.), icon + u(2.), u(3.));
+                    match color {
+                        Some(color) => canvas.fill(strip, 0., ink(*color), level, None),
+                        None => canvas.fill(strip, 0., ink(tones.muted_foreground), level, Some(1.)),
+                    }
+                }
+                let letters = if tool.off { ink(tones.muted_foreground) } else { letters };
+                kit.text.draw(canvas, &word, (x + icon + u(5.)) as f32, y, letters);
+            }
+            Face::Icon(_) => {}
             Face::Drop(name) => {
                 let arrow = u(12.);
                 sign(
@@ -1003,7 +1193,7 @@ impl Editor {
                 let word = kit.text.cut(name, font, (area.w - u(28.)) as f32);
                 kit.text.draw(canvas, &word, (area.x + u(8.)) as f32, y, letters);
             }
-            Face::Count(name) | Face::Text(name) => {
+            Face::Count(name, _) | Face::Text(name) => {
                 let word = kit.text.cut(name, font, area.w as f32);
                 kit.text
                     .draw(canvas, &word, area.x as f32 + (area.w as f32 - word.w) / 2., y, letters);
@@ -1016,8 +1206,8 @@ impl Editor {
                 sign(canvas, name, area.x + (area.w - icon) / 2, icon, letters);
                 let strip = Area::new(area.x + u(7.), area.y + area.h - u(6.), area.w - u(14.), u(3.));
                 match color {
-                    Some(color) => canvas.fill(strip, 0., ink(*color), 255, None),
-                    None => canvas.fill(strip, 0., ink(tones.muted_foreground), 255, Some(1.)),
+                    Some(color) => canvas.fill(strip, 0., ink(*color), level, None),
+                    None => canvas.fill(strip, 0., ink(tones.muted_foreground), level, Some(1.)),
                 }
             }
             Face::InFont(name, family) => {
@@ -1057,6 +1247,7 @@ impl Editor {
                 tip: "",
                 on,
                 off: false,
+                word: String::new(),
             })
         };
         let mut wide = u(190.);
@@ -1099,8 +1290,10 @@ impl Editor {
                 }
             }
             Pop::Looks => {
-                wide = (canvas.w - u(16.)).min(u(340.));
-                let inside = wide - pad * 2 - u(16.);
+                let room = canvas.w - u(16.);
+                opened.across = (room / u(320.)).clamp(1, 3);
+                wide = room.min(u(340.) * opened.across);
+                let inside = (wide - pad * 2 - u(12.)) / opened.across - u(12.);
                 // Each one as it is: the same few words in all of them.
                 for look in LOOKS {
                     let set = along(look);
@@ -1153,6 +1346,7 @@ impl Editor {
                     tip: "",
                     on: now == Some(color),
                     off: false,
+                    word: String::new(),
                 });
             }
             y += cell * 3 + pad;
@@ -1164,6 +1358,7 @@ impl Editor {
                     tip: "",
                     on: false,
                     off: false,
+                    word: String::new(),
                 })
             };
             bare(Area::new(inner, y, cell * 8, tall), Act::Shade);
@@ -1185,6 +1380,7 @@ impl Editor {
                     tip: "",
                     on: said == value,
                     off: false,
+                    word: String::new(),
                 });
             }
             tools = all;
@@ -1192,7 +1388,16 @@ impl Editor {
             opened.seen = y + line + inner;
             opened.area = none;
         } else {
-            opened.long = tools.iter().map(|tool| tool.area.h).sum();
+            // Those side by side are as tall as the tallest.
+            for line in tools.chunks_mut(opened.across as usize) {
+                let tall = line.iter().map(|tool| tool.area.h).max().unwrap_or(0);
+                line.iter_mut().for_each(|tool| tool.area.h = tall);
+            }
+            opened.long = tools
+                .iter()
+                .step_by(opened.across as usize)
+                .map(|tool| tool.area.h)
+                .sum();
         }
 
         // Under its tool, or as high as it must go to be seen.
@@ -1206,6 +1411,10 @@ impl Editor {
         };
         let high = wants.min(free.max(u(230.))).min(canvas.h - edge * 2);
         let y = below.min(canvas.h - edge - high).max(edge);
+        // Never narrower than the tool it hangs from: they read as one.
+        if opened.across == 1 && !matches!(opened.pop, Pop::Colors(_)) {
+            wide = wide.max(opened.from.w.min(u(340.)));
+        }
         let x = opened.from.x.min(canvas.w - wide - edge).max(edge);
         opened.area = Area::new(x, y, wide, high);
         if opened.long > 0 {
@@ -1213,15 +1422,19 @@ impl Editor {
             if fresh {
                 // What is picked, in the middle.
                 let to = tools.iter().position(|tool| tool.on).unwrap_or(0);
-                let over: i32 = tools[..to].iter().map(|tool| tool.area.h).sum();
+                let before = tools[..to - to % opened.across as usize].iter();
+                let over: i32 = before.step_by(opened.across as usize).map(|tool| tool.area.h).sum();
                 opened.scroll = over - (opened.seen - tools[to].area.h) / 2;
             }
             opened.scroll = opened.scroll.clamp(0, (opened.long - opened.seen).max(0));
             let bar = if opened.long > opened.seen { u(12.) } else { 0 };
             let mut top = y + pad - opened.scroll;
-            for tool in &mut tools {
-                tool.area = Area::new(x + pad, top, wide - pad * 2 - bar, tool.area.h);
-                top += tool.area.h;
+            let each = (wide - pad * 2 - bar) / opened.across;
+            for line in tools.chunks_mut(opened.across as usize) {
+                for (n, tool) in line.iter_mut().enumerate() {
+                    tool.area = Area::new(x + pad + n as i32 * each, top, each, tool.area.h);
+                }
+                top += line[0].area.h;
             }
             if bar > 0 {
                 tools.push(Tool {
@@ -1231,6 +1444,7 @@ impl Editor {
                     tip: "",
                     on: false,
                     off: false,
+                    word: String::new(),
                 });
             }
         } else {
