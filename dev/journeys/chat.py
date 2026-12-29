@@ -69,7 +69,7 @@ def links(w, locale="en_US"):
     w.words = words = json.loads((Path(__file__).resolve().parents[2] / f"assets/locales/{locale}.json").read_text())
     w.start(locale=locale, window=dict(w=1152, h=820, chat=dict(saveHistory=True)))
     w.ask("SimulateChatConnection", platform="twitch", connected=True)
-    w.click("Chat", "Chat is connected and offers Options.", words["chat.options"])
+    w.observe("Look at Chat, the page it opens on", "Chat is connected and offers Options.", words["chat.options"])
     video = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
     song = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"
     clip = "https://clips.twitch.tv/AwkwardHelplessSalamanderSwiftRage"
