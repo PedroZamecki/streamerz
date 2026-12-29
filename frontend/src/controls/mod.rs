@@ -15,6 +15,7 @@ pub mod grid;
 pub mod health;
 pub mod images;
 pub mod layer;
+mod link_card;
 pub mod list;
 pub mod log;
 pub mod markdown;

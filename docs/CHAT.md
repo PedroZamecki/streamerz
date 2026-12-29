@@ -20,6 +20,17 @@ Use [Floating chat](FLOATING.md) to read messages above a game while the main wi
 - Ordinary emotes use the same height in messages with or without text. Twitch's Gigantify an Emote
   power-up enlarges the emote marked by the power-up.
 
+## Link previews
+
+Chat and a person's recent messages show up to two previews under each message. Click a card to open
+the link, or right-click to copy its address without tracking parameters. In **Chat > Options > Link previews**,
+turn off all previews or choose the sites you want.
+
+Previews start on for Twitch clips and videos, YouTube videos and playlists, Spotify, Kick clips, TikTok
+videos and SoundCloud tracks and sets. When you read the conversation, Streamerz asks each selected site
+about its own links. Twitch details need a Twitch login. If details are unavailable, the card keeps the
+site and address. Other links stay as text. Memory saver turns previews off.
+
 ## TikTok account and search
 
 In Accounts > TikTok > Browser account, choose Set up. Open your Chromium browser's extensions page,

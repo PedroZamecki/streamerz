@@ -1012,6 +1012,7 @@ impl Sections {
                     });
                 line = line.child(
                     Switch::new(SharedString::from(format!("switch-{key}")))
+                        .disabled(control["enabled"] == false)
                         .accessibility_label(row["label"].as_str().unwrap_or_default().to_owned())
                         .checked(control["value"] == true)
                         .on_click(cx.listener({

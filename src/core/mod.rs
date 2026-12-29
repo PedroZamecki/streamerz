@@ -19,6 +19,7 @@ pub mod fonts;
 pub mod frontend;
 pub mod images;
 pub mod integrations;
+mod links;
 pub mod log;
 pub mod login;
 pub mod look;

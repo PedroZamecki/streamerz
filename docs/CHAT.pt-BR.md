@@ -20,6 +20,18 @@ Use o [Chat flutuante](FLOATING.pt-BR.md) para ler mensagens por cima de um jogo
 - Emotes comuns usam a mesma altura em mensagens com ou sem texto. O power-up da Twitch de deixar um emote
   gigante amplia o emote marcado pelo power-up.
 
+## Prévias de links
+
+O chat e o cartão de cada pessoa mostram até duas prévias abaixo de cada mensagem. Clique na prévia
+para abrir o link ou use o botão direito para copiar o endereço sem parâmetros de rastreamento.
+Em **Chat > Opções > Prévias de links**, desative todas as prévias ou escolha os sites que quiser.
+
+As prévias vêm ativadas para clipes e vídeos da Twitch, vídeos e playlists do YouTube, Spotify,
+clipes da Kick, vídeos do TikTok e faixas e playlists do SoundCloud. Quando você lê a conversa,
+o Streamerz consulta cada site selecionado sobre os links dele. Para ver os detalhes da Twitch,
+entre na sua conta. Se faltarem os detalhes, a prévia mostra o site e o endereço. Outros links
+continuam como texto. O modo de economia de memória desativa as prévias.
+
 ## Conta e busca do TikTok
 
 Em Contas > TikTok > Conta do navegador, escolha Instalar. Abra a página de extensões do seu navegador

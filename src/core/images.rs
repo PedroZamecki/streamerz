@@ -230,7 +230,12 @@ async fn download(url: &str, stem: &str) -> Option<u64> {
         std::fs::create_dir_all(&folder).ok()?;
     }
     let part = folder.join(format!("{stem}.part"));
-    let got = tokio::time::timeout(DOWNLOAD_TIME, crate::http::download(url, &[], &part, MAX_PICTURE)).await;
+    let redirects = super::links::picture_site(url).is_none();
+    let got = tokio::time::timeout(
+        DOWNLOAD_TIME,
+        crate::http::download_with_redirects(url, &[], &part, MAX_PICTURE, redirects),
+    )
+    .await;
     let _guard = match crate::dev_write_guard() {
         Ok(g) => g,
         Err(_) => {

@@ -473,6 +473,10 @@ pub struct WindowState {
     /// YouTube chat: show user tag (@handle) instead of plain display name.
     #[serde(default = "chat_youtube_tag_default")]
     pub chat_youtube_tag: bool,
+    /// Link previews in Chat and in the user card, except for sites the reader turned off.
+    pub chat_links: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chat_links_off: Vec<String>,
     /// Platforms where the individual chat box sends as broadcaster instead of bot-with-fallback.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat_as_broadcaster: Vec<String>,
@@ -661,6 +665,8 @@ impl Default for WindowState {
             chat_still_emotes: false,
             chat_no_hover_pause: false,
             chat_youtube_tag: true,
+            chat_links: true,
+            chat_links_off: Vec::new(),
             chat_as_broadcaster: Vec::new(),
             chat_hidden: Vec::new(),
             floating_windows: Vec::new(),

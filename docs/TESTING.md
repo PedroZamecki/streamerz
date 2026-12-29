@@ -431,3 +431,19 @@ The pass found two shortcut problems, fixed and checked again the same day:
 | Windows: searching "1" and "/" | "1" first. "/" still lost to Play/Pause on the Brazilian keyboard; fixed by putting single signs first (checked there with replayed key messages) |
 | Linux: `cargo fmt --check`, clippy, `cargo test --workspace` | Passed, 2,280 tests |
 | Linux: `dev/journeys.py run abnt2` | "/" is offered first and saved as Ctrl+Shift+/ |
+
+## Chat link previews, 2026-12-28
+
+- Linux, private settings, `env -u WAYLAND_DISPLAY DISPLAY=:99`. Built with
+  `cargo build --profile fast --features dev-ui -j 6`. Ran the `chat-links` and `chat-links-pt`
+  journeys with the private window's own input and screenshots on that display. Both passed.
+  Reviewed 1152x820 and 640x720. The full cards stayed 62 px high. The user card showed the same
+  artwork. The lookalike had no card. The context menu offered Open and Copy. Turning off Spotify
+  left its address in place. Memory saver disabled the master switch.
+- Live public requests returned titles and artwork for YouTube, Spotify, SoundCloud and Kick.
+  Spotify omitted the artist. TikTok returned a player without a title or picture. Both Twitch
+  Helix calls returned 401 without a login. Tested successful Helix shapes with fixtures only.
+- `python3 -P dev/locale.py check`, `python3 -P dev/scan_secrets.py` and `cargo fmt --check` passed.
+- `cargo test -j 6 --workspace -- core::links:: core::chat:: core::images:: core::sections:: core::boundary:: http::tests:: mcp::tests::link_preview_settings_reach_chat controls::chat::tests::preview_artwork controls::markdown::`
+  passed, 94 core tests and four frontend tests.
+- `cargo clippy --workspace --all-targets -j 6 -- -D warnings` passed.

@@ -32,6 +32,7 @@ const EMOTES_RECHECK: Duration = Duration::from_secs(60);
 #[derive(PartialEq)]
 struct LookStamp {
     emotes_rev: usize,
+    links_rev: u64,
     locale: &'static str,
     memory_saver: bool,
     roles: [(u8, String); 4],
@@ -715,6 +716,12 @@ fn look_with(engine: &Rc<Engine>, config: &crate::Config, roles: &[(u8, String);
         (&window.chat_hidden, window.chat_no_time, window.badges_shown()),
         (window.chat_youtube_tag, window.chat.save_history, crate::memory_saver()),
         crate::emotes::REV.load(std::sync::atomic::Ordering::Relaxed),
+        (
+            window.chat_links,
+            &window.chat_links_off,
+            super::links::revision(),
+            super::links::twitch_available(config),
+        ),
         crate::i18n::active(),
         (roles, crate::core::moderation_tiktok::chat_rights()),
         crate::twitch::badge_changes(),
@@ -781,6 +788,12 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
         put("sourceChannel", ch);
     }
     put("parts", parts(line).into());
+    if !line.deleted && line.event.is_empty() {
+        let links = super::links::cards(engine, &line.text, line.seq, show.read_links);
+        if !links.is_empty() {
+            put("links", links.into());
+        }
+    }
     if !line.gif.is_empty() {
         put("gif", line.gif.clone().into());
     }
@@ -834,6 +847,7 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
 pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
     let youtube_tag = engine.config().window.chat_youtube_tag;
     let show = Show {
+        read_links: false,
         time: true,
         badges: engine.config().window.badges_shown(),
     };
@@ -867,6 +881,7 @@ pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
 
 /// What the page shows of each line (the chat options).
 struct Show {
+    read_links: bool,
     time: bool,
     /// How many of each person's (0: none).
     badges: usize,
@@ -1477,6 +1492,7 @@ fn read_page(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         && engine.moderator_bridge.held().is_empty()
         && engine.moderator_bridge.raid_channels().is_empty();
     let look_stamp = LookStamp {
+        links_rev: super::links::revision(),
         emotes_rev: crate::emotes::REV.load(std::sync::atomic::Ordering::Relaxed),
         locale,
         memory_saver,
@@ -1601,6 +1617,7 @@ fn read_page(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .count();
     let first_kept = visible_count.saturating_sub(MOST);
     let show = Show {
+        read_links: true,
         time: !window.chat_no_time,
         badges: window.badges_shown(),
     };
@@ -2904,6 +2921,7 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let skip = said.len().saturating_sub(40);
     let config = engine.config();
     let show = Show {
+        read_links: true,
         time: !config.window.chat_no_time,
         badges: config.window.badges_shown(),
     };
@@ -2912,6 +2930,11 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .skip(skip)
         .map(|said| line_model(engine, said, true, false, &show))
         .collect();
+    pending |= messages.iter().any(|m| {
+        m["links"]
+            .as_array()
+            .is_some_and(|links| links.iter().any(|l| l["state"] == "pending"))
+    });
     let role = if line.broadcaster {
         tr("chat.card_broadcaster")
     } else if line.moderator {
@@ -3093,9 +3116,30 @@ pub fn options(engine: &Rc<Engine>) -> Vec<Value> {
             ));
         }
     }
+    let mut links = vec![row(
+        "chat_links",
+        tr("chat.opt_links"),
+        if saver {
+            tr("chat.links_saver")
+        } else {
+            tr("chat.links_about")
+        },
+        json!({"type":"switch","value": window.chat_links && !saver, "enabled": !saver}),
+    )];
+    if window.chat_links && !saver {
+        for (site, name) in super::links::SITES {
+            links.push(row(
+                &format!("chat_links_{site}"),
+                name,
+                "",
+                json!({"type":"switch","value":!window.chat_links_off.iter().any(|s| s==site)}),
+            ));
+        }
+    }
     vec![
         json!({"title": "", "icon": "message-square", "rows": rows}),
         json!({"title": tr("settings.chat"), "icon": "sliders-horizontal", "rows": keep}),
+        json!({"title": tr("chat.links"), "icon": "external-link", "rows": links}),
     ]
 }
 
@@ -3109,6 +3153,37 @@ pub fn set_option(engine: &Rc<Engine>, key: &str, value: &Value) -> Result<Value
             .ok_or_else(|| format!("{key}: a whole number"))
     };
     match key {
+        "chat_links" => {
+            let on = on()?;
+            if crate::memory_saver() && on {
+                return Err(tr("chat.links_saver").to_owned());
+            }
+            engine.change(|c| c.window.chat_links = on);
+        }
+        "chat_links_off" => {
+            let sites: Vec<String> =
+                serde_json::from_value(value.clone()).map_err(|_| "Expected a list of site names")?;
+            if sites
+                .iter()
+                .any(|s| !super::links::SITES.iter().any(|(site, _)| s == site))
+            {
+                return Err("Unknown link preview site".to_owned());
+            }
+            engine.change(|c| c.window.chat_links_off = sites);
+        }
+        _ if key.starts_with("chat_links_") => {
+            let site = &key["chat_links_".len()..];
+            if !super::links::SITES.iter().any(|(id, _)| *id == site) {
+                return Err(format!("Unknown link preview site {site}"));
+            }
+            let on = on()?;
+            engine.change(|c| {
+                c.window.chat_links_off.retain(|s| s != site);
+                if !on {
+                    c.window.chat_links_off.push(site.to_owned());
+                }
+            });
+        }
         "chat_time" => {
             let on = on()?;
             engine.change(|config| config.window.chat_no_time = !on);
@@ -4219,13 +4294,73 @@ mod tests {
     }
 
     #[test]
+    fn previews_are_lazy_filtered_and_shared_with_the_user_card() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            engine.dev_mode();
+            engine.change(|c| c.window.chat.save_history = true);
+            let text="Watch (https://youtu.be/dQw4w9WgXcQ?si=test), https://youtu.be/dQw4w9WgXcQ https://www.twitch.tv/videos/123 https://soundcloud.com/forss/flickermood";
+            let mut line = Line {
+                platform: "twitch".into(),
+                text: text.into(),
+                ..Default::default()
+            };
+            let show = Show {
+                read_links: true,
+                time: true,
+                badges: 0,
+            };
+            let model = |line: &Line| line_model(&engine, line, false, false, &show);
+            line.deleted = true;
+            assert!(model(&line)["links"].is_null());
+            line.deleted = false;
+            line.note = true;
+            assert!(model(&line)["links"].is_null());
+            line.note = false;
+            line.event = "Follow".into();
+            assert!(model(&line)["links"].is_null());
+            line.event.clear();
+            assert_eq!(overlay_line(&engine, &line, "")["links"][0]["state"], "plain");
+            engine
+                .inject_chat("twitch", "Sam", "23", "viewer", text, &json!({}))
+                .unwrap();
+            let first = read(&engine, &json!({})).unwrap()["chat"].clone();
+            let links = &first["lines"][0]["links"];
+            assert_eq!(links.as_array().unwrap().len(), 2);
+            assert_eq!(
+                links[0],
+                json!({"site":"youtube","siteName":"YouTube","kind":"video",
+                "url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","state":"pending","title":"","by":"","thumb":"","duration":0})
+            );
+            assert_eq!(links[1]["state"], "plain");
+            let person = card(&engine, &json!({"seq":first["seq"]})).await.unwrap();
+            assert_eq!(&person["card"]["messages"][0]["links"], links);
+            let settings = options(&engine);
+            assert_eq!(settings[2]["rows"].as_array().unwrap().len(), 7);
+            set_option(&engine, "chat_links_youtube", &json!(false)).unwrap();
+            assert_eq!(model(&line)["links"][0]["site"], "twitch");
+            set_option(&engine, "chat_links", &json!(false)).unwrap();
+            assert!(model(&line)["links"].is_null());
+            assert!(set_option(&engine, "chat_links_fake", &json!(true)).is_err());
+            assert!(set_option(&engine, "chat_links_off", &json!(["bogus"])).is_err());
+            let request =
+                json!({"gen":first["gen"],"seq":first["seq"],"have":1,"look":first["look"],"trimmed":first["trimmed"]});
+            let refresh = read(&engine, &request).unwrap();
+            assert_eq!(refresh["chat"]["reset"], true);
+            assert!(refresh["chat"]["lines"][0]["links"].is_null());
+            tokio::task::yield_now().await;
+        });
+    }
+
+    #[test]
     fn the_options_dialog_changes_the_limits_within_range_and_the_shown_chats() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         crate::engine::tests::run(async {
             let engine = crate::engine::tests::engine(json!({"actions": []}));
             engine.change(|config| config.window.chat.save_history = true);
             let sections = options(&engine);
-            assert_eq!(sections.len(), 2);
+            assert_eq!(sections.len(), 3);
             set_option(&engine, "per_platform", &json!("250")).unwrap();
             assert_eq!(engine.config().window.chat.per_platform, 250);
             set_option(&engine, "total", &json!(99_999)).unwrap();
@@ -4819,7 +4954,17 @@ mod tests {
             crate::core::images::cache_for_test(picture_url, fake_avatar);
             engine.chatter_cache_for_test("twitch", "2000", vec![("Picture".into(), picture_url.into())]);
             raw.msg_id = "shared-overlay-check".into();
-            let ui_line = line_model(&engine, &raw, false, false, &Show { time: true, badges: 3 });
+            let ui_line = line_model(
+                &engine,
+                &raw,
+                false,
+                false,
+                &Show {
+                    read_links: true,
+                    time: true,
+                    badges: 3,
+                },
+            );
             assert!(
                 ui_line["sourceChannel"]["avatar"].is_string(),
                 "native UI line keeps cached disk avatar: {ui_line}"

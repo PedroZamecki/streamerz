@@ -527,6 +527,11 @@ Spotify and music:
   under Core/Timers. On Windows, read local Spotify media sessions without an API login and make the
   local-only limitations clear. API-dependent operations require an authorized account.
 
+### Chat
+
+- [x] Show up to two previews of trusted links in Chat and in recent messages on the user card.
+  Choose sites in Chat options. See [Chat](docs/CHAT.md#link-previews).
+
 ### Moderation
 
 `docs/MODERATION-FEASIBILITY.md` has what each platform allows. Later, in a version of its own: Add Moderator and Remove

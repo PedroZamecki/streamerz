@@ -16,6 +16,8 @@ from journeys.walk import Walk
 
 JOURNEYS = {"shortcuts": windows.shortcuts, "abnt2": windows.abnt2, "first": studio.first, "overlay": studio.overlay, "outputs": studio.outputs, "outputs-pt": studio.outputs_pt, "command": chat.command, "windows": windows.windows,
             "windows-kinds": windows.kinds, "windows-recovery": windows.recovery}
+JOURNEYS["chat-links"] = chat.links
+JOURNEYS["chat-links-pt"] = chat.links_pt
 JOURNEYS["tiktok-sending"] = chat.tiktok_sending
 JOURNEYS.update(dict.fromkeys(("face", "face-absent", "face-open", "face-failure", "face-cancel"), face.face))
 JOURNEYS["camera-timing"] = face.timing

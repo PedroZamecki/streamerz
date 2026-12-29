@@ -65,6 +65,11 @@ fn for_each_line_url(line: &Value, mut visit: impl FnMut(&str)) {
             visit(url);
         }
     }
+    for link in line["links"].as_array().into_iter().flatten() {
+        if let Some(url) = link["thumb"].as_str().filter(|url| !url.is_empty()) {
+            visit(url);
+        }
+    }
     for key in ["picture", "gif", "costIcon"] {
         if let Some(url) = line[key].as_str().filter(|url| !url.is_empty()) {
             visit(url);
@@ -2136,7 +2141,12 @@ pub(super) fn card_body(
         );
     }
     for (at, message) in messages.iter().enumerate() {
-        said = said.child(div().flex().child(line_content(message, images, 900_000 + at, &[], cx)));
+        said = said.child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .child(line_content(message, images, 900_000 + at, &[], cx)),
+        );
     }
     // What actions get for them: a click copies the value.
     let copied = card["copied"].as_str().unwrap_or_default().to_owned();
@@ -2554,6 +2564,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         .text_color(name_color)
         .when(clickable, |name| name.cursor_pointer())
         .child(if after { name.clone() } else { format!("{name}:") })
+        .aria_label(name)
         .test_support()
         .when(clickable, |name| {
             name.on_click(move |_, _, _| {
@@ -2793,7 +2804,10 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         Art::File(file) => body = body.child(super::picture::picture(file.clone(), px(96.)).max_width(px(240.))),
         waiting => body.extend(picture(waiting, 96., 1.25, cx)),
     }
-    content.child(body).into_any_element()
+    content
+        .child(body)
+        .children(super::link_card::cards(line, images, at, cx))
+        .into_any_element()
 }
 
 impl ChatView {
@@ -4769,6 +4783,15 @@ mod tests {
 
         let legacy = json!({"label": "Legacy", "votes": 4, "share": 0.25, "best": false});
         assert_eq!(poll_choice_stat(&legacy, false), (false, "25% (4)".to_owned()));
+    }
+
+    #[test]
+    fn preview_artwork_is_requested_for_chat_and_the_user_card() {
+        let line = json!({"links":[{"thumb":""},{"thumb":"https://i.ytimg.com/cover.jpg"}]});
+        let mut urls = Vec::new();
+        for_each_line_url(&line, |url| urls.push(url.to_owned()));
+        assert_eq!(urls, ["https://i.ytimg.com/cover.jpg"]);
+        assert_eq!(super::ChatView::card_urls(&json!({"messages":[line]})), urls);
     }
 
     #[test]

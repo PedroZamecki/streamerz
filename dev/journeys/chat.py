@@ -1,4 +1,7 @@
 """The pretend viewer is external input. Only a person at the keyboard edits commands."""
+import json
+from pathlib import Path
+
 from floating import wait
 
 
@@ -59,3 +62,47 @@ def tiktok_sending(w):
     w.click("OK", "The choice is saved.", lambda: not w.has(label))
     w.click("TikTok settings", "The switch is still off.", label)
     w.click("Cancel", "The form closes.", lambda: not w.has(label))
+
+
+def links(w, locale="en_US"):
+    """The plain card is usable even offline. Public details and artwork can arrive later."""
+    w.words = words = json.loads((Path(__file__).resolve().parents[2] / f"assets/locales/{locale}.json").read_text())
+    w.start(locale=locale, window=dict(w=1152, h=820, chat=dict(saveHistory=True)))
+    w.ask("SimulateChatConnection", platform="twitch", connected=True)
+    w.click("Chat", "Chat is connected and offers Options.", words["chat.options"])
+    video = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    song = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"
+    clip = "https://clips.twitch.tv/AwkwardHelplessSalamanderSwiftRage"
+    message(w, "https://youtu.be/dQw4w9WgXcQ?si=example")
+    message(w, song)
+    message(w, "https://youtube.com.evil.net/watch?v=dQw4w9WgXcQ")
+    message(w, clip)
+    w.observe("Sam shares three links and a lookalike", "Three cards appear. The lookalike stays plain text.",
+              lambda: all(w.has(url) for url in (video, song, clip)))
+
+    def settled():
+        lines = w.ask("StreamerzCoreView", domain="chat")["chat"]["lines"]
+        cards = [link for line in lines for link in line.get("links", [])]
+        return len(cards) == 3 and all(card["state"] != "pending" for card in cards)
+
+    w.observe("Read the links", "Each card has a title or its site and address. The artwork keeps its shape.",
+              settled, seconds=40)
+    w.click(video, "Only Open link and Copy link are offered.", words["chat.link_copy"], button=3)
+    w.click(words["chat.link_copy"], "The menu closes.", lambda: not w.has(words["chat.link_copy"]))
+    w.click("Sam", "Sam's recent messages include the same cards.", words["dialogs.close"])
+    w.click(words["dialogs.close"], "The conversation is visible again.", words["chat.options"])
+    if w.ui("resize 640 720") != "ok":
+        raise RuntimeError("Cannot resize Chat")
+    w.observe("Narrow the window", "The cards still have two lines and a picture box.", video)
+    w.click(words["chat.options"], "Chat options open.", words["chat.opt_time"])
+    x, y = w.at(words["chat.opt_time"])
+    w.ui(f"wheel {x} {y} 2000")
+    w.observe("Scroll to Link previews", "The master switch and all six sites are visible.", "SoundCloud")
+    w.click("Spotify", "Only the Spotify preview is turned off.", lambda: not w.has(song))
+    w.keys("Escape")
+    w.observe("Close options", "The song remains as text. The video and clip still have cards.",
+              lambda: w.has(video) and w.has(clip) and not w.has(song))
+
+
+def links_pt(w):
+    links(w, "pt_BR")

@@ -52,7 +52,7 @@ fn page_link(url: &str) -> Option<&str> {
 }
 
 /// Opens a clicked link the way the toolkit does (a left or middle click, a key, a tap), when [`opens`].
-fn open_link(url: &SharedString, event: &ClickEvent, window: &mut Window, cx: &mut App) {
+pub(super) fn open_link(url: &SharedString, event: &ClickEvent, window: &mut Window, cx: &mut App) {
     let pressed = match event {
         ClickEvent::Mouse(click) => matches!(click.up.button, MouseButton::Left | MouseButton::Middle),
         ClickEvent::Keyboard(_) => true,
