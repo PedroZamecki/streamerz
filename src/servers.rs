@@ -3717,6 +3717,8 @@ mod tests {
     /// later public read, and those can't make Streamerz ask OBS for one either.
     #[test]
     fn a_real_obs_picture_reaches_only_the_window_pipe() {
+        // A window closed by another test would close the studio of this one.
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
             let config: crate::Config = serde_json::from_value(
                 json!({"obs": {"connections": [{"id": "c1", "name": "OBS", "host": "127.0.0.1"}]}}),
@@ -3764,6 +3766,8 @@ mod tests {
     /// the raw feed's size follows the quality picked.
     #[test]
     fn a_layer_picture_follows_its_own_rate_and_the_feed_its_quality() {
+        // A window closed by another test would close the studio of this one.
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
             let config: crate::Config = serde_json::from_value(
                 json!({"obs": {"connections": [{"id": "c1", "name": "OBS", "host": "127.0.0.1"}]}}),
