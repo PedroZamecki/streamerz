@@ -402,6 +402,8 @@ For every item:
 - [x] The floating window is styled in itself, like a page in Word: press a name, a message or a box and change its font,
   size, colour, side, outline and box; columns with a dragged edge; ten looks to start from, a window of the nineties
   among them; undo. Only the changes are saved (`design`), and MCP sets the same.
+- [x] Its tools fill the window's width at any size. Made-up messages try a window on its own: a button, one after another,
+  the ones of a form, or an assistant's by MCP, which can also style, undo and look at the result.
 - [x] Cards for links of known sites (Twitch, YouTube, Spotify, Kick, TikTok, SoundCloud) in Chat, user cards and floating
   windows, each site with its switch.
 - [x] Each platform's own badges, up to 3 for each person (or as many as wanted) and all of them on the user card.

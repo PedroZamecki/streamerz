@@ -44,6 +44,12 @@ top. Everything changes as you go, over your real chat, and is saved when you le
 - **Any order.** The arrows move the time, platform, picture, badges and name past each other. The eye hides one.
 - Pull a number sideways, turn the wheel over it or use its plus and minus.
 - Undo, redo and going back to the look as it was are beside the look.
+- **Try it with new messages.** The button with a plus sends a made-up one, different each time: a short one, a long one,
+  a reply, a gift, a follow. The play button sends one after another until you press it again. Only that window
+  shows them. **Test message** on the Floating page sends your own words, name, platform, role or event.
+
+The tools fill the width of the window, whatever it is. A wide one shows them in one or two lines, with words beside the
+icons.
 
 A small window borrows room for the tools and goes back to its size after. **Lock** puts them away. The same is on the
 **Floating** page, with the palette button of each chat, alerts or text window.
@@ -59,7 +65,8 @@ to show is in **Chat > Options > Link previews**. Pictures keep their place whil
 To change a look for a reward, add **Floating Chat Look** to the action and pick a style.
 See [Core / Overlays](reference/subactions/core-overlays.md) for the other actions and
 [Floating Chat Changed](reference/triggers/core-overlays.md) for its arguments.
-[The MCP tool](MCP.md#floating-chat) can also take a picture of just this window.
+[The MCP tool](MCP.md#floating-chat) does all of this too: an assistant can style the window, send test messages, take a
+picture of just this window and undo.
 
 ## Windows of your own
 

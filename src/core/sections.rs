@@ -926,6 +926,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
     let accepted = Ok(json!({"accepted": true}));
     match (domain, action) {
         ("floating_chat", "center") => super::floating::request(engine, &json!({"op":"center"})),
+        ("floating_chat", "test") => super::floating::request(engine, &json!({"op":"test"})),
         ("floating_chat", "restyle") => super::floating::request(engine, &json!({"op":"look"})),
         ("obs_companion", _) => super::preflight::act(engine, action),
         ("integrations", "pear.connect") | ("integrations", "pear.retry") => crate::pear::connect(engine),

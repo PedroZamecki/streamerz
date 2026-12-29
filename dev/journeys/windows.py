@@ -217,6 +217,7 @@ def styling(w, locale="en_US"):
     w.observe("Sam writes", "The chat is over the desktop, with its bar on top.")
     tools = words["style.tools"]
     w.click(word(tools), "The tools open under the bar and the whole box can be pressed.", None, action=f"Press {tools}")
+    w.click((left + 405, top + 56), "A made-up message is in the window, and in no other chat.", None, action="Press the message with a plus")
     plain, columns = words["style.look.default"], words["style.look.columns"]
     w.click(word(plain), "Every look is drawn as it is.", None, action="Open the looks")
     w.click(word(columns, 60), "The names go to a column of their own, on the right of it.",

@@ -691,10 +691,12 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
         return Some(error(&id, "Authentication required to use this method"));
     }
     Some(match kind {
-        "StreamerzFloatingChat" if req["op"] != "shot" => match crate::core::floating::request(e, req) {
-            Ok(v) => ok(&id, v),
-            Err(err) => error(&id, &err),
-        },
+        "StreamerzFloatingChat" if req["op"] != "shot" && req["op"] != "fonts" => {
+            match crate::core::floating::request(e, req) {
+                Ok(v) => ok(&id, v),
+                Err(err) => error(&id, &err),
+            }
+        }
         "StreamerzPrompts" => {
             let prompts = if private_pipe {
                 crate::core::prompts::list()
@@ -2525,10 +2527,12 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
             None => error(&id, "item: an object"),
         },
 
-        "StreamerzFloatingChat" if req["op"] == "shot" => match crate::core::floating::shot(e, req).await {
-            Ok(v) => ok(&id, v),
-            Err(err) => error(&id, &err),
-        },
+        "StreamerzFloatingChat" if req["op"] == "shot" || req["op"] == "fonts" => {
+            match crate::core::floating::told(e, req).await {
+                Ok(v) => ok(&id, v),
+                Err(err) => error(&id, &err),
+            }
+        }
         "StreamerzChat" => match crate::core::chat::request(e, req).await {
             Ok(v) => ok(&id, v),
             Err(err) => error(&id, &err),

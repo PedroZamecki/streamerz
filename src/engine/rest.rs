@@ -450,6 +450,18 @@ impl Engine {
         text: &str,
         extra: &Value,
     ) -> Result<usize, String> {
+        Ok(self.chat(&Self::made_chat(platform, user, user_id, role, text, extra)?))
+    }
+
+    /// A chat message nobody wrote, as `platform` would send it.
+    pub fn made_chat(
+        platform: &str,
+        user: &str,
+        user_id: &str,
+        role: &str,
+        text: &str,
+        extra: &Value,
+    ) -> Result<Chat, String> {
         // `extra`: the request's "badges" and "args" (what else the message carries), if any.
         let badges = extra.get("badges").cloned();
         let with = extra.get("args");
@@ -479,7 +491,7 @@ impl Engine {
         for (k, v) in with.and_then(Value::as_object).into_iter().flatten() {
             args.insert(k.clone(), v.clone());
         }
-        Ok(self.chat(&Chat {
+        Ok(Chat {
             platform: platform.into(),
             source,
             user_id: id.into(),
@@ -529,7 +541,7 @@ impl Engine {
             },
             args,
             ..Default::default()
-        }))
+        })
     }
 
     /// Add one to a command counter; the new count.

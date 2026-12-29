@@ -350,9 +350,26 @@ It never reads the desktop. For example, to place chat on the first screen, send
 | zoom, reloadSeconds, css, script | 25 to 400, 0 to 86400 (0 is never), your own look and code for a page |
 | excludeCapture | boolean, available when `canExcludeCapture` is true on Windows |
 
-The operation `look` shows and unlocks the window and opens its own styling tools. `design` has only the changes:
-`{}` is the look as it is. For names on the right in 30% of the width, and messages on the left in the rest, send
-`{"op":"set","settings":{"look":"columns","design":{"nameWidth":30,"name":{"align":"right"},"message":{"align":"left"}}}}`.
+The operation `look` shows and unlocks the window and opens its own styling tools. To style it without them, use these.
+`options` answers every key of a look with its values, the looks, the platforms, roles and events, and `fonts` the fonts
+of this computer. Read `options` first: it is always right for the version that runs.
+
+| Operation | What it does |
+| --- | --- |
+| style | changes only what `settings` says (`look`, `design`, `textSize`, `opacity`...). `null` takes a change away. Another `look` starts from itself |
+| undo, redo | a step back or forward, up to 30, the ones made by hand too |
+| reset | the look as it is, without the changes |
+| copyLook | takes the look of the window in `from` |
+| test | sends made-up lines to this window alone: `count` (1 to 50) different ones, or your own in `lines`, `every` that many milliseconds. The answer says which it shows and which filter hides the others |
+| shot | a picture, to see what came of it |
+
+A line of `test` has any of `user`, `platform`, `text`, `role`, `color`, `reply`, `badges`, `kind` (message, follow, gift,
+sub, raid...) and `args` for the values of an event: `{"op":"test","lines":[{"user":"Ana","platform":"kick","text":"hi",
+"role":"moderator"},{"kind":"gift","platform":"tiktok"}]}`. No chat and no action hears of them.
+
+`design` has only the changes: `{}` is the look as it is. For names on the right in 30% of the width, and messages on the
+left in the rest, send
+`{"op":"style","settings":{"look":"columns","design":{"nameWidth":30,"name":{"align":"right"},"message":{"align":"left"}}}}`.
 
 | Keys of `design` | Values |
 | --- | --- |

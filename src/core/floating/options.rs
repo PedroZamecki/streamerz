@@ -18,7 +18,7 @@ pub(super) const LOOK_KEYS: [&str; 12] = [
     "links",
 ];
 /// What the tools in a window say.
-const WORDS: [&str; 72] = [
+const WORDS: [&str; 74] = [
     "all",
     "name",
     "message",
@@ -81,6 +81,8 @@ const WORDS: [&str; 72] = [
     "auto",
     "person",
     "tools",
+    "test",
+    "flow",
     "look.default",
     "look.compact",
     "look.bubble",
@@ -98,6 +100,29 @@ pub(super) fn words() -> Value {
 }
 pub(super) fn look_name(look: &str) -> &'static str {
     crate::i18n::lookup(&format!("style.look.{look}")).unwrap_or_default()
+}
+/// Everything a look can be made of, and how the window looks now: for whoever sets it without seeing the tools.
+pub(super) fn all(s: &Settings) -> Value {
+    use streamerz_common::design::{preset, Design, EVEN, MARKS, ORDER, PERSON};
+    let looks = LOOKS.map(|look| json!({"id": look, "name": look_name(look), "design": preset(look)}));
+    json!({
+        "window": s.id, "look": s.look, "changed": s.design, "now": Design::of(&s.look, &s.design),
+        "looks": looks,
+        "settings": {"textSize": [10, 40], "opacity": [0, 100], "spacing": [0, 64], "seconds": [1, 300],
+            "font": format!("a family from op fonts, {EVEN} or empty"), "foreground": "#rrggbb or empty", "background": "#rrggbb or empty",
+            "timestamps": "bool", "badges": "bool", "avatars": "bool", "links": "bool"},
+        "design": {
+            "arrange": ["line", "columns", "stacked"], "nameWidth": [10, 80], "order": ORDER, "hang": "bool", "tight": "bool",
+            "time, name, message, event, reply": {"hide": "bool", "font": "as above", "size": [6, 96], "bold": "bool", "italic": "bool",
+                "underline": "bool", "caps": "bool", "color": format!("#rrggbb, {PERSON} or empty"), "back": format!("#rrggbb, {PERSON} or empty"),
+                "align": ["left", "center", "right"], "outline": [0, 6], "outlineColor": "color", "after": MARKS},
+            "platform, avatar, badges, emotes": {"hide": "bool", "size": [8, 160], "square": "avatar only", "aside": "avatar only"},
+            "row": {"fill": "color", "border": [0, 12], "borderColor": "color", "round": [0, 48], "padX": [0, 64], "padY": [0, 64],
+                "gap": [0, 64], "fit": "bool", "align": ["left", "center", "right"], "frame": ["none", "retro", "desk"]},
+            "title": {"back": "color"}
+        },
+        "test": {"platforms": crate::engine::PLATFORMS, "roles": trial::ROLES, "kinds": trial::kinds()}
+    })
 }
 pub(super) const MASKS: [i64; 16] = [3, 10, 9, 11, 2, 8, 1, 0, 4, 5, 6, 7, 12, 13, 14, 15];
 
@@ -186,6 +211,12 @@ pub fn sections(e: &Engine) -> Vec<Value> {
             tr("windows.look_here"),
             tr("floating.in_place"),
             button("restyle", tr("floating.open_tools"), "palette"),
+        ),
+        row(
+            "test",
+            tr("style.test"),
+            tr("trial.about"),
+            button("test", tr("trial.send"), "message-square-plus"),
         ),
         row(
             "look",

@@ -45,6 +45,12 @@ cima. Tudo muda na hora, sobre o seu chat de verdade, e é salvo quando você so
 - **Qualquer ordem.** As setas passam a hora, a plataforma, a foto, os emblemas e o nome uns pelos outros. O olho oculta.
 - Puxe um número para os lados, gire a roda sobre ele ou use o mais e o menos.
 - Desfazer, refazer e voltar ao estilo original ficam ao lado do estilo.
+- **Teste com mensagens novas.** O botão com um mais envia uma inventada, diferente a cada vez: curta, longa, uma
+  resposta, um presente, um seguidor. O botão de tocar envia uma atrás da outra até você apertar de novo. Só
+  essa janela mostra. **Mensagem de teste**, na página Flutuantes, envia o seu texto, nome, plataforma, cargo ou evento.
+
+As ferramentas ocupam toda a largura da janela, seja qual for. Uma larga mostra tudo em uma ou duas linhas, com palavras
+ao lado dos ícones.
 
 Uma janela pequena pega espaço emprestado para as ferramentas e depois volta ao tamanho dela. **Bloquear** guarda tudo.
 O mesmo está na página **Flutuantes**, no botão de paleta de cada janela de chat, alertas ou texto.
@@ -61,7 +67,8 @@ carregam, então nada pula.
 Para mudar o estilo em uma recompensa, adicione **Estilo do chat flutuante** à ação e escolha um estilo.
 Veja [Core / Overlays](reference/subactions/core-overlays.pt-BR.md) para as outras ações e
 [Chat flutuante alterado](reference/triggers/core-overlays.pt-BR.md) para os argumentos.
-[A ferramenta do MCP](MCP.pt-BR.md#chat-flutuante) também consegue tirar uma imagem só desta janela.
+[A ferramenta do MCP](MCP.pt-BR.md#chat-flutuante) também faz tudo isso: um assistente muda o
+estilo da janela, envia mensagens de teste, tira uma imagem só dela e desfaz.
 
 ## Janelas suas
 

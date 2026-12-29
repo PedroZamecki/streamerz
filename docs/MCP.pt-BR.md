@@ -351,9 +351,27 @@ intactas.
 | zoom, reloadSeconds, css, script | 25 a 400, 0 a 86400 (0 é nunca), sua própria aparência e código para uma página |
 | excludeCapture | booleano, disponível quando `canExcludeCapture` é verdadeiro no Windows |
 
-A operação `look` mostra e destrava a janela e abre as ferramentas de estilo dela. `design` tem só as mudanças:
-`{}` é o estilo como ele é. Para nomes à direita em 30% da largura e mensagens à esquerda no resto, envie
-`{"op":"set","settings":{"look":"columns","design":{"nameWidth":30,"name":{"align":"right"},"message":{"align":"left"}}}}`.
+A operação `look` mostra e destrava a janela e abre as ferramentas de estilo dela. Para mudar o estilo sem elas, use
+estas. `options` responde cada chave de um estilo com seus valores, os estilos, as plataformas, os cargos e os eventos, e
+`fonts` as fontes deste computador. Leia `options` primeiro: está sempre certo para a versão que está rodando.
+
+| Operação | O que faz |
+| --- | --- |
+| style | muda só o que `settings` diz (`look`, `design`, `textSize`, `opacity`...). `null` tira uma mudança. Outro `look` começa dele mesmo |
+| undo, redo | um passo para trás ou para a frente, até 30, também os feitos à mão |
+| reset | o estilo como ele é, sem as mudanças |
+| copyLook | pega o estilo da janela em `from` |
+| test | envia linhas inventadas só para esta janela: `count` (1 a 50) diferentes, ou as suas em `lines`, uma a cada `every` milissegundos. A resposta diz quais ela mostra e qual filtro esconde as outras |
+| shot | uma imagem, para ver como ficou |
+
+Uma linha de `test` tem qualquer um de `user`, `platform`, `text`, `role`, `color`, `reply`, `badges`, `kind` (message,
+follow, gift, sub, raid...) e `args` para os valores de um evento: `{"op":"test","lines":[{"user":"Ana",
+"platform":"kick","text":"oi","role":"moderator"},{"kind":"gift","platform":"tiktok"}]}`. Nenhum chat e nenhuma ação
+ficam sabendo.
+
+`design` tem só as mudanças: `{}` é o estilo como ele é. Para nomes à direita em 30% da largura e mensagens à esquerda no
+resto, envie
+`{"op":"style","settings":{"look":"columns","design":{"nameWidth":30,"name":{"align":"right"},"message":{"align":"left"}}}}`.
 
 | Chaves de `design` | Valores |
 | --- | --- |

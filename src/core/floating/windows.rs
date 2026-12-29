@@ -154,28 +154,40 @@ impl Settings {
         Ok(())
     }
 
-    pub(super) fn matches(&self, line: &Value) -> bool {
+    /// Which of the filters a line doesn't pass.
+    pub(super) fn filtered(&self, line: &Value) -> Option<&'static str> {
         let kind = line["kind"]
             .as_str()
             .unwrap_or(if line["event"].is_string() { "event" } else { "message" });
         let user = line["user"].as_str().unwrap_or_default().trim_start_matches('@');
-        (self.content != "events" || kind != "message")
-            && (self.kinds.is_empty() || entries(&self.kinds).any(|k| k.eq_ignore_ascii_case(kind)))
-            && (self.users.is_empty()
-                || entries(&self.users).any(|u| user.eq_ignore_ascii_case(u.trim_start_matches('@'))))
-            && (self.roles.is_empty() || entries(&self.roles).any(|role| line[role] == true || line["role"] == role))
-            && (self.words.is_empty() || {
-                let text = line["text"].as_str().unwrap_or_default();
-                let event = line["event"].as_str().unwrap_or_default();
-                let hay = if event.is_empty() {
-                    text.to_lowercase()
-                } else if text.is_empty() {
-                    event.to_lowercase()
-                } else {
-                    format!("{text} {event}").to_lowercase()
-                };
-                entries(&self.words).any(|word| hay.contains(&word.to_lowercase()))
-            })
+        let said = || {
+            let text = line["text"].as_str().unwrap_or_default();
+            let event = line["event"].as_str().unwrap_or_default();
+            let hay = if event.is_empty() {
+                text.to_lowercase()
+            } else if text.is_empty() {
+                event.to_lowercase()
+            } else {
+                format!("{text} {event}").to_lowercase()
+            };
+            entries(&self.words).any(|word| hay.contains(&word.to_lowercase()))
+        };
+        if self.content == "events" && kind == "message" {
+            Some("content")
+        } else if !self.kinds.is_empty() && !entries(&self.kinds).any(|k| k.eq_ignore_ascii_case(kind)) {
+            Some("kinds")
+        } else if !self.users.is_empty()
+            && !entries(&self.users).any(|u| user.eq_ignore_ascii_case(u.trim_start_matches('@')))
+        {
+            Some("users")
+        } else if !self.roles.is_empty() && !entries(&self.roles).any(|role| line[role] == true || line["role"] == role)
+        {
+            Some("roles")
+        } else if !self.words.is_empty() && !said() {
+            Some("words")
+        } else {
+            None
+        }
     }
     fn rule(&self, line: &Value) -> Option<&Rule> {
         self.rules.get(line["kind"].as_str().unwrap_or("message"))
@@ -333,9 +345,57 @@ fn store(e: &Rc<Engine>, s: &mut Settings) {
     crate::host::changed();
 }
 
+/// How a window looked before each change, and what was taken back. Until Streamerz closes.
+#[derive(Default)]
+struct Looks {
+    before: Vec<Value>,
+    after: Vec<Value>,
+}
+thread_local! {
+    static LOOKS: std::cell::RefCell<std::collections::HashMap<String, Looks>> = Default::default();
+}
+const STEPS: usize = 30;
+fn look_of(s: &Settings) -> Value {
+    let all = json!(s);
+    let keys = options::LOOK_KEYS.iter();
+    keys.map(|key| ((*key).to_owned(), all[*key].clone()))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+/// Goes one change of its look back, or forth again.
+fn turn_back(e: &Rc<Engine>, s: &Settings, forth: bool, notify: bool) -> Result<Value, String> {
+    let to = LOOKS.with_borrow_mut(|all| {
+        let had = all.entry(s.id.clone()).or_default();
+        let (from, into) = if forth {
+            (&mut had.after, &mut had.before)
+        } else {
+            (&mut had.before, &mut had.after)
+        };
+        let to = from.pop()?;
+        into.push(look_of(s));
+        Some(to)
+    });
+    let to = to.ok_or(tr("windows.no_change"))?;
+    changed(e, s, &to, notify, false)
+}
+
 pub(super) fn apply(e: &Rc<Engine>, before: &Settings, patch: &Value, notify: bool) -> Result<Value, String> {
+    changed(e, before, patch, notify, true)
+}
+fn changed(e: &Rc<Engine>, before: &Settings, patch: &Value, notify: bool, keep: bool) -> Result<Value, String> {
     let mut next = before.patch(patch)?;
     if &next != before {
+        let had = look_of(before);
+        if keep && had != look_of(&next) {
+            LOOKS.with_borrow_mut(|all| {
+                let looks = all.entry(before.id.clone()).or_default();
+                if looks.before.len() == STEPS {
+                    looks.before.remove(0);
+                }
+                looks.before.push(had);
+                looks.after.clear();
+            });
+        }
         store(e, &mut next);
         if notify {
             let args = crate::model::Obj::from_iter([
@@ -465,7 +525,56 @@ fn dispatch(e: &Rc<Engine>, req: &Value, notify: bool) -> Result<Value, String> 
             store(e, &mut next);
             return Ok(report(e, &next));
         }
+        "test" => return trial::request(e, &s, req),
+        "options" => {
+            let (back, forth) = LOOKS.with_borrow(|all| {
+                let had = all.get(&s.id);
+                had.map_or((0, 0), |had| (had.before.len(), had.after.len()))
+            });
+            let mut all = options::all(&s);
+            all["undo"] = back.into();
+            all["redo"] = forth.into();
+            return Ok(all);
+        }
+        "style" => {
+            if s.web() {
+                return Err(tr("windows.look_page").into());
+            }
+            // Over what is there already: only what is said changes, and null takes a change away.
+            let mut patch = req["settings"].clone();
+            if let Some(key) = patch
+                .as_object()
+                .ok_or(tr("windows.object"))?
+                .keys()
+                .find(|key| !options::LOOK_KEYS.contains(&key.as_str()))
+            {
+                return Err(trf("windows.unknown", &[("key", key)]));
+            }
+            // Another look starts from itself, as picking it in the window does.
+            let mut whole = match patch["look"].as_str().filter(|look| options::LOOKS.contains(look)) {
+                Some(look) if look != s.look => streamerz_common::design::along(look),
+                _ => json!({"design": s.design}),
+            };
+            let mut design = whole["design"].take();
+            streamerz_common::design::merge(&mut design, &patch["design"].take());
+            streamerz_common::design::tidy(&mut design);
+            streamerz_common::design::merge(&mut whole, &patch);
+            whole["design"] = design;
+            whole
+        }
+        "undo" | "redo" => return turn_back(e, &s, op == "redo", notify),
+        "reset" | "copyLook" if s.web() => return Err(tr("windows.look_page").into()),
+        "reset" => streamerz_common::design::along(&s.look),
+        "copyLook" => {
+            let from = req["from"].as_str().ok_or(tr("windows.missing"))?;
+            let from = selected(e, from)?;
+            if from.web() {
+                return Err(tr("windows.look_page").into());
+            }
+            look_of(&from)
+        }
         "delete" => {
+            LOOKS.with_borrow_mut(|all| all.remove(&s.id));
             e.change_window(|w| {
                 w.floating_windows.retain(|other| other.id != s.id);
                 true
@@ -545,6 +654,50 @@ mod tests {
             let error = s.patch(&patch).unwrap_err();
             assert!(error.starts_with(&problem(key, "")), "{key}: {error}");
         }
+    }
+
+    #[test]
+    fn a_look_is_changed_in_part_taken_back_and_copied() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            let ask = |v: Value| {
+                crate::mcp::validate_arguments("floating_chat", &v).unwrap();
+                request(&e, &v)
+            };
+            let look = |v: Value| ask(v).unwrap()["settings"].clone();
+            let first = look(json!({"op":"style","settings":{"design":{"name":{"size":20,"italic":true}}}}));
+            assert_eq!(first["design"], json!({"name":{"size":20,"italic":true}}));
+            // What isn't said stays, and nothing said takes one away.
+            let next =
+                look(json!({"op":"style","settings":{"textSize":18,"design":{"name":{"italic":null},"nameWidth":40}}}));
+            assert_eq!(next["design"], json!({"name":{"size":20},"nameWidth":40}));
+            assert_eq!(next["textSize"], 18);
+            assert_eq!(look(json!({"op":"undo"}))["design"], first["design"]);
+            assert_eq!(look(json!({"op":"redo"}))["design"], next["design"]);
+            assert!(ask(json!({"op":"redo"})).is_err());
+            // Another look comes as it is, with what was asked over it.
+            let cards = look(json!({"op":"style","settings":{"look":"cards","design":{"row":{"round":0}}}}));
+            assert_eq!(
+                (&cards["design"], &cards["opacity"]),
+                (&json!({"row":{"round":0}}), &json!(90))
+            );
+            let more = ask(json!({"op":"new","name":"More"})).unwrap()["settings"]["id"].clone();
+            let copy = look(json!({"op":"copyLook","window":more,"from":"chat"}));
+            assert_eq!((&copy["look"], &copy["design"]), (&cards["look"], &cards["design"]));
+            assert_eq!(look(json!({"op":"reset"}))["design"], json!({}));
+            let all = ask(json!({"op":"options"})).unwrap();
+            assert_eq!(all["looks"].as_array().unwrap().len(), options::LOOKS.len());
+            assert_eq!(all["now"]["arrange"], "stacked");
+            assert_eq!((&all["undo"], &all["redo"]), (&json!(4), &json!(0)));
+            for bad in [
+                json!({"op":"style","settings":{"x":4}}),
+                json!({"op":"style","settings":{"design":{"name":{"size":900}}}}),
+                json!({"op":"style"}),
+            ] {
+                assert!(ask(bad).is_err());
+            }
+        });
     }
 
     #[test]

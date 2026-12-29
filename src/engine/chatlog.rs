@@ -1448,6 +1448,11 @@ impl Engine {
         self.emit("Chat", kind, || crate::core::chat::overlay_line(self, line, avatar));
     }
 
+    /// A message as an overlay gets it, without it being said anywhere.
+    pub fn chat_as_shown(self: &Rc<Self>, chat: &Chat, avatar: &str) -> Value {
+        crate::core::chat::overlay_line(self, &live_line(chat), avatar)
+    }
+
     /// The newest `count` lines for an overlay that just opened: messages, events (`alerts`), or both.
     pub fn chat_recent(self: &Rc<Self>, count: usize, lines: bool, alerts: bool) -> Vec<Value> {
         let mut newest: Vec<Line> = self
@@ -3521,14 +3526,14 @@ mod tests {
         let ev = event_of(196, &a(serde_json::json!({"powerUpType": "celebration", "bits": 50}))).unwrap();
         assert_eq!((ev.cost, ev.cost_icon), (Some("bits"), "gem"));
         assert!(crate::i18n::tr(ev.says).contains("Celebration"));
+        // A gift's coins too: a bare number beside "x5" says nothing.
+        let ev = event_of(41002, &a(serde_json::json!({"giftName": "Rose", "coins": 5}))).unwrap();
+        assert_eq!((ev.cost, ev.cost_icon), (Some("coins"), "coins"));
         let ev = event_of(496, &a(serde_json::json!({"powerUpTitle": "Dance"}))).unwrap();
         assert!(crate::i18n::tr(ev.says).contains("%powerUpTitle%"));
         assert!(event_of(472, &a(serde_json::json!({"streak": 3}))).is_some());
         // The alert carries the words even when the same redemption arrives as a chat message.
         let reward = event_line(112, &a(serde_json::json!({"rawInput": "drink!"}))).unwrap();
-        // A gift's coins too: a bare number beside "x5" says nothing.
-        let ev = event_of(41002, &a(serde_json::json!({"giftName": "Rose", "coins": 5}))).unwrap();
-        assert_eq!((ev.cost, ev.cost_icon), (Some("coins"), "coins"));
         assert_eq!(reward.text, "drink!");
         let ev = event_of(112, &a(serde_json::json!({"rawInput": "", "rewardImage": "i"}))).unwrap();
         assert_eq!((ev.picture, ev.color), (Some("rewardImage"), Some("rewardColor")));
