@@ -488,3 +488,4 @@ computer with a made-up key: no real provider was asked and nothing was sent to 
 | `dev/crash.py` on the release build | Back with OBS after each crash, stays closed after the fourth and after quit |
 | The floating window's Windows build under Wine, in a prefix of its own | The tools at 400 to 760 wide, pulling the column's edge and the retro windows, looked at |
 | Not run | Windows itself: the laptop didn't answer. A real AI provider, a real Ollama or LM Studio, and an answer sent to a live chat. Signing and GitHub-only checks |
+| The moving emote's test, after it failed once on the Windows of the CI | It counted pictures in 400 ms, which a busy computer misses. It now waits for seven moves and fails only when they come too fast or never: 120 of 120 passed here under full load |

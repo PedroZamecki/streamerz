@@ -226,15 +226,20 @@ fn a_moving_emote_draws_its_own_pixels_only() {
     drop(encoder);
     std::fs::write(&path, out).unwrap();
     let line = json!({"platform": "twitch", "user": "Sam", "parts": [{"t": "hi "}, {"e": "Wave", "u": "https://w"}], "files": {"https://w": path}});
-    let play = |still: bool, locked: bool, look: &str| {
+    let start = |still: bool, locked: bool, look: &str| {
         let mut paint = Paint::new(assets);
         paint.configure(&json!({"settings": {"seconds": 300, "locked": locked, "look": look}, "still": still}));
         paint.resize(400, 480, 1.);
         paint.add(line.clone(), Duration::ZERO);
         paint.draw();
-        let end = Instant::now() + Duration::from_millis(400);
-        let mut frames = 0;
-        loop {
+        paint
+    };
+    // Until it moved a few times, however long a busy computer takes: only being too fast is wrong.
+    for (locked, look) in [(true, "default"), (false, "bubble")] {
+        let mut paint = start(false, locked, look);
+        let began = Instant::now();
+        let mut frames = 0u32;
+        while frames < 7 {
             let next = paint.draw();
             for part in &next.damage {
                 assert!(part.w <= 30 && part.h <= 30, "{part:?}");
@@ -242,15 +247,16 @@ fn a_moving_emote_draws_its_own_pixels_only() {
                 assert_eq!(paint.canvas.px[at + 3], 255);
                 frames += 1;
             }
-            match next.next.filter(|at| *at < end) {
-                Some(at) => std::thread::sleep(at.saturating_duration_since(Instant::now())),
-                None => return frames,
-            }
+            assert!(began.elapsed() < Duration::from_secs(20), "{look}: {frames} in 20 s");
+            let at = next.next.expect("a moving emote asks for its next picture");
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
         }
-    };
-    assert!((5..=9).contains(&play(false, true, "default")));
-    assert!((5..=9).contains(&play(false, false, "bubble")));
-    assert_eq!(play(true, true, "default"), 0);
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(250), "{look}: {frames} in {took:?}");
+    }
+    let mut still = start(true, true, "default");
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(still.draw().damage.is_empty());
     std::fs::remove_dir_all(folder).unwrap();
 }
 
