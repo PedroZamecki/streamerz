@@ -725,10 +725,18 @@ icon comes from the picture's host (`cdn.7tv.app`, `betterttv.net`, `frankerface
 The Accounts page shows it, and the `search_channels` MCP tool calls the same. Banners come the same way:
 kick.com's `/api/v2/channels/<slug>` and the channel page's `imageBannerViewModel` for YouTube.
 
+## The log
+
+`src/logs.rs` writes `logs/latest.log`, gzipped to `<time>.log.gz` at the next start, 30 kept. `src/core/log.rs` is the
+Log page and the `log` view of `core_view`: it reads by place in the file, so a long run costs no memory. A line starts
+with the part it is about (`[Twitch]`, `[Hotkeys]`...), which is what the page's part list goes by. Add a line for
+anything a person would ask about later: what was asked, what came back, how long it took. For one that can come many
+times a second use `logs::seldom`. Never log what was written in chat, a login or a full address
+(`http::shown` leaves the keys out). `crash::hide_home` takes the user's name out of paths.
+
 ## Crash reports
 
-`src/crash.rs` writes `logs/latest.log` (gzipped to `<time>.log.gz` at the next start, seven kept) and, on a
-panic, `logs/crash-<time>.txt` (version, system, message, backtrace, the last 60 log lines, home folder
+On a panic `src/crash.rs` writes `logs/crash-<time>.txt` (version, system, message, backtrace, the last 60 log lines, home folder
 hidden). At the next start `crash::offer` asks whether to report it: either answer renames it to `.reported`.
 To try it: `STREAMERZ_CRASH_TEST=1 STREAMERZ_CONFIG=/tmp/x/s.json Streamerz`, then start it again. In dev
 mode, the `ui` tool's `panic` crashes a running window instead: the hook logs a `[FATAL]` line and has the

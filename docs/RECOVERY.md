@@ -106,6 +106,8 @@ happens twice?
 | Saved TikTok title | the live starts before the signed-in browser is ready | wait for both the same room and its owner, even after a reconnect. Clear the saved title on success. When TikTok says no, try 6 times, 10 seconds apart. Never repeat a post whose reply was lost during this live |
 | Shortcut recording | Cancel, focus loss, window closes or crashes | Streamerz lets its own shortcuts go while it records. They come back once the recorded key is let go, or when the recording is cancelled, the window loses focus or its process ends, with any change made meanwhile |
 | Hotkeys | Hyprland loads its settings again, the desktop's portal restarts | given to the desktop again |
+| Hotkeys | on Windows another program holds the combination, or Windows keeps it (F12) | the keyboard itself is listened to besides Windows' own shortcuts, and each press counts once. The log names the shared ones |
+| | Windows refuses the listener | tried again with growing waits, told once |
 | Hotkeys | the keyboard or its layout changes | on X11 the keys that print each sign are taken anew at once. Where the devices are read, the layout is asked again within 10 seconds of a press. A desktop that doesn't answer in half a second leaves what was known |
 | Allow button of Key Press and Mouse Click (Wayland) | the password window is closed, or there is none to ask with | nothing changes, the form says so and the button stays; without polkit it asks in a terminal |
 | MIDI | plugged in later, or unplugged and back | listened to |
@@ -117,6 +119,10 @@ happens twice?
 | A gzipped answer | it is cut short, damaged, or over 16 MB once unzipped | the request failed, as with any other error: whoever asked never gets half an answer, and tries again as it always does |
 | Chat on Twitch and Kick | "slow down" | sent again after the wait they ask for, up to 5 seconds |
 | Chat on Kick | a reply is refused (400 or 404: what it answers may be deleted) | nothing was posted, so it goes once more as a message of its own. Any other refusal is told with all Kick says |
+| Log | the disk is full or the file can't be written | the app goes on without those lines, and writes the next ones once there is room |
+| | a run ends in a crash | its lines are on disk already. The next start keeps the file as an earlier run, 30 of them |
+| | the same line comes again and again | written now and then, with how many were left out |
+| | the file to send can't be written | the page says why. Nothing is left half written |
 | Chat, on every platform | a message fails | an ERROR in the log with what the platform answered, how long the message was, who sent it, how many failed in a row and when the last one went. Never what it said. The first one that goes through again is logged too |
 | Chat on TikTok | the browser or its page is gone for a moment | waits its turn for up to 90 seconds; one whose answer was lost is looked for in the chat first |
 | Song requests | Streamerz or the player closes | the queue is on disk and goes on within 6 hours |

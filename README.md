@@ -120,7 +120,7 @@ On first run Streamerz asks where to keep its settings, suggesting the folder yo
 file**, **Copy path** and **Open folder** (or pass `--config <path>` on launch to use a different file). Next
 to the settings file:
 
-- `logs/`: the current log (`latest.log`), the last seven gzipped, and a `crash-*.txt` for every crash.
+- `logs/`: the current log (`latest.log`), the last 30 gzipped, and a `crash-*.txt` for every crash.
   A report says what the app was doing (the page, the last things you clicked, your system), so a bug can
   be repeated. The **Crashes** page lists them, and **Backups** creates automatic backups on updates
   (keeping the last 10) plus manual snapshots of your settings and Community data.

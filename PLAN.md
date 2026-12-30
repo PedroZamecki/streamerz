@@ -422,6 +422,13 @@ For every item:
   message goes from it, once.
 - [x] A Kick reply that is refused goes as a message of its own.
 - [x] A message that fails is an error in the log, with what the platform answered and how sending had gone before it.
+- [x] The log says much more: each start and how things stand, every connection, request, command (also the ones not
+  allowed or waiting), action and shortcut. Never what was written in chat, a login or the home folder's name.
+- [x] A new Log page: earlier runs, one part of the app at a time, search, previous and next problem, the lines around
+  one, and a single file to send with the last 3 days.
+- [x] Shortcuts on Windows work when another program holds the same combination, for F12 alone, and for the keypad
+  whatever Num Lock says.
+- [x] The tests clean up after themselves, which had filled a disk.
 
 ## Open items
 
