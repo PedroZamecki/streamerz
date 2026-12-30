@@ -511,3 +511,26 @@ pretend ones: nothing was sent to a real chat.
 | `dev/windows.sh scenarios` (Wine) | 197 of 197 |
 | `dev/windows.sh tests` (Wine) | It ended in a stack overflow, since only cargo gave the tests their stack: the script does now. 2,039 passed and three failed. One passes alone. A folder watched again and an open module replaced fail alone too, in code this version doesn't change: they passed on the Windows of 1.17.1's CI |
 | Not run | Windows itself: the laptop didn't answer. A real TikTok live, a real Kick chat, and what made TikTok stop answering: the log didn't say, and now it does. Signing and GitHub-only checks |
+
+## The log, its page and Windows shortcuts, 2026-12-30
+
+Linux (i7-1355U) with private settings, `env -u WAYLAND_DISPLAY DISPLAY=:99`, and a real Windows 11 laptop with a Brazilian
+keyboard.
+
+| What | Result |
+|---|---|
+| `python3 -P dev/check.py --fast --windows` | All 16 steps passed. The log, crash and scenario tests ran again after the last two fixes |
+| Release build: `--scenario tests/scenarios`, `dev/crash.py` | 197 of 197. Back with OBS within 0.3 s after each crash, stays closed after the fourth and after quit |
+| `dev/windows.sh scenarios` (Wine) | 197 of 197 |
+| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed, 12.7 MB and 0.00% idle |
+| `dev/hidden.py`, 1.17.1 and now | 6.5 and 6.1 MB alone, 13.5 and 13.2 MB with OBS, 0.00% idle in both |
+| `dev/busy.py`, 1.17.1 and now | 23 and 21 us a message, 210 and 207 with actions. The start had become 5 ms slower, by putting the last run's log away: that waits 3 seconds now, and it takes 19.8 ms against 19.7 |
+| Journeys `log`, `log-pt` (new, 1152 and 640 wide) | Passed and looked at |
+| Windows: real keys, `dev/windows-shortcuts.py`, 1.17.1 | 10 of 17 checks failed, with nothing run or the wrong shortcut: one another program holds, F12, the keypad with Num Lock off or Shift, its Enter, Ctrl+Pause, and any over a game that turns shortcuts off |
+| Windows: the same, now | All 17 passed, twice in a row, and Print Screen too (Windows opens its screen capture as well) |
+| Journeys: 21 others that the log or the forms could touch | Passed, but `windows-kinds`: its "Add" took 202 to 222 ms where 200 are allowed. Repeated alone, five times each, it takes 171 ms before this version and 172 now |
+| Windows: `cargo test --workspace`, window tests, scenarios | 2,316, 315 and 197, all passed |
+| Windows: `dev/windows-crash.py` on a release build | Back in 0.5 to 1 s, with OBS in 1.4 to 1.9 s, stays closed after the fourth. 4.5 MB of its own hidden with OBS, 0.00% idle |
+| Windows: `dev/ui-smoke.py`, both languages | Passed |
+| Windows: the Log page, both languages, wide and at 640 | Right, and Save to send opens its folder. Found and fixed: a user name written with `/`, in lower case or inside JSON wasn't hidden, the search was too narrow at 640, and the start didn't say which Windows it is |
+| Not run | A real game, above all one run as administrator. A person's own keyboard: the keys were sent by the test. Signing, the .deb and .rpm checks and what only GitHub does |
