@@ -461,7 +461,7 @@ fn button(id: &'static str, icon: &str, label: &'static str, words: bool, cx: &A
 impl Render for LogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = f32::from(window.viewport_size().width);
-        let (narrow, words) = (width < 600., width >= 1000.);
+        let (narrow, words) = (width < 760., width >= 1000.);
         let act = |action: &'static str| {
             move |_: &ClickEvent, _: &mut Window, _: &mut App| {
                 send(

@@ -6,7 +6,7 @@ from pathlib import Path
 
 # A live that ended an hour ago, where Kick refused a message. Its lines are as Streamerz writes them.
 PAST = """# {day} Streamerz v1.17.2
-19:02:11.012 [INFO] Started: Streamerz v1.17.2, windows x86_64, Windows 11, language en_US, 34 of 40 actions on, 52 commands
+19:02:11.012 [INFO] Started: Streamerz v1.17.2, windows x86_64, Windows 11 25H2 (build 26200), language en_US, 34 of 40 actions on, 52 commands
 19:02:12.480 [DEBUG] Request GET id.twitch.tv/oauth2/validate: 200 in 214 ms
 19:02:13.105 [INFO] Twitch: connected (@creator, session 1)
 19:02:14.870 [INFO] Kick: connected (@creator, chatroom 42)
@@ -72,7 +72,7 @@ def log(w, locale="en_US"):
     w.click(words["log.show_all"], "The end of that run.", lambda: shows("Asked to close") and not w.has(words["log.show_all"]))
     w.type(words["log.search"], "message")
     w.observe("Wait for the lines", "Only lines with that word, which stands out.", lambda: shows("message") and not shows("Asked to close"))
-    if w.ui("resize 520 720") != "ok":
+    if w.ui("resize 640 720") != "ok":
         raise RuntimeError("Cannot resize Log")
     w.observe("Narrow the window", "The choices take two rows and the lines wrap.", lambda: shows("message"))
     w.click(words["log.save"], "It says where the file is and what isn't in it.", lambda: list(folder.glob("to-send/*.log.gz")))

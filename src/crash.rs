@@ -70,22 +70,38 @@ pub(crate) fn system() -> String {
             parts.push(format!("{label} {v}"));
         }
     }
-    let shows = display_description(
-        cfg!(windows),
-        std::env::var_os("WAYLAND_DISPLAY").is_some(),
-        std::env::var_os("DISPLAY").is_some(),
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+        let about = |name| {
+            let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+            crate::tray::reg_text(HKEY_LOCAL_MACHINE, key, name).unwrap_or_default()
+        };
+        parts.push(windows_name(&about("CurrentBuild"), &about("DisplayVersion")));
+    }
+    #[cfg(not(windows))]
+    parts.push(
+        display_description(
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            std::env::var_os("DISPLAY").is_some(),
+        )
+        .into(),
     );
-    parts.push(shows.to_string());
     if crate::update::appimage().is_some() {
         parts.push("AppImage".into());
     }
     parts.join(", ")
 }
 
-fn display_description(windows: bool, wayland: bool, x11: bool) -> &'static str {
-    if windows {
-        return "Windows display";
-    }
+/// Windows still calls 11 "Windows 10" in the registry: only the build tells.
+#[cfg(any(windows, test))]
+fn windows_name(build: &str, release: &str) -> String {
+    let eleven = build.parse::<u32>().is_ok_and(|build| build >= 22_000);
+    format!("Windows {} {release} (build {build})", if eleven { 11 } else { 10 })
+}
+
+#[cfg(not(windows))]
+fn display_description(wayland: bool, x11: bool) -> &'static str {
     match (wayland, x11) {
         (true, true) => "Wayland and X11 available",
         (true, false) => "Wayland",
@@ -825,9 +841,9 @@ mod tests {
     }
 
     #[test]
-    fn windows_display_does_not_depend_on_unix_variables() {
-        assert_eq!(display_description(true, false, false), "Windows display");
-        assert_eq!(display_description(false, false, false), "no display");
+    fn windows_is_named_by_its_build() {
+        assert_eq!(windows_name("26200", "25H2"), "Windows 11 25H2 (build 26200)");
+        assert_eq!(windows_name("19045", "22H2"), "Windows 10 22H2 (build 19045)");
     }
 
     #[test]
