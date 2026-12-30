@@ -232,6 +232,10 @@ const APP_ID: &str = "PedroZamecki.Streamerz";
 fn app_id() -> windows::core::HSTRING {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        // The tests would point the installed Streamerz at their own picture.
+        if cfg!(test) {
+            return;
+        }
         const PNG: &[u8] = include_bytes!("../assets/brand/streamerz.png");
         let icon = crate::default_config_path().with_file_name("streamerz.png");
         if std::fs::read(&icon).map_or(true, |old| old != PNG) {
