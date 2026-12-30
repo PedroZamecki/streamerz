@@ -14,7 +14,6 @@ import json
 import os
 import shutil
 import subprocess
-import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -42,7 +41,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     harness.PORT, http = harness.free_port(), harness.free_port()
     name, failed = "Streamerz looks test " + uuid.uuid4().hex, []
-    with tempfile.TemporaryDirectory(prefix="streamerz-looks-", ignore_cleanup_errors=WINDOWS) as folder:
+    with harness.scratch("streamerz-looks-") as folder:
         fixture = Path(folder) / "fixture.json"
         fixture.write_text(json.dumps({"setup_completed": True, "start_hidden": True, "updates": "ignore", "instance_name": name,
                                        "websockets": {"port": harness.PORT}}))

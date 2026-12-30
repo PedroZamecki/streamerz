@@ -28,7 +28,6 @@ import signal
 import statistics
 import subprocess as sp
 import sys
-import tempfile
 import time
 import uuid
 import wave
@@ -236,7 +235,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     port, obs_port, name = harness.free_port(), harness.free_port(), "Streamerz sync test " + uuid.uuid4().hex
     running = []
-    with tempfile.TemporaryDirectory(prefix="streamerz-sync-", ignore_cleanup_errors=WINDOWS) as scratch:
+    with harness.scratch("streamerz-sync-") as scratch:
         folder = Path(scratch)
         os.chmod(folder, 0o700)
         films = folder / "films"

@@ -1,6 +1,7 @@
 """Shared helpers for the Smoke and capture scripts: the dev instance's WebSocket client and the
 port and instance checks that keep a test from driving an instance that is not its own."""
-import base64, json, os, socket, struct
+import base64, contextlib, json, os, re, shutil, socket, struct, tempfile, time
+from pathlib import Path
 
 PORT = int(os.environ.get("STREAMERZ_SMOKE_PORT", "8095"))
 # A test window never opens on the desktop someone is using: under a Wayland session it goes to the hidden display.
@@ -8,6 +9,29 @@ if os.environ.get("WAYLAND_DISPLAY"):
     os.environ["DISPLAY"] = ":99"
 env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":99"), STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(PORT))
 env.pop("WAYLAND_DISPLAY", None)
+
+
+@contextlib.contextmanager
+def scratch(prefix):
+    """A temporary folder that is really gone afterwards. Windows keeps a program's file for a moment after it ends, and
+    a folder left behind each run holds a copy of the program: 3 GB of them once filled the test computer. Those a
+    killed run left are taken along after a day."""
+    ours = re.compile(r"streamerz-(chats|cost|crash|dev|engine|face|floating|looks|made|shortcuts|sound|stream|sync|test|ui-source)-")
+    for old in Path(tempfile.gettempdir()).glob("streamerz-*"):
+        with contextlib.suppress(OSError):
+            if ours.match(old.name) and not old.is_symlink() and old.is_dir() and time.time() - old.stat().st_mtime > 86400:
+                shutil.rmtree(old, ignore_errors=True)
+    folder = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield folder
+    finally:
+        for _ in range(40):
+            shutil.rmtree(folder, ignore_errors=True)
+            if not os.path.exists(folder):
+                break
+            time.sleep(.25)
+        else:
+            print("left behind, still in use:", folder)
 
 
 class Ws:

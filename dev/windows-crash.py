@@ -13,7 +13,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from ctypes import wintypes
 from pathlib import Path
@@ -70,7 +69,7 @@ def free_port():
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="streamerz-crash-", ignore_cleanup_errors=True) as folder:
+    with harness.scratch("streamerz-crash-") as folder:
         folder = os.path.realpath(folder)
         binary = Path(shutil.copy2(sys.argv[1], Path(folder) / "Streamerz.exe"))
         home = Path(folder) / "streamerz"
