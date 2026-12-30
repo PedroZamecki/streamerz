@@ -593,3 +593,20 @@ keyboard.
 - No live chat posts or combined live Twitch and OBS measurement. Native Windows execution of the
   final changes, packaging the OBS DLL with the Linux module, signing, store submissions and
   GitHub artifact reuse were outside these local checks.
+
+### Floating chat on Windows
+
+The Windows job on 0059a6da counted three frames while fading a line. The test slept between
+frames and could miss a 45 ms step. It now advances both clocks to just past each requested
+redraw and stops at expiry. It checks all seven opacity levels, that the line clears at one
+second and that an empty window schedules nothing. The app still uses the system clocks.
+
+- `cargo test --profile ci-test --locked -p streamerz-floating --lib` passed 29 tests on Linux.
+- `cargo xwin test --profile fast --locked --no-run -p streamerz-floating --lib --target x86_64-pc-windows-msvc --target-dir target/xwin`
+  built the Windows tests. In a private Wine prefix the fade test passed five consecutive
+  runs, then all 28 active tests passed with four test threads. Native Windows runs in CI.
+- `python3 -P dev/check.py --windows` passed all 21 steps again, including 2,207 workspace
+  and 317 frontend tests. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `python3 -P dev/sync-extension.py` and `python3 -P dev/verify-contracts.py` passed.
+- Repeated the 1.17.2 release build and Linux packaging commands above. All 197 scenarios
+  passed on the rebuilt binary and `bash dev/check-packages.sh` passed.

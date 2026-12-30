@@ -96,10 +96,13 @@ fn lines_fade_in_a_few_frames_and_the_window_goes_with_the_last() {
     let mut paint = paint(json!({"seconds": 1}));
     say_hello(&mut paint, "one");
     let (mut frames, mut last) = (0, 256u32);
-    let end = Instant::now() + Duration::from_secs(4);
+    let start = Instant::now();
+    let expires = start + Duration::from_secs(1);
+    let mut now = start;
     loop {
-        let frame = paint.draw();
+        let frame = paint.draw_at_age(now, now - start);
         if frame.empty {
+            assert_eq!(now, expires);
             assert!(frame.next.is_none());
             assert_eq!(frame.damage.len(), 1, "what was there has to be cleared");
             break;
@@ -118,10 +121,12 @@ fn lines_fade_in_a_few_frames_and_the_window_goes_with_the_last() {
             assert!(most < last, "a fade goes one way: {most} after {last}");
             last = most;
         }
-        assert!(Instant::now() < end, "never went away");
-        std::thread::sleep(frame.next.unwrap().saturating_duration_since(Instant::now()));
+        // Wake just past each deadline. A busy test runner can sleep through several steps.
+        let next = frame.next.unwrap();
+        assert!(next > now && next <= expires);
+        now = (next + Duration::from_millis(1)).min(expires);
     }
-    assert!((4..=7).contains(&frames), "{frames} frames for one line");
+    assert_eq!(frames, 7, "one full frame and six fade steps");
     assert!(!seen(&paint, paint.canvas.area()));
 }
 
