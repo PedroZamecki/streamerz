@@ -23,10 +23,11 @@ use gpui_kit::*;
 use serde_json::{json, Value};
 
 #[derive(Clone, Debug, PartialEq)]
-struct ChoiceItem {
-    index: usize,
-    label: String,
-    brand: Option<String>,
+pub(super) struct ChoiceItem {
+    pub(super) index: usize,
+    pub(super) label: String,
+    /// The logo before it, or `icon:` and a name.
+    pub(super) brand: Option<String>,
 }
 
 impl SelectItem for ChoiceItem {

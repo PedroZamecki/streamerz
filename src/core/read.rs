@@ -119,7 +119,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         "plugins" => json!(engine.plugins_on().iter().map(|(id, manifest)| json!({"id": id, "manifest": manifest})).collect::<Vec<_>>()),
         "settings" => json!({"theme": config.theme, "locale": config.locale, "animations": config.animations, "startHidden": config.start_hidden,
             "memorySaver": config.memory_saver, "autostart": config.autostart, "notifications": config.notifications,
-            "dateFormat": config.date_format, "timeFormat": config.time_format, "debugLog": config.debug_log}),
+            "dateFormat": config.date_format, "timeFormat": config.time_format}),
         "log" => json!(crate::log_tail_tagged(500)),
         "crashes" => json!(crate::crash::reports().iter().map(|report| json!({
             "path": report.path, "made": report.made, "version": report.version, "what": report.what, "seen": report.seen,

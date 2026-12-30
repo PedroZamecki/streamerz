@@ -1321,7 +1321,41 @@ impl Bridge {
 
     /// `quiet`: a failure says nothing about the account or signing (a relay that didn't open), so it
     /// leaves the extension's state alone.
-    async fn call_with(&self, mut msg: Value, quiet: bool) -> Result<Value, String> {
+    async fn call_with(&self, msg: Value, quiet: bool) -> Result<Value, String> {
+        // The path says what was asked. The query has the account's own signs.
+        let url = msg["url"].as_str().unwrap_or_default();
+        let path = url.split(['?', '#']).next().unwrap_or_default();
+        let what = format!(
+            "{} {}",
+            msg["op"].as_str().unwrap_or_default(),
+            path.trim_start_matches("https://")
+        );
+        let what = format!("TikTok: asked the browser for {}", what.trim());
+        let began = std::time::Instant::now();
+        let answer = self.answer_to(msg, quiet).await;
+        let ms = began.elapsed().as_millis();
+        match &answer {
+            Ok(answer) => {
+                let status = answer["status"].as_u64().filter(|status| *status != 200);
+                let status = status.map_or_else(String::new, |status| format!(", status {status}"));
+                let left_out = if status.is_empty() {
+                    crate::logs::seldom(&what, Duration::from_secs(60))
+                } else {
+                    Some(0)
+                };
+                if let Some(left_out) = left_out {
+                    crate::debug(format!(
+                        "{what}: answered in {ms} ms{status}{}",
+                        crate::logs::more(left_out)
+                    ));
+                }
+            }
+            Err(error) => crate::debug(format!("{what}: failed after {ms} ms ({error})")),
+        }
+        answer
+    }
+
+    async fn answer_to(&self, mut msg: Value, quiet: bool) -> Result<Value, String> {
         let (rx, id, serial) = {
             let mut link = self.link.borrow_mut();
             let l = link.as_mut().ok_or(NOT_CONNECTED)?;

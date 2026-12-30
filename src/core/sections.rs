@@ -330,16 +330,6 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
             ],
         ),
         section(
-            tr("settings.log"),
-            "scroll-text",
-            vec![row(
-                "debug_log",
-                tr("settings.debug_log"),
-                tr("settings.debug_log.about"),
-                switch(config.debug_log),
-            )],
-        ),
-        section(
             tr("settings.files"),
             "folder",
             vec![row(
@@ -862,11 +852,6 @@ pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Resul
         ("settings" | "addons", "updates") => {
             let mode = UPDATES[need_index(UPDATES.len())?];
             engine.change(|config| config.updates = mode);
-        }
-        ("settings", "debug_log") => {
-            let value = need_bool()?;
-            engine.change(|config| config.debug_log = value);
-            crate::set_debug_log(value);
         }
         ("settings", "instance_name") => {
             let name = value.as_str().ok_or("instance_name: text")?.trim().to_owned();

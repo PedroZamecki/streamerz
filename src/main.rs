@@ -46,6 +46,7 @@ mod instance;
 mod irc;
 pub mod kick;
 mod listen;
+mod logs;
 mod mcp;
 mod midi;
 mod moderator_bridge;
@@ -232,8 +233,6 @@ pub struct Config {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     camera_timing: std::collections::BTreeMap<String, std::collections::BTreeMap<String, core::face::timing::Options>>,
     autostart: bool,
-    /// Keep [DEBUG] lines in the log.
-    debug_log: bool,
     /// Actions, groups and queues, in Streamer.bot's actions.json shape.
     actions: model::ActionsFile,
     /// Persisted globals, and persisted user globals by user ("platform:id", then name).
@@ -394,7 +393,6 @@ impl Default for Config {
             face_quality: String::new(),
             camera_timing: Default::default(),
             autostart: false,
-            debug_log: false,
             actions: model::ActionsFile::default(),
             globals: Map::new(),
             action_group_variables: Map::new(),
@@ -819,8 +817,8 @@ impl Level {
     }
 }
 
-/// Debug lines are dropped unless Settings turns them on.
-static DEBUG_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether captured lines (`capture`) have the details too.
+static CAPTURE_DEBUG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Log lines aren't printed (the scenario runner prints its own results).
 static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -835,12 +833,12 @@ fn capture(on: bool) -> Vec<String> {
     CAPTURE.with_borrow_mut(|c| std::mem::replace(c, on.then(Vec::new)).unwrap_or_default())
 }
 
-fn set_quiet(on: bool) {
-    QUIET.store(on, std::sync::atomic::Ordering::Relaxed);
+fn capture_debug(on: bool) {
+    CAPTURE_DEBUG.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn set_debug_log(on: bool) {
-    DEBUG_LOG.store(on, std::sync::atomic::Ordering::Relaxed);
+fn set_quiet(on: bool) {
+    QUIET.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// What the window and tray show. Shared by the tasks.
@@ -922,9 +920,6 @@ fn redact(line: &str) -> String {
 
 /// Logs `line` at `level`: printed, written to the log file, and kept for the Log page.
 fn log(level: Level, line: String) {
-    if level == Level::Debug && !DEBUG_LOG.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
     let line = redact(&line);
     if matches!(level, Level::Error | Level::Fatal) {
         engine::record_error(&line);
@@ -934,12 +929,13 @@ fn log(level: Level, line: String) {
     if !QUIET.load(std::sync::atomic::Ordering::Relaxed) {
         let _ = writeln!(std::io::stdout(), "[{}] {line}", level.tag());
     }
-    crash::line(level, &line);
-    if level >= Level::Error {
-        crash::flush_log();
-    }
+    logs::line(level, &line);
+    core::status::note(level);
     CAPTURE.with_borrow_mut(|c| {
-        if let Some(c) = c {
+        if let Some(c) = c
+            .as_mut()
+            .filter(|_| level != Level::Debug || CAPTURE_DEBUG.load(std::sync::atomic::Ordering::Relaxed))
+        {
             c.push(line.clone());
         }
     });
@@ -968,7 +964,7 @@ fn say(line: String) {
     log(Level::Info, line);
 }
 
-/// Detail for finding a problem; only kept when Settings turns debug lines on.
+/// Detail for finding a problem. Always in the file; the Log page shows it when asked for everything.
 fn debug(line: String) {
     log(Level::Debug, line);
 }
@@ -1943,7 +1939,6 @@ fn main() {
         let err = error::StreamerzError::corrupted_config(&corrupt.path, &corrupt.detail, corrupt.recovered_backup);
         error::record_active("config.corrupted", err);
     }
-    set_debug_log(cfg.debug_log);
     fmt::set_shown_as(&cfg.date_format, &cfg.time_format);
     say(format!("config: {}", display_config_path(&config_path())));
     // ponytail: one runtime thread is plenty for a few sockets, and lighter than one per core.
@@ -1983,6 +1978,7 @@ fn main() {
                 save_later(c);
             });
             engine::set_current(&e, crash_tx);
+            core::status::start(&e);
             e.floating_allowed.set(true);
             core::floating::sync(&e);
             engine::Engine::forget_saved_chat_history();

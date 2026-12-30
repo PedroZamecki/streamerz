@@ -180,6 +180,38 @@ pub fn shown_clock(secs: i64) -> String {
     shown_time(&local_time(secs))
 }
 
+/// The same with the seconds, for a log.
+pub fn shown_seconds(secs: i64) -> String {
+    date(&local_time(secs), &with_seconds(&shown_patterns().1))
+}
+
+/// A pattern for the time of day with the seconds after the minutes, parted by the same sign.
+fn with_seconds(pattern: &str) -> String {
+    let Some(at) = pattern.find("mm").filter(|_| !pattern.contains('s')) else {
+        return pattern.to_owned();
+    };
+    let sign = pattern[..at]
+        .chars()
+        .next_back()
+        .filter(|c| !c.is_alphanumeric())
+        .unwrap_or(':');
+    format!("{}{sign}ss{}", &pattern[..at + 2], &pattern[at + 2..])
+}
+
+#[cfg(test)]
+#[test]
+fn seconds_follow_the_way_the_minutes_are_written() {
+    for (pattern, wanted) in [
+        ("HH:mm", "HH:mm:ss"),
+        ("h:mm tt", "h:mm:ss tt"),
+        ("HH.mm", "HH.mm.ss"),
+        ("HH:mm:ss", "HH:mm:ss"),
+        ("", ""),
+    ] {
+        assert_eq!(with_seconds(pattern), wanted);
+    }
+}
+
 /// Unix seconds as a local date and time, with the offset in effect then (not now's: a time from
 /// before a daylight saving change keeps its own hour).
 pub fn local_time(secs: i64) -> Time {

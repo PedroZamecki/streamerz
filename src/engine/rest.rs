@@ -284,7 +284,11 @@ impl Engine {
         let mut ran = 0;
         for (c, (alias, raw, matched)) in cmds {
             let c = &c;
+            let told = |what: std::fmt::Arguments| {
+                crate::debug(format!("Command {} on {}: {what}", s(c, "name"), chat.platform));
+            };
             if !commands::permitted(c, chat, &|g| self.user_in_group(g, &chat.platform, &chat.user_id)) {
+                told(format_args!("not run, whoever wrote it isn't allowed to use it"));
                 continue;
             }
             let id = s(c, "id").to_string();
@@ -311,6 +315,11 @@ impl Engine {
             };
             let (global, user) = (left(&id), left(&user_key));
             if !chat.broadcaster && (global > 0.0 || user > 0.0) {
+                let whose = if global > user { "everyone" } else { "that person" };
+                told(format_args!(
+                    "not run, its cooldown for {whose} has {:.0} s left",
+                    global.max(user).ceil()
+                ));
                 let secs = |x: f64| Value::from(x.ceil() as i64);
                 args.insert("cooldownLeft".into(), secs(global.max(user)));
                 args.insert("globalCooldownLeft".into(), secs(global));
@@ -346,10 +355,13 @@ impl Engine {
             commands::input_args(&raw, &words, &mut args);
             args.extend(matched);
             self.emit("Command", "Triggered", || &args);
-            ran += self.fire(T_COMMAND, "Command Triggered", "Core/Commands", "command", &args, |t| {
+            let actions = self.fire(T_COMMAND, "Command Triggered", "Core/Commands", "command", &args, |t| {
                 s(t, "commandId") == id
             });
-            ran += usize::from(self.command_reply(c, &args, chat));
+            let replied = self.command_reply(c, &args, chat);
+            let reply = if replied { ", and its reply" } else { "" };
+            told(format_args!("ran, {actions} actions{reply}"));
+            ran += actions + usize::from(replied);
         }
         ran
     }

@@ -541,6 +541,22 @@ const WS_OPEN: std::time::Duration = std::time::Duration::from_secs(30);
 pub async fn ws_connect(
     url: impl tokio_tungstenite::tungstenite::client::IntoClientRequest + Unpin,
 ) -> Result<(Ws, tokio_tungstenite::tungstenite::handshake::client::Response), tokio_tungstenite::tungstenite::Error> {
+    let url = url.into_client_request()?;
+    let site = url.uri().host().unwrap_or_default().to_owned();
+    let began = std::time::Instant::now();
+    let opened = ws_open(url).await;
+    let ms = began.elapsed().as_millis();
+    match &opened {
+        Ok(_) => crate::debug(format!("WebSocket to {site}: open in {ms} ms")),
+        Err(error) => crate::debug(format!("WebSocket to {site}: not opened after {ms} ms ({error})")),
+    }
+    opened
+}
+
+#[allow(clippy::result_large_err)] // as above
+async fn ws_open(
+    url: tokio_tungstenite::tungstenite::handshake::client::Request,
+) -> Result<(Ws, tokio_tungstenite::tungstenite::handshake::client::Response), tokio_tungstenite::tungstenite::Error> {
     let tls = tls_connector().map_err(|e| tokio_tungstenite::tungstenite::Error::Io(std::io::Error::other(e)))?;
     let opening = tokio_tungstenite::connect_async_tls_with_config(
         url,
@@ -667,7 +683,116 @@ impl Write for Whole {
     }
 }
 
+/// The services whose addresses hold ids but never a key before the "?": their paths and what they say when they
+/// refuse can be logged. Others (a webhook, an own server) can have their key in the path.
+const KNOWN: [&str; 14] = [
+    "twitch.tv",
+    "kick.com",
+    "tiktok.com",
+    "googleapis.com",
+    "youtube.com",
+    "spotify.com",
+    "7tv.io",
+    "betterttv.net",
+    "frankerfacez.com",
+    "streamelements.com",
+    "github.com",
+    "githubusercontent.com",
+    "streamerz.app",
+    "mozilla.org",
+];
+
+/// A request as the log names it.
+fn shown(method: &str, url: &str) -> (String, bool) {
+    let site = site(url);
+    let known = KNOWN.iter().any(|name| {
+        site.strip_suffix(name)
+            .is_some_and(|before| before.is_empty() || before.ends_with('.'))
+    });
+    let path = parse(url).map_or_else(|_| String::new(), |(.., path)| path);
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let path = if known { path } else { "" };
+    (format!("Request {method} {site}{path}"), known)
+}
+
+/// Logs a request when it ends, also when whoever asked stopped waiting. What works and only reads is told once in
+/// a while.
+struct Told {
+    what: String,
+    known: bool,
+    reads: bool,
+    began: std::time::Instant,
+    ended: bool,
+}
+
+/// An answer slower than this is worth telling.
+const SLOW: u128 = 3000;
+
+impl Told {
+    fn new(method: &str, url: &str) -> Self {
+        let (what, known) = shown(method, url);
+        Self {
+            what,
+            known,
+            reads: matches!(method, "GET" | "HEAD"),
+            began: std::time::Instant::now(),
+            ended: false,
+        }
+    }
+
+    fn end(mut self, answer: &Result<Response, String>) {
+        self.ended = true;
+        let ms = self.began.elapsed().as_millis();
+        let what = &self.what;
+        match answer {
+            Ok(answer) if answer.status >= 400 => {
+                let said = if self.known { answer.text() } else { String::new() };
+                let mut said: String = said.split_whitespace().collect::<Vec<_>>().join(" ");
+                if let Some((end, _)) = said.char_indices().nth(300) {
+                    said.truncate(end);
+                }
+                let said = if said.is_empty() { said } else { format!(": {said}") };
+                crate::debug(format!("{what}: {} in {ms} ms{said}", answer.status));
+            }
+            Ok(answer) => {
+                let left_out = if self.reads && ms < SLOW {
+                    crate::logs::seldom(what, std::time::Duration::from_secs(300))
+                } else {
+                    Some(0)
+                };
+                if let Some(left_out) = left_out {
+                    let more = crate::logs::more(left_out);
+                    crate::debug(format!("{what}: {} in {ms} ms{more}", answer.status));
+                }
+            }
+            Err(error) => crate::debug(format!("{what}: failed after {ms} ms ({error})")),
+        }
+    }
+}
+
+impl Drop for Told {
+    fn drop(&mut self) {
+        if !self.ended {
+            let ms = self.began.elapsed().as_millis();
+            crate::debug(format!("{}: no answer after {ms} ms, given up", self.what));
+        }
+    }
+}
+
 async fn once(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    twice: bool,
+) -> Result<Response, String> {
+    let told = Told::new(method, url);
+    let answer = answered(method, url, headers, body, twice).await;
+    told.end(&answer);
+    answer
+}
+
+async fn answered(
     method: &str,
     url: &str,
     headers: &[(String, String)],
@@ -1141,6 +1266,21 @@ mod tests {
         assert_eq!(start("items 1-2/3"), None);
         assert_eq!(start("bytes -5/9"), None);
         assert_eq!(range_start(&[]), None);
+    }
+
+    #[test]
+    fn a_request_in_the_log_shows_no_key() {
+        let line = |url| shown("GET", url).0;
+        assert_eq!(
+            line("https://api.kick.com/public/v1/chat?token=abc"),
+            "Request GET api.kick.com/public/v1/chat"
+        );
+        assert_eq!(
+            line("https://discord.com/api/webhooks/1/secret"),
+            "Request GET discord.com"
+        );
+        assert_eq!(line("https://notkick.com/secret"), "Request GET notkick.com");
+        assert_eq!(line("not an address"), "Request GET HTTP");
     }
 
     #[test]

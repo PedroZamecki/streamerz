@@ -191,7 +191,7 @@ impl Engine {
                 SendError::NeedsPerson(_) if lost.is_some() => return Err(Failed::Unsure),
                 SendError::NeedsPerson(why) => return Err(Failed::NotSent(why)),
                 SendError::NotSent(_) => {
-                    crate::debug(format!("tiktok: a message waits ({why})"));
+                    crate::debug(format!("TikTok: a message waits ({why})"));
                     let secs = RETRY[(tries - 1).min(RETRY.len() - 1)];
                     let left = KEEP.saturating_sub(message.at.elapsed());
                     tokio::time::sleep(Duration::from_secs(secs).min(left)).await;

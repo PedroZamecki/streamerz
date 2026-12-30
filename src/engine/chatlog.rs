@@ -1391,6 +1391,13 @@ impl Engine {
         crate::host::chat();
     }
 
+    /// A note that a chat command (`/ban name`) failed. The log only says which: the rest is what somebody wrote.
+    pub(crate) fn chat_failed(&self, platform: &str, command: &str, error: &str) {
+        let first = command.split_whitespace().next().unwrap_or_default();
+        crate::warn(format!("{}: {first} failed: {error}", platform_name(platform)));
+        self.chat_note(platform, format!("{command}: {error}"));
+    }
+
     /// Whether `platform`'s chat is in the log.
     pub fn chat_has(&self, platform: &str) -> bool {
         self.st
@@ -2419,7 +2426,7 @@ impl Engine {
         };
         if crate::roles::get("kick").1 == me && crate::roles::set("kick", role, &me) {
             if role.moderates() {
-                crate::say(format!("kick: this account is a {} here", role.name()));
+                crate::say(format!("Kick: this account is a {} here", role.name()));
             }
             crate::host::changed();
         }
@@ -2730,7 +2737,7 @@ impl Engine {
                     Moderate::Timeout(_) if l.platform == "tiktok" => {}
                     _ => e.chat_remove(&l.platform, "", &l.user_id),
                 },
-                Err(err) => e.chat_note(&l.platform, format!("{what}: {}", plain_error(err))),
+                Err(err) => e.chat_failed(&l.platform, &what, &plain_error(err)),
             }
             done(r.map(|_| true));
         });
@@ -2835,7 +2842,7 @@ impl Engine {
                     match crate::slash::run(&e, &text, bot, fallback).await {
                         Ok(done) if !done.is_empty() => e.chat_note(p, done),
                         Ok(_) => {}
-                        Err(err) => e.chat_note(p, format!("{text}: {}", plain_error(&err))),
+                        Err(err) => e.chat_failed(p, &text, &plain_error(&err)),
                     }
                 });
                 continue;
@@ -2844,7 +2851,7 @@ impl Engine {
                 tokio::task::spawn_local(async move {
                     match crate::slash::run_kick(&e, &text).await {
                         Ok(done) => e.chat_note(p, done),
-                        Err(err) => e.chat_note(p, format!("{text}: {}", plain_error(&err))),
+                        Err(err) => e.chat_failed(p, &text, &plain_error(&err)),
                     }
                 });
                 continue;
@@ -2879,7 +2886,10 @@ impl Engine {
             self.chat_unlocal(seq);
         }
         let before = self.note_send(p, false);
-        crate::error(format!("{p}: a message was not confirmed ({about}; {before})"));
+        crate::error(format!(
+            "{}: a message was not confirmed ({about}; {before})",
+            platform_name(p)
+        ));
         self.chat_note(p, tr("chat.tiktok_unsure").to_string());
     }
 
@@ -2896,7 +2906,8 @@ impl Engine {
             drop(log);
             if let Some(since) = since {
                 crate::say(format!(
-                    "{p}: messages go through again, {failed} failed in {}",
+                    "{}: messages go through again, {failed} failed in {}",
+                    platform_name(p),
                     ago(since)
                 ));
             }
@@ -2926,7 +2937,11 @@ impl Engine {
         match r {
             Ok(()) => {
                 self.note_send(p, true);
-                crate::debug(format!("{p}: message sent in {} ms", started.elapsed().as_millis()));
+                crate::debug(format!(
+                    "{}: message sent in {} ms",
+                    platform_name(p),
+                    started.elapsed().as_millis()
+                ));
                 if let Some(seq) = local {
                     let e = self.clone();
                     tokio::task::spawn_local(async move {
@@ -2949,6 +2964,10 @@ impl Engine {
                             } else {
                                 format!("not sent: {p} dropped this comment (filtered by spam defense)")
                             };
+                            crate::warn(format!(
+                                "{}: took a message but never showed it in the chat",
+                                platform_name(p)
+                            ));
                             e.chat_note(p, note);
                         }
                     });
@@ -2959,7 +2978,10 @@ impl Engine {
                     self.chat_unlocal(seq);
                 }
                 let before = self.note_send(p, false);
-                crate::error(format!("{p}: a message was not sent: {err} ({about}; {before})"));
+                crate::error(format!(
+                    "{}: a message was not sent: {err} ({about}; {before})",
+                    platform_name(p)
+                ));
                 self.chat_note(p, format!("not sent: {err}"));
             }
         }

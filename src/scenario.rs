@@ -199,11 +199,11 @@ pub fn run(s: &Value) -> Outcome {
 fn run_in(s: &Value, name: String, http: Option<std::net::TcpListener>) -> Outcome {
     let debug = s["debug"] == true;
     if debug {
-        crate::set_debug_log(true);
+        crate::capture_debug(true);
     }
     let out = run_engine(s, name, http);
     if debug {
-        crate::set_debug_log(false);
+        crate::capture_debug(false);
     }
     out
 }

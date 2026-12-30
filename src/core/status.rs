@@ -306,6 +306,76 @@ pub fn summary(engine: &Rc<Engine>) -> Value {
         }).collect::<Vec<_>>()})
 }
 
+/// How things stand, in a line for the log: how long it has run, its memory, each connection and why one is down.
+pub fn state(engine: &Rc<Engine>) -> String {
+    let mut parts = vec![format!(
+        "running for {}",
+        crate::engine::chatlog::span(crate::crash::running_for())
+    )];
+    parts.extend(crate::crash::memory_mb().map(|mb| format!("{mb} MB")));
+    let connections = if crate::secrets::is_locked() {
+        parts.push("the keyring is locked".into());
+        Vec::new()
+    } else {
+        list(engine)
+    };
+    parts.extend(connections.iter().map(|connection| {
+        let state = if connection.up {
+            "connected".to_owned()
+        } else if connection.standby {
+            "waiting".to_owned()
+        } else {
+            let failed = failure(&connection.key).map(|f| {
+                let ago = crate::fmt::now_secs().saturating_sub(f["at"].as_u64().unwrap_or(0));
+                let kind = f["kind"].as_str().unwrap_or_default();
+                format!(" ({kind}, {} ago)", crate::engine::chatlog::span(ago))
+            });
+            format!("not connected{}", failed.unwrap_or_default())
+        };
+        format!("{} {state}", connection.name)
+    }));
+    parts.join(", ")
+}
+
+/// Puts how things stand in the log: soon after something failed, and now and then while there is anything to log.
+/// Asked for by the lines themselves, so an idle Streamerz does nothing for it.
+pub fn note(level: crate::Level) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const AFTER_FAILURE: u64 = 60;
+    const OTHERWISE: u64 = 600;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::crash::running_for();
+    let last = LAST.load(Ordering::Relaxed);
+    let every = if level >= crate::Level::Error {
+        AFTER_FAILURE
+    } else {
+        OTHERWISE
+    };
+    // The first minute is still connecting: its failures are told after it.
+    if now < last + every || now < AFTER_FAILURE || LAST.swap(now, Ordering::Relaxed) != last {
+        return;
+    }
+    if let Some(engine) = crate::engine::commands() {
+        let _ = engine.send(Box::new(|engine| {
+            crate::debug(format!("How things stand: {}", state(engine)));
+        }));
+    }
+}
+
+/// What this run starts with, for the log: enough to try the same elsewhere.
+pub fn start(engine: &Rc<Engine>) {
+    let config = engine.config();
+    let on = config.actions.actions.iter().filter(|action| action.enabled).count();
+    let parts = [
+        format!("Streamerz {}", crate::brand::VERSION),
+        crate::crash::system(),
+        format!("language {}", crate::i18n::active()),
+        format!("{on} of {} actions on", config.actions.actions.len()),
+        format!("{} commands", config.commands.len()),
+    ];
+    crate::say(format!("Started: {}", parts.join(", ")));
+}
+
 /// Write the settings now instead of when the debounce fires.
 pub fn save(engine: &Rc<Engine>) -> Result<Value, String> {
     crate::save(&engine.config()).map_err(|error| trf("ui.cant_save", &[("error", &error.to_string())]))?;

@@ -1,23 +1,18 @@
-//! Logs and crash reports, next to the settings file (`logs` folder): the current log, the last few
-//! ones gzipped, and a report for every panic. A report nobody has dealt with is offered at the next
-//! start as a prefilled GitHub issue.
+//! Crash reports, beside the logs (`logs.rs`): one for every panic, and for a run that ended without a word.
+//! A report nobody has dealt with is offered at the next start as a prefilled GitHub issue.
 
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Old logs kept (gzipped) and crash reports kept.
-const KEEP_LOGS: usize = 7;
+/// Crash reports kept.
 const KEEP_CRASHES: usize = 20;
-/// The current log stops growing here (a runaway loop shouldn't fill the disk).
-const LOG_MAX: u64 = 4 * 1024 * 1024;
 
 fn dir() -> PathBuf {
-    crate::config_path().with_file_name("logs")
+    crate::logs::folder()
 }
-
-static LOG: Mutex<Option<(std::fs::File, u64)>> = Mutex::new(None);
 
 /// How many of the last things done are kept.
 const STEPS: usize = 40;
@@ -47,7 +42,7 @@ pub fn step(text: &str) {
         private(&trail_text(t))
     };
     // Only once the log runs (a test or a tool has no run to describe).
-    if LOG.lock().is_ok_and(|l| l.is_some()) {
+    if crate::logs::running() {
         let _ = std::fs::write(dir().join("context.txt"), body);
     }
 }
@@ -62,7 +57,7 @@ pub fn fact(key: &'static str, value: &str) {
 }
 
 /// The system Streamerz runs on, in a line: what a bug may depend on.
-fn system() -> String {
+pub(crate) fn system() -> String {
     let mut parts = vec![format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)];
     if let Some(name) = std::fs::read_to_string("/etc/os-release").ok().and_then(|t| {
         t.lines()
@@ -100,10 +95,19 @@ fn display_description(windows: bool, wayland: bool, x11: bool) -> &'static str 
 }
 
 /// Resident memory in MB (Linux), for a report.
-fn memory_mb() -> Option<u64> {
+pub(crate) fn memory_mb() -> Option<u64> {
     let t = std::fs::read_to_string("/proc/self/statm").ok()?;
     let pages: u64 = t.split_whitespace().nth(1)?.parse().ok()?;
     Some(pages * 4096 / 1_000_000)
+}
+
+/// How long this run has lasted, in seconds.
+pub(crate) fn running_for() -> u64 {
+    STARTED
+        .lock()
+        .ok()
+        .and_then(|s| s.map(|i| i.elapsed().as_secs()))
+        .unwrap_or(0)
 }
 
 /// The context of a report: system, how long it ran, the state, then the last steps.
@@ -150,7 +154,6 @@ pub fn start() {
         return;
     }
     crate::comeback::start(&dir);
-    let latest = dir.join("latest.log");
     // The last run left its marker: it never got to quit. Whatever it said last is the report.
     let running = dir.join("running");
     // The trail was once taken for a report (an old bug): it isn't one.
@@ -175,29 +178,9 @@ pub fn start() {
     #[cfg(windows)]
     let _ = std::fs::remove_file(dir.join("stderr.log"));
     let _ = std::fs::write(&running, std::process::id().to_string());
-    if let Ok(old) = std::fs::read(&latest) {
-        if !old.is_empty() {
-            let stamp = std::fs::metadata(&latest)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            if z.write_all(&old).is_ok() {
-                if let Ok(gz) = z.finish() {
-                    let _ = std::fs::write(dir.join(format!("{stamp}.log.gz")), gz);
-                }
-            }
-        }
-    }
-    keep(&dir, "", "log.gz", KEEP_LOGS);
+    crate::logs::start(&dir);
     #[cfg(unix)]
     capture_stderr(&dir);
-    if let Ok(f) = std::fs::File::create(&latest) {
-        if let Ok(mut l) = LOG.lock() {
-            *l = Some((f, 0));
-        }
-    }
     std::panic::set_hook({
         let previous = std::panic::take_hook();
         Box::new(move |info| {
@@ -386,6 +369,7 @@ pub fn quit_after_restore() -> ! {
 
 fn finish_quit(code: i32) -> ! {
     crate::comeback::leave();
+    crate::logs::finish();
     crate::wait_for_saves();
     crate::hotkeys::release();
     crate::cleanup_first_words();
@@ -395,7 +379,7 @@ fn finish_quit(code: i32) -> ! {
 }
 
 /// Deletes the oldest files of `dir` named `prefix...ext`, keeping `n`.
-fn keep(dir: &Path, prefix: &str, ext: &str, n: usize) {
+pub(crate) fn keep(dir: &Path, prefix: &str, ext: &str, n: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<_> = rd
         .flatten()
@@ -408,31 +392,6 @@ fn keep(dir: &Path, prefix: &str, ext: &str, n: usize) {
     files.sort();
     for (_, p) in files.iter().take(files.len().saturating_sub(n)) {
         let _ = std::fs::remove_file(p);
-    }
-}
-
-/// One line of the log (already redacted).
-pub fn line(level: crate::Level, text: &str) {
-    let Ok(mut l) = LOG.lock() else { return };
-    if let Some((f, size)) = l.as_mut() {
-        if *size < LOG_MAX {
-            let t = format!(
-                "{} [{}] {text}\n",
-                crate::fmt::date(&crate::fmt::now(), "HH:mm:ss"),
-                level.tag()
-            );
-            *size += t.len() as u64;
-            let _ = f.write_all(t.as_bytes());
-        }
-    }
-}
-
-/// Flushes buffered log lines to `latest.log` (used on Error/Fatal and before crash reports).
-pub fn flush_log() {
-    if let Ok(mut l) = LOG.try_lock() {
-        if let Some((f, _)) = l.as_mut() {
-            let _ = f.flush();
-        }
     }
 }
 
@@ -467,31 +426,33 @@ fn text(info: &std::panic::PanicHookInfo<'_>, log: &[String]) -> String {
 }
 
 /// `text` with the user's home folder and credentials hidden.
-fn private(text: &str) -> String {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default();
-    let text = crate::error::redact(text);
-    if home.len() > 3 {
-        text.replace(&home, "~")
+pub(crate) fn private(text: &str) -> String {
+    without_home(&crate::error::redact(text)).into_owned()
+}
+
+/// `text` with the user's home folder hidden: it often has their name.
+pub(crate) fn without_home(text: &str) -> std::borrow::Cow<'_, str> {
+    static HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(|| {
+        std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default()
+    });
+    hide_home(text, home)
+}
+
+fn hide_home<'a>(text: &'a str, home: &str) -> std::borrow::Cow<'a, str> {
+    if home.len() > 3 && text.contains(home) {
+        text.replace(home, "~").into()
     } else {
-        text
+        text.into()
     }
 }
 
 fn report(info: &std::panic::PanicHookInfo<'_>) {
     // The log file says it too. Never waits: the panic may have come while writing a line.
-    if let Ok(mut l) = LOG.try_lock() {
-        if let Some((f, _)) = l.as_mut() {
-            let (what, at) = what_at(info);
-            let _ = writeln!(
-                f,
-                "{} [FATAL] {} ({at})",
-                crate::fmt::date(&crate::fmt::now(), "HH:mm:ss"),
-                private(&what)
-            );
-        }
-    }
+    let (what, at) = what_at(info);
+    crate::logs::last_line(crate::Level::Fatal, &format!("{} ({at})", private(&what)));
     let log = crate::log_tail_try(60);
     let body = text(info, &log);
     let dir = dir();
@@ -954,8 +915,8 @@ mod tests {
 
     #[test]
     fn the_home_folder_is_hidden() {
-        std::env::set_var("HOME", "/home/someone");
-        assert_eq!(private("at /home/someone/x.rs"), "at ~/x.rs");
+        assert_eq!(hide_home("at /home/someone/x.rs", "/home/someone"), "at ~/x.rs");
+        assert_eq!(hide_home("at /x.rs", "/"), "at /x.rs");
     }
 
     #[test]

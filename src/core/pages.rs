@@ -1995,6 +1995,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
             crate::update::restart_after_restore()
         }
         ("log", "open_folder") => Ok(super::log::open_folder()),
+        ("log", "save") => super::log::save(engine),
         ("backups", "open_folder") => open_folder(&crate::backup::root()),
         ("community", "card") => user_values(engine, id),
         ("community", "card_group") => card_group(engine, id),
