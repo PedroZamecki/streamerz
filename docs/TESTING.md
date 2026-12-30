@@ -561,3 +561,35 @@ keyboard.
   explicit. `target/fast/Streamerz --scenario tests/scenarios` passed all 197.
 - No live chat posts, native Windows run of these diagnostics, signing, store, release packaging or
   GitHub-only checks in this pass.
+
+## Release checks for 1.17.2, 2026-12-30
+
+- `python3 -P dev/check.py --windows` passed all 21 steps on Linux, including 2,207 core and
+  workspace tests (23 ignored), 317 frontend tests, Voice, Clippy, locale and workflow checks,
+  extension packaging, the history scan and the MSVC cross-check. The first audit reported
+  RUSTSEC-2026-0741. After `cargo update -p zvariant --precise 5.15.2` the audit passed with
+  13 allowed warnings. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` passed.
+- `STREAMERZ_VERSION=v1.17.2 cargo build --release --locked` and
+  `cargo build --release --locked --manifest-path voice/Cargo.toml` passed.
+  `target/release/Streamerz --scenario tests/scenarios` passed all 197.
+  `sh dev/appimage.sh v1.17.2`, `dev/packages.sh v1.17.2` and `bash dev/check-packages.sh`
+  passed for the standalone program, AppImage and zsync file, deb, rpm, Arch and Flatpak repository.
+  Both `dpkg-deb` and `rpm` read version 1.17.2.
+- After `cargo build --profile fast --features dev-ui`, `python3 -P dev/ui-smoke.py` passed in
+  English and with `--locale pt_BR` on display 99. `python3 -P dev/crash.py target/release/Streamerz`
+  reconnected to the OBS fixture in 0.3 to 0.4 s, kept three reports and stayed closed after
+  a fourth crash and after quit.
+- `python3 -P dev/hidden.py` compared the published 1.17.1 and this build in private profiles.
+  Hidden RSS went from 6.3 to 6.2 MB alone, from 13.1 to 13.2 MB with the OBS fixture and
+  stayed at 6.2 MB with Kick only. Idle CPU was 0.00% in every case.
+- In both component repositories, `scripts/commits.sh origin/main..HEAD`, `git diff --check origin/main`
+  and `actionlint` passed. The extension checks above passed again for 1.7.3.
+  In the OBS repository, `shellcheck scripts/*.sh .githooks/*`, the 11 script tests and
+  `cmake --build build --parallel 3` passed. Under Xvfb with software rendering,
+  `ctest --test-dir build --output-on-failure --timeout 300` passed 21 of 22.
+  The timing check in `face clip set` failed intermittently during compilation. Once the builds
+  finished, `ctest --test-dir build -R '^face clip set$' --repeat until-fail:3` passed three
+  times in a row without changing the test or its limits.
+- No live chat posts or combined live Twitch and OBS measurement. Native Windows execution of the
+  final changes, packaging the OBS DLL with the Linux module, signing, store submissions and
+  GitHub artifact reuse were outside these local checks.
