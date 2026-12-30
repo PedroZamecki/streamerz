@@ -151,9 +151,11 @@ pub fn start(dir: &Path) {
         *log = Some(writer);
     }
     let dir = dir.to_owned();
-    let _ = std::thread::Builder::new()
-        .name("log".into())
-        .spawn(move || put_away(&dir));
+    let _ = std::thread::Builder::new().name("log".into()).spawn(move || {
+        // The start needs the disk now. Cut short here, the next start does it.
+        std::thread::sleep(Duration::from_secs(3));
+        put_away(&dir);
+    });
 }
 
 pub fn running() -> bool {
@@ -272,6 +274,10 @@ pub struct Session {
 
 /// The logs in `dir`, the newest first.
 pub fn sessions(dir: &Path) -> Vec<Session> {
+    // Asked for right after a start: the last run is wanted now.
+    if dir.join(ENDED).exists() {
+        put_away(dir);
+    }
     let mut past: Vec<i64> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -614,7 +620,6 @@ mod tests {
         log.put(Level::Info, "after", &at(29, 23, 2));
         let (now, _) = text(&dir.join(LATEST), 0).unwrap();
         assert!(now.starts_with("# 2026-12-29") && now.contains("1 lines came too fast") && now.contains("after"));
-        put_away(&dir);
         let list = sessions(&dir);
         assert_eq!(list.len(), 2);
         let (old, _) = text(&file(&dir, &list[1].id).unwrap(), 0).unwrap();
