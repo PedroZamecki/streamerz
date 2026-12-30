@@ -448,13 +448,24 @@ pub(crate) fn private(text: &str) -> String {
 
 /// `text` with the user's home folder hidden: it often has their name.
 pub(crate) fn without_home(text: &str) -> std::borrow::Cow<'_, str> {
-    static HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let home = HOME.get_or_init(|| {
-        std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_default()
+    static HOMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let homes = HOMES.get_or_init(|| {
+        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
+        let short = std::env::var("TEMP").ok().and_then(|temp| short_home(&temp));
+        home.into_iter().chain(short).collect()
     });
-    hide_home(text, home)
+    homes
+        .iter()
+        .fold(text.into(), |text, home| match hide_home(&text, home) {
+            std::borrow::Cow::Owned(hidden) => hidden.into(),
+            std::borrow::Cow::Borrowed(_) => text,
+        })
+}
+
+/// The home folder as Windows shortens it for a long name, which is how its Temp folder is often written.
+fn short_home(temp: &str) -> Option<String> {
+    let (home, _) = temp.split_once(r"\AppData\")?;
+    home.contains('~').then(|| home.to_owned())
 }
 
 fn hide_home<'a>(text: &'a str, home: &str) -> std::borrow::Cow<'a, str> {
@@ -988,6 +999,9 @@ mod tests {
         ] {
             assert_eq!(hide_home(text, home_folder), hidden);
         }
+        let short = short_home(r"C:\Users\USERCO~1\AppData\Local\Temp").unwrap();
+        assert_eq!(hide_home(r"at C:\Users\USERCO~1\x", &short), r"at ~\x");
+        assert_eq!(short_home(r"C:\Users\user\AppData\Local\Temp"), None);
     }
 
     #[test]
