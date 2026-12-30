@@ -49,7 +49,6 @@ struct PageStamp {
     as_broadcaster: [bool; 4],
     viewers: [Option<u64>; 4],
     modes: [Option<crate::engine::ChatModes>; 2],
-    bridge_feeds: [Option<bool>; 2],
     tiktok_ready: bool,
     tiktok_user: String,
     tiktok_avatar: String,
@@ -725,7 +724,7 @@ fn look_with(engine: &Rc<Engine>, config: &crate::Config, roles: &[(u8, String);
         crate::i18n::active(),
         (roles, crate::core::moderation_tiktok::chat_rights()),
         crate::twitch::badge_changes(),
-        (engine.moderator_bridge.raid_channels(), sources),
+        sources,
     ));
     (hash, has_sources)
 }
@@ -759,18 +758,6 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
         let list = badges(engine, line, show.badges);
         if !list.is_empty() {
             put("badges", list.into());
-        }
-    }
-    if let Some(source) = &line.raid_source {
-        let key = if line.tag == tr("chat.tag.first") {
-            "chat.tag.first_raider"
-        } else {
-            "chat.tag.raider"
-        };
-        put("raidTag", tr(key).into());
-        put("raidSource", source.as_ref().into());
-        if let Some(channel) = engine.moderator_bridge.raid_channel(source) {
-            put("raidChannel", channel.into());
         }
     }
     if let Some(source) = &line.source_channel {
@@ -854,9 +841,6 @@ pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
     let mut model = line_model(engine, line, youtube_tag, false, &show);
     if let Some(model) = model.as_object_mut() {
         model.remove("seq");
-        model.remove("raidTag");
-        model.remove("raidSource");
-        model.remove("raidChannel");
         model.remove("acts");
         if let Some(ch) = model.get_mut("sourceChannel").and_then(Value::as_object_mut) {
             ch.remove("avatar");
@@ -1352,7 +1336,6 @@ fn texts() -> Value {
     texts["block"] = tr("chat.act_block").into();
     // Kept out of the macro above, which is at its size limit.
     for (key, text) in [
-        ("browserModeration", tr("chat.browser_moderation")),
         ("paused", tr("chat.paused_new")),
         ("disconnected", tr("chat.disconnected")),
         ("reconnect", tr("chat.reconnect")),
@@ -1480,17 +1463,9 @@ fn read_page(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         (role as u8, me)
     });
     let viewers_raw = engine.chat_viewers();
-    let bridge_feeds = [
-        engine.moderator_bridge.feed("twitch"),
-        engine.moderator_bridge.feed("youtube"),
-    ];
     let pins_raw = engine.chat_pins();
     let polls_raw = engine.chat_polls();
-    let no_dynamic = pins_raw.is_empty()
-        && polls_raw.is_empty()
-        && engine.held().is_empty()
-        && engine.moderator_bridge.held().is_empty()
-        && engine.moderator_bridge.raid_channels().is_empty();
+    let no_dynamic = pins_raw.is_empty() && polls_raw.is_empty() && engine.held().is_empty();
     let look_stamp = LookStamp {
         links_rev: super::links::revision(),
         emotes_rev: crate::emotes::REV.load(std::sync::atomic::Ordering::Relaxed),
@@ -1508,7 +1483,6 @@ fn read_page(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         as_broadcaster: PLATFORMS.map(|platform| engine.sends_as_broadcaster(platform)),
         viewers: viewers_raw,
         modes: engine.chat_modes(),
-        bridge_feeds,
         tiktok_ready: engine.tiktok_bridge.ready(),
         tiktok_user: engine.tiktok_bridge.user(),
         tiktok_avatar: engine.tiktok_bridge.avatar(),
@@ -1745,21 +1719,11 @@ fn read_page(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             })
         })
         .collect();
-    let mut held = if hidden_ids.contains(&"twitch") {
+    let held = if hidden_ids.contains(&"twitch") {
         Vec::new()
     } else {
         held_of(engine)
     };
-    if !hidden_ids.contains(&"youtube") {
-        let no_yt = config.youtube.broadcaster.is_none();
-        held.extend(engine.moderator_bridge.held().into_iter().map(|mut message| {
-            message["title"] = tr("chat.browser_youtube_held").into();
-            message["allow"] = tr("chat.held_approve").into();
-            message["deny"] = tr("chat.held_ban").into();
-            message["cannotBan"] = (no_yt || message["userId"] == "").into();
-            message
-        }));
-    }
     let any_viewers = viewers_raw.iter().any(|v| v.is_some());
     let sum_viewers: u64 = viewers_raw.iter().flatten().copied().sum();
     let total_viewers = any_viewers.then(|| compact_viewers(sum_viewers));
@@ -1781,8 +1745,6 @@ fn read_page(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "platforms": list, "connected": connected, "history": window.chat.save_history && !memory_saver,
         "historyDisabled": history_off,
         "canEnableHistory": !memory_saver,
-        "browserModerationEnabled": !config.moderator_bridge_token.is_empty(),
-        "browserFeeds": {"twitch": bridge_feeds[0], "youtube": bridge_feeds[1]},
         "quickActions": {"global": quick_actions(&config, QUICK_SCOPES[0]), "message": quick_actions(&config, QUICK_SCOPES[2]), "event": quick_actions(&config, QUICK_SCOPES[3])},
         "pins": pins, "polls": polls, "held": held, "totalViewers": total_viewers, "viewersBreakdown": viewers_breakdown,
         "modes": modes, "fadeIn": window.chat.fade_in, "stillEmotes": window.chat_still_emotes, "hoverPause": !window.chat_no_hover_pause, "me": my_names(&config),
@@ -1921,39 +1883,11 @@ pub async fn request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Stri
         "mode" => set_mode(engine, request),
         "quick" => run_quick_action(engine, request),
         // A message AutoMod held: let it through or keep it out.
-        "browser_setup" => {
-            if request["shown"] == false {
-                crate::moderator_bridge::disable(engine);
-                return accepted();
-            }
-            if request["confirmed"] != true {
-                let yes = crate::host::confirm(
-                    tr("chat.browser_permission").into(),
-                    tr("dialogs.cancel"),
-                    tr("btn.set_up"),
-                );
-                if !yes.await.unwrap_or(false) {
-                    return accepted();
-                }
-            }
-            let setup = crate::moderator_bridge::setup(engine)?;
-            let folder = setup["folder"].as_str().unwrap_or_default();
-            super::prompts::notice(
-                tr("chat.browser_moderation").into(),
-                trf("chat.browser_instructions", &[("folder", folder)]),
-            );
-            crate::host::prompts_changed();
-            Ok(setup)
-        }
         "held" => {
             let id = request["msgId"].as_str().unwrap_or_default();
             let allow = request["allow"]
                 .as_bool()
-                .ok_or_else(|| tr("chat.browser_decision_required").to_owned())?;
-            if request["platform"] == "youtube" {
-                crate::moderator_bridge::decide(engine, id, allow, request["confirmed"] == true).await?;
-                return accepted();
-            }
+                .ok_or_else(|| tr("chat.held_decision_required").to_owned())?;
             if !engine.held().iter().any(|h| h["msgId"] == id) {
                 return Err("that message isn't held anymore".into());
             }

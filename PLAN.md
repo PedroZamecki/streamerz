@@ -567,7 +567,6 @@ Spotify and music:
 `docs/MODERATION-FEASIBILITY.md` has what each platform allows. Later, in a version of its own: Add Moderator and Remove
 Moderator on TikTok, captured from TikTok's own request on the user's live and tried only on a second test account.
 
-- [ ] Verify Twitch and YouTube moderation in signed-in moderator tabs on live test channels.
 - [ ] Add Kick moderation actions and available activity, and investigate authenticated access to its dashboard lists and settings.
 - [ ] Verify TikTok's authenticated LIVE moderation lists and actions, and integrate the verified capabilities through the browser bridge. Mute, unmute and block are integrated (endpoints read from TikTok's web bundle: `/webcast/room/silence/`, `/webcast/room/unsilence/`, `/webcast/room/kick/user/`, rights from `/webcast/user/` `user_attr`); left: a live test on a moderated live, and the lists.
 - [ ] Build the moderation workspace with shared controls, verify narrow and wide screenshots, test MCP and real services where available, and record results.

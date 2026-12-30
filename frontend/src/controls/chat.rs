@@ -1481,8 +1481,8 @@ impl ChatView {
                 }
                 cx.notify();
             }
-            "act" | "mode" | "quick" | "show" | "view" | "held" | "browser_setup" | "favorite" | "sender"
-            | "card-open" | "prefetch" | "reconnect" => {
+            "act" | "mode" | "quick" | "show" | "view" | "held" | "favorite" | "sender" | "card-open" | "prefetch"
+            | "reconnect" => {
                 if let Some(err) = err.as_ref().filter(|_| failed) {
                     super::notice::raise(err, window, cx);
                 }
@@ -2903,15 +2903,7 @@ impl ChatView {
             .children(logo)
             .child(body);
         let mut column = div().flex().flex_col().w_full().min_w_0().gap(px(SPACE_XS));
-        if let Some(tag) = line["raidTag"].as_str().or_else(|| line["tag"].as_str()) {
-            let raid_tip = line["raidChannel"]
-                .as_str()
-                .map(|channel| crate::i18n::trf("chat.raid_channel", &[("channel", channel)]))
-                .or_else(|| {
-                    line["raidSource"]
-                        .as_str()
-                        .map(|id| crate::i18n::trf("chat.raid_source", &[("id", id)]))
-                });
+        if let Some(tag) = line["tag"].as_str() {
             column = column.child(
                 div()
                     .id(("line-highlight", at))
@@ -2922,10 +2914,7 @@ impl ChatView {
                             .and_then(|hex| crate::theme::text_from(hex, cx))
                             .unwrap_or(muted),
                     )
-                    .child(tag.to_owned())
-                    .when_some(raid_tip, |el, tip| {
-                        el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    }),
+                    .child(tag.to_owned()),
             );
         }
         if let Some(reply) = line["reply"].as_object() {
@@ -3657,10 +3646,6 @@ impl ChatView {
                     .xsmall()
                     .icon(Icon::empty().path(format!("icons/{icon}.svg")))
                     .label(label)
-                    .disabled(if allow { held["canApprove"] == false } else { held["cannotBan"] == true })
-                    .when(allow && held["canApprove"] == false, |button| {
-                        button.tooltip(crate::i18n::tr("chat.browser_cannot_approve"))
-                    })
                     .on_click(move |_, _, _| {
                         send(json!({"request": "StreamerzChat", "op": "held", "platform": platform, "msgId": id, "allow": allow, "id": "chat:held"}));
                     })
@@ -4491,7 +4476,11 @@ impl Render for ChatView {
             .flex_shrink_0()
             .when(present(chat).next().is_some(), |bar| bar.child(shows))
             .when(has_quick_actions(&chat["quickActions"]["global"]), |bar| {
-                bar.child(quick_button("chat-quick-actions", chat["quickActions"]["global"].clone(), json!({"scope":"global"})))
+                bar.child(quick_button(
+                    "chat-quick-actions",
+                    chat["quickActions"]["global"].clone(),
+                    json!({"scope":"global"}),
+                ))
             })
             .when(!narrow, |bar| {
                 bar.child(
@@ -4505,21 +4494,31 @@ impl Render for ChatView {
                         .when(chat["connected"] == true, |hint| hint.child(text("hint"))),
                 )
             })
-            .when(chat["connected"] == true, |bar| bar.child(
-                action("message-all", text("messageAll"), "megaphone")
-                    .disabled(self.message_platforms().next().is_none())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.reply = None;
-                        view.message_all(window, cx);
-                    })),
-            ))
-            .when(history_off && chat["connected"] == false && chat["canEnableHistory"] == true, |bar| {
-                bar.child(history_button(&text("enableHistory"), &text("historyOffAbout")))
+            .when(chat["connected"] == true, |bar| {
+                bar.child(
+                    action("message-all", text("messageAll"), "megaphone")
+                        .disabled(self.message_platforms().next().is_none())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.reply = None;
+                            view.message_all(window, cx);
+                        })),
+                )
             })
-            .child(Button::new("chat-floating").small().ghost().icon(Icon::empty().path("icons/app-window.svg"))
-                .accessibility_label(crate::i18n::tr("floating.title").to_owned())
-                .tooltip(crate::i18n::tr("floating.title").to_owned())
-                .on_click(|_,_,_|send(json!({"request":"StreamerzCoreView","domain":"floating_chat","id":"chat:floating"}))))
+            .when(
+                history_off && chat["connected"] == false && chat["canEnableHistory"] == true,
+                |bar| bar.child(history_button(&text("enableHistory"), &text("historyOffAbout"))),
+            )
+            .child(
+                Button::new("chat-floating")
+                    .small()
+                    .ghost()
+                    .icon(Icon::empty().path("icons/app-window.svg"))
+                    .accessibility_label(crate::i18n::tr("floating.title").to_owned())
+                    .tooltip(crate::i18n::tr("floating.title").to_owned())
+                    .on_click(|_, _, _| {
+                        send(json!({"request":"StreamerzCoreView","domain":"floating_chat","id":"chat:floating"}))
+                    }),
+            )
             .child(
                 Button::new("chat-options")
                     .small()
@@ -4538,37 +4537,11 @@ impl Render for ChatView {
                         send(json!({"request": "StreamerzCoreView", "domain": "chat_options", "id": "chat:options"}));
                     }),
             )
-            .child({
-                let enabled = chat["browserModerationEnabled"] == true;
-                let title = if enabled { crate::i18n::tr("chat.browser_disable").to_owned() } else { text("browserModeration") };
-                let mut tip = title.clone();
-                let feeds = ["twitch", "youtube"].map(|platform| chat["browserFeeds"][platform].as_bool());
-                if enabled {
-                    for (platform, state) in ["Twitch", "YouTube"].into_iter().zip(feeds) {
-                        let key = match state {
-                            Some(true) => "chat.browser_feed_ready",
-                            Some(false) => "chat.browser_feed_waiting",
-                            None => "chat.browser_feed_off",
-                        };
-                        tip.push('\n');
-                        tip.push_str(&crate::i18n::trf(key, &[("platform", platform)]));
-                    }
-                }
-                let health = if feeds.contains(&Some(true)) { "up" } else if enabled { "busy" } else { "off" };
-                let (_, color) = super::health::appearance(health, cx);
-                Button::new("browser-moderation")
-                    .small()
-                    .h(px(CONTROL_HEIGHT))
-                    .icon(Icon::empty().path("icons/shield.svg").text_color(color))
-                    .accessibility_label(title.clone())
-                    .tooltip(tip)
-                    .on_click(move |_, _, _| {
-                        send(json!({"request": "StreamerzChat", "op": "browser_setup", "shown": !enabled, "id": "chat:browser_setup"}));
-                    })
-            })
-            .when(!self.lines.is_empty(), |bar| bar.child(action("chat-clear", text("clear"), "eraser").on_click(|_, _, _| {
-                send(json!({"request": "StreamerzChat", "op": "clear", "id": "chat:clear"}));
-            })));
+            .when(!self.lines.is_empty(), |bar| {
+                bar.child(action("chat-clear", text("clear"), "eraser").on_click(|_, _, _| {
+                    send(json!({"request": "StreamerzChat", "op": "clear", "id": "chat:clear"}));
+                }))
+            });
         let mut page = div().size_full().flex().flex_col().gap(px(SPACE_SM)).body().child(bar);
         if let Some(notice) = &self.notice {
             page = page.child(super::notice::warn("chat-notice", notice, cx));

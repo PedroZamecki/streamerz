@@ -49,7 +49,6 @@ mod listen;
 mod logs;
 mod mcp;
 mod midi;
-mod moderator_bridge;
 mod mp4;
 mod notify;
 mod oauth;
@@ -263,8 +262,6 @@ pub struct Config {
     /// This installation's secret behind the tokens overlay pages call back with (`overlays::token`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     overlay_key: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    moderator_bridge_token: String,
     user_globals: model::Obj,
     /// When each persisted global was last written (ISO 8601).
     global_writes: model::Obj,
@@ -404,7 +401,6 @@ impl Default for Config {
             voices: voice::Settings::default(),
             overlay_controls: Map::new(),
             overlay_key: String::new(),
-            moderator_bridge_token: String::new(),
             user_globals: Map::new(),
             global_writes: Map::new(),
             websockets: servers::WsSettings::default(),

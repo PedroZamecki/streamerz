@@ -122,30 +122,12 @@ fn record(platform: &str, user: &str, text: &str, rule: &str, outcome: &str) -> 
     id
 }
 
-pub(crate) fn browser_review(ban: bool) -> u64 {
-    record(
-        "youtube",
-        "",
-        "",
-        tr(if ban { "chat.held_ban" } else { "chat.held_approve" }),
-        "moderation.result_pending",
-    )
-}
-
-pub(crate) fn browser_resolved_elsewhere() {
-    record("youtube", "", "", tr("chat.held_approve"), "moderation.result_external");
-}
-
 pub(crate) fn complete(id: u64, result: Result<bool, &str>) {
     match result {
         Ok(true) => set_result(id, "moderation.result_succeeded", None),
         Ok(false) => set_result(id, "moderation.result_simulated", None),
         Err(error) => set_result(id, "moderation.result_failed", Some(error)),
     }
-}
-
-pub(crate) fn unknown(id: u64) {
-    set_result(id, "moderation.result_unknown", None);
 }
 
 fn set_result(id: u64, outcome: &str, detail: Option<&str>) {
@@ -697,29 +679,6 @@ mod tests {
 
     fn obj(value: Value) -> Obj {
         value.as_object().cloned().unwrap_or_default()
-    }
-
-    #[test]
-    fn results_replace_pending_rows_and_external_approval_keeps_held_text_private() {
-        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        STATE.with_borrow_mut(|state| *state = State::default());
-        let id = browser_review(false);
-        assert_eq!(
-            STATE.with_borrow(|state| state.log[0]["outcome"].clone()),
-            "moderation.result_pending"
-        );
-        complete(id, Err("Approval unavailable"));
-        assert_eq!(
-            STATE.with_borrow(|state| state.log[0]["outcome"].clone()),
-            "moderation.result_failed"
-        );
-        browser_resolved_elsewhere();
-        STATE.with_borrow_mut(|state| {
-            assert_eq!(state.log[0]["outcome"], "moderation.result_external");
-            assert_eq!(state.log[0]["text"], "");
-            assert_eq!(state.log[0]["user"], "");
-            *state = State::default();
-        });
     }
 
     fn hits(rule: &Rule, text: &str) -> bool {

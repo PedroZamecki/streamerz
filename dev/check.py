@@ -82,7 +82,7 @@ def plan(args, root, python):
     scripts = [
         ["git", "diff", "--check"],
         [python, "-P", "dev/locale.py", "check"],
-        ["node", "--test", "dev/tiktok-extension.test.mjs", "dev/moderation-extension.test.mjs"],
+        ["node", "--test", "dev/tiktok-extension.test.mjs"],
         ["node", "--test", "dev/stream-check.test.mjs"],
         ["node", "--test", "dev/overlays-client.test.mjs", "dev/overlays-examples.test.mjs"],
         ["node", "dev/test-subathon-overlay.cjs"],
