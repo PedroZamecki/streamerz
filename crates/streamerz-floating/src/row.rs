@@ -120,8 +120,10 @@ enum What {
     Word(Said),
     /// An emote with the ones that go on top of it.
     Pictures(Vec<Rc<Picture>>),
-    /// A mention of the user, or the channel a shared chat's message comes from.
-    Chip(Option<Rc<Picture>>, Word, Ink, f32),
+    /// A mention of the user.
+    Chip(Word, Ink, f32),
+    /// The channel a shared chat's message comes from, with the platform's logo at its bottom right.
+    Channel(Rc<Picture>, Option<Rc<Picture>>),
     /// A badge that is a label: its picture, its words, its colour and its edge's.
     Pill(Option<Sign>, Option<Word>, Ink, Option<Ink>),
     /// The place of a picture that is on its way.
@@ -227,9 +229,8 @@ impl Line<'_> {
             self.push(icon.w as f32, icon.h as f32, What::Pictures(vec![icon]));
         }
     }
-    fn chip(&mut self, icon: Option<Rc<Picture>>, word: Word, line: f32, ink: Ink, pad: f32) {
-        let icon_room = icon.as_ref().map_or(0., |i| i.w as f32 + self.style.u(XS));
-        self.push(word.w + icon_room + pad * 2., line, What::Chip(icon, word, ink, pad));
+    fn chip(&mut self, word: Word, line: f32, ink: Ink, pad: f32) {
+        self.push(word.w + pad * 2., line, What::Chip(word, ink, pad));
     }
     /// A badge `side` tall: its picture, its place while it comes, or a sign for one that won't.
     fn badge(&mut self, badge: &Value, file: File, side: f32, plain: Ink) {
@@ -476,17 +477,27 @@ impl Pen<'_> {
                     }
                 }
             }
-            What::Chip(icon, word, letters, pad) => {
-                let round = if icon.is_some() { h / 2. } else { s.u(6.) };
+            What::Chip(word, letters, pad) => {
+                let round = s.u(6.);
                 self.canvas.fill(area, round, ink(tones.muted), 255, None);
                 self.canvas.fill(area, round, ink(tones.border), 255, Some(1.));
-                let mut x = px + pad;
-                if let Some(icon) = icon {
-                    self.still(icon, x, py + (h - icon.h as f32) / 2.);
-                    x += icon.w as f32 + s.u(XS);
-                }
                 let y = py + (h - word.line) / 2.;
-                self.text.draw(&mut self.canvas, word, x, y, *letters);
+                self.text.draw(&mut self.canvas, word, px + pad, y, *letters);
+            }
+            What::Channel(face, logo) => {
+                // Until its picture is here, or when it has none, `face` is a sign on a disc.
+                let area = Area::new(area.x, area.y, area.h, area.h);
+                self.canvas.fill(area, h / 2., ink(tones.muted), 255, None);
+                self.still(face, px + (h - face.w as f32) / 2., py + (h - face.h as f32) / 2.);
+                if let Some(logo) = logo {
+                    let (x, y) = (
+                        px as i32 + area.w - logo.w + s.u(2.) as i32,
+                        py as i32 + area.h - logo.h + s.u(1.) as i32,
+                    );
+                    let rim = Area::new(x - 1, y - 1, logo.w + 2, logo.h + 2);
+                    self.canvas.fill(rim, s.u(3.), ink(tones.background), 255, None);
+                    self.still(logo, x as f32, y as f32);
+                }
             }
             What::Pill(sign, word, back, edge) => {
                 self.canvas.fill(area, h / 2., *back, 255, None);
@@ -733,10 +744,30 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
         let word = l.text.word(line["time"].as_str().unwrap_or_default(), time_font);
         l.shaped(word, time_font, time_ink, false, None);
     };
+    let shared = line["sourceChannel"].is_object();
+    // A message from another channel of a shared chat has that channel's picture there, the logo on it.
     let logo = |l: &mut Line| {
         l.part = Part::Platform;
         let path = format!("brands/{}.svg", line["platform"].as_str().unwrap_or_default());
-        l.icon(&path, sized(d.platform.size, small), plain);
+        let side = sized(d.platform.size, small);
+        if !shared {
+            return l.icon(&path, side, plain);
+        }
+        let shape = Fit {
+            square: true,
+            round: true,
+            still: true,
+            ..fit(side)
+        };
+        let picture = match file(&line["sourceChannel"]["avatar"]) {
+            File::Here(path) => l.pictures.file(path, shape),
+            _ => None,
+        };
+        let face = picture.or_else(|| l.pictures.icon("icons/users.svg", (side * 0.6) as i32, quiet));
+        if let Some(face) = face {
+            let mark = l.pictures.icon(&path, (side * 0.55) as i32, plain);
+            l.push(side, side, What::Channel(face, mark));
+        }
     };
     let face = |l: &mut Line, side: f32| {
         l.part = Part::Avatar;
@@ -808,18 +839,8 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
 
     // The name and what comes with it.
     l.room = head_room;
-    if let Some(name) = line["sourceChannel"]["name"].as_str().filter(|n| !n.is_empty()) {
-        l.part = Part::Platform;
-        let icon = l.pictures.icon("icons/users.svg", s.u(12.) as i32, quiet);
-        let caption = Font {
-            size: small_text,
-            line: body.line,
-            bold: false,
-            italic: false,
-            family: 0,
-        };
-        let word = l.text.cut(name, caption, l.room / 2.);
-        l.chip(icon, word, body.line, quiet, s.u(6.));
+    if shared && !has_logo {
+        logo(&mut l);
     }
     let badges = |l: &mut Line, after: bool| {
         l.part = Part::Badges;
@@ -832,7 +853,13 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
     for part in order {
         match part {
             Part::Time if has_time && d.time.align != Align::Right => time(&mut l),
-            Part::Platform if has_logo => logo(&mut l),
+            Part::Platform if has_logo => {
+                logo(&mut l);
+                // The logo sticks out of the channel's picture.
+                if let Some(mark) = l.pieces.last_mut().filter(|_| shared) {
+                    mark.w += s.u(2.);
+                }
+            }
             Part::Avatar if has_avatar && !aside => face(&mut l, sized(d.avatar.size, name_font.line)),
             Part::Badges if has_badges => badges(&mut l, false),
             Part::Name if !name.is_empty() && !d.name.hide => {
@@ -959,13 +986,7 @@ pub fn draw(line: &Value, width: i32, style: &Style, text: &mut Text, pictures: 
                     continue;
                 }
                 let shaped = l.text.word(&cased(&d.message, name), words);
-                l.chip(
-                    None,
-                    shaped,
-                    words.line,
-                    readable(tones.foreground, tones.muted),
-                    s.u(XS),
-                );
+                l.chip(shaped, words.line, readable(tones.foreground, tones.muted), s.u(XS));
                 l.words(&word[name.len()..], body, plain, true);
             }
         } else if let Some(emote) = part["e"].as_str() {

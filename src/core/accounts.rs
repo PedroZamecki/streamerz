@@ -602,10 +602,11 @@ async fn channel_profile(engine: &Rc<Engine>, p: P, channel: &str) -> (Option<St
                     ("Client-Id".to_owned(), crate::twitch::client_id()),
                     ("Authorization".to_owned(), format!("Bearer {token}")),
                 ];
+                let (by, who) = twitch_who(clean);
                 let url = format!(
-                    "{}/users?login={}",
+                    "{}/users?{by}={}",
                     crate::twitch::HELIX_URL,
-                    crate::commands::url_encode(clean)
+                    crate::commands::url_encode(who)
                 );
                 if let Ok(reply) = crate::http::request("GET", &url, &headers, b"").await {
                     if let Ok(v) = serde_json::from_slice::<Value>(&reply.body) {
@@ -724,9 +725,10 @@ pub fn remember_channel_profile(platform: &str, channel: &str, url: Option<&str>
 
 /// twitch.tv's public query for a channel's display name and picture. The name goes in as a quoted
 /// string, so a quote or brace typed in the channel box can't change the query.
-fn twitch_public_query(login: &str) -> String {
-    let name = serde_json::to_string(login).unwrap_or_else(|_| "\"\"".into());
-    json!({"query": format!("{{ user(login: {name}) {{ displayName profileImageURL(width: 150) }} }}")}).to_string()
+fn twitch_public_query(channel: &str) -> String {
+    let (by, who) = twitch_who(channel);
+    let name = serde_json::to_string(who).unwrap_or_else(|_| "\"\"".into());
+    json!({"query": format!("{{ user({by}: {name}) {{ displayName profileImageURL(width: 150) }} }}")}).to_string()
 }
 
 /// Kick's public channel page for `channel`, the name encoded so it stays one path segment (a slug is
@@ -745,6 +747,64 @@ fn channel_key(p: P, name: &str) -> String {
         "{}:chan:{}",
         p.slug(),
         name.trim().trim_start_matches('@').to_lowercase()
+    )
+}
+
+/// Which field of Twitch's users finds this channel, and its value: "id:123" is an account id (no
+/// login has a colon), anything else a login.
+fn twitch_who(channel: &str) -> (&'static str, &str) {
+    channel.strip_prefix("id:").map_or(("login", channel), |id| ("id", id))
+}
+
+/// Keep a channel's picture and name as a lookup would, without writing them to disk.
+#[cfg(test)]
+pub(crate) fn keep_channel_for_test(platform: &str, channel: &str, url: &str, name: &str) {
+    let key = channel_key(P::from_slug(platform).unwrap(), channel);
+    let mut all = avatars();
+    if !all.is_object() {
+        all = json!({});
+    }
+    all[key] = json!([url, crate::fmt::now_secs(), name]);
+    AVATARS.with_borrow_mut(|kept| *kept = Some(all));
+}
+
+/// How a Shared Chat's channel is looked up: by its id where there is one, since anonymous reading gets
+/// only that and a login can change hands.
+pub fn source_who(platform: &str, source: &crate::engine::chatlog::SourceChannel) -> String {
+    if platform == "twitch" && !source.id.is_empty() && source.id.bytes().all(|b| b.is_ascii_digit()) {
+        format!("id:{}", source.id)
+    } else if source.login.is_empty() {
+        source.name.clone()
+    } else {
+        source.login.clone()
+    }
+}
+
+/// The address of a channel's picture, if it was looked up already.
+pub fn channel_picture_url(platform: &str, channel: &str) -> Option<String> {
+    let entry = kept(&channel_key(P::from_slug(platform)?, channel));
+    entry[0].as_str().filter(|url| !url.is_empty()).map(str::to_owned)
+}
+
+/// The display name and picture file of a channel a Shared Chat's messages come from. With `ask`, what
+/// is missing or old is looked up in the background; without it, only what is kept is read.
+pub fn source_card(
+    engine: &Rc<Engine>,
+    platform: &str,
+    source: &crate::engine::chatlog::SourceChannel,
+    ask: bool,
+) -> (Option<String>, Option<String>) {
+    let Some(p) = P::from_slug(platform) else {
+        return (None, None);
+    };
+    let channel = source_who(platform, source);
+    if ask {
+        return channel_card(engine, p, &channel, false);
+    }
+    let known = kept(&channel_key(p, &channel))[2].as_str().map(str::to_owned);
+    (
+        known.filter(|known| !known.is_empty()),
+        cached_channel_picture(platform, &channel),
     )
 }
 
@@ -3732,6 +3792,12 @@ mod tests {
         assert_eq!(
             query["query"],
             "{ user(login: \"ana\") { displayName profileImageURL(width: 150) } }"
+        );
+        // A shared chat's channel is asked by its id.
+        let query: Value = serde_json::from_str(&twitch_public_query("id:42")).unwrap();
+        assert_eq!(
+            query["query"],
+            "{ user(id: \"42\") { displayName profileImageURL(width: 150) } }"
         );
         // A quote typed in the box stays inside the string the query asks for.
         let query: Value = serde_json::from_str(&twitch_public_query("a\") { id } x(login: \"b")).unwrap();

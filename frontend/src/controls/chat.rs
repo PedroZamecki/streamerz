@@ -272,7 +272,7 @@ pub struct ChatView {
     read_token: u64,
     notice: Option<String>,
     pending_sends: HashMap<u64, PendingSend>,
-    /// A header or account picture is on its way: the page is read again when pictures land.
+    /// A header, account or shared chat picture is on its way: the page is read again when pictures land.
     wants_pictures: bool,
     /// The names of our own accounts (lower case): a tag of one is a mention of us.
     me: Vec<String>,
@@ -655,6 +655,10 @@ impl ChatView {
                     && empty(&platform["room"]["picture"]))
                     || (platform["sender"]["name"].is_string() && empty(&platform["sender"]["picture"]))
             })
+            || self
+                .lines
+                .iter()
+                .any(|line| line["sourceChannel"].is_object() && line["sourceChannel"]["avatar"].is_null())
     }
 
     /// Fill each pane with the lines it shows, keeping its scroll: lines that came are appended, the
@@ -2141,12 +2145,13 @@ pub(super) fn card_body(
         );
     }
     for (at, message) in messages.iter().enumerate() {
-        said = said.child(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .child(line_content(message, images, 900_000 + at, &[], cx)),
-        );
+        said =
+            said.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .child(line_content(message, images, 900_000 + at, &[], true, cx)),
+            );
     }
     // What actions get for them: a click copies the value.
     let copied = card["copied"].as_str().unwrap_or_default().to_owned();
@@ -2486,10 +2491,73 @@ impl Render for PictureTip {
             })
     }
 }
+/// Where a Shared Chat message came from: that channel's picture, with the platform's logo at its bottom
+/// right and its name on hover.
+fn source_mark(line: &Value, at: usize, cx: &App) -> Option<AnyElement> {
+    let source = line["sourceChannel"].as_object()?;
+    let text = |key: &str| source.get(key).and_then(Value::as_str).filter(|text| !text.is_empty());
+    let tip = text("tip").or(text("name"))?.to_owned();
+    let theme = cx.theme();
+    let (back, quiet) = (crate::theme::badge_bg(cx), crate::theme::quiet(cx));
+    // Until the picture is here, or when the channel has none.
+    let nobody = move || {
+        div()
+            .size_full()
+            .rounded_full()
+            .bg(back)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::empty()
+                    .path("icons/users.svg")
+                    .size(px(FONT_MICRO))
+                    .text_color(quiet),
+            )
+            .into_any_element()
+    };
+    let face = match text("avatar") {
+        Some(file) => img(PathBuf::from(file))
+            .size_full()
+            .rounded_full()
+            .object_fit(ObjectFit::Cover)
+            .with_fallback(nobody)
+            .into_any_element(),
+        None => nobody(),
+    };
+    let logo = format!("brands/{}.svg", line["platform"].as_str().unwrap_or("twitch"));
+    let mark = div()
+        .id(("shared-ch", at))
+        .relative()
+        .size(px(LINE_BODY))
+        .flex_shrink_0()
+        .child(face)
+        .child(
+            div()
+                .absolute()
+                .right(px(-3.))
+                .bottom(px(-2.))
+                .p(px(1.))
+                .rounded(px(3.))
+                .bg(theme.table)
+                .child(img(logo).size(px(9.))),
+        )
+        .aria_label(tip.clone())
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .test_support();
+    Some(mark.into_any_element())
+}
 
 /// What one line says: its badges, the name (a click opens the person's card), the event and the words
 /// with their pictures. A chat list and a person's card draw lines the same way; `at` keeps ids apart.
-fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: &[String], cx: &App) -> AnyElement {
+fn line_content(
+    line: &Value,
+    images: &HashMap<String, PathBuf>,
+    at: usize,
+    me: &[String],
+    mark_source: bool,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     let seq = line["seq"].as_u64().unwrap_or(0);
@@ -2504,28 +2572,9 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         let orig = format!("Deleted: {orig}");
         content = content.tooltip(move |window, cx| Tooltip::new(orig.clone()).build(window, cx));
     }
-    if let Some(source) = line["sourceChannel"].as_object() {
-        let ch_name = source
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        if !ch_name.is_empty() {
-            let avatar = source
-                .get("avatar")
-                .and_then(Value::as_str)
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from);
-            let tip = source.get("tip").and_then(Value::as_str).unwrap_or_default().to_owned();
-            body = body.child(
-                div().h(px(LINE_BODY)).flex().items_center().flex_shrink_0().child(
-                    super::list::pill_with_avatar(("shared-ch", at), avatar, Some("users"), Some(ch_name), cx)
-                        .when(!tip.is_empty(), |tag| {
-                            tag.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        }),
-                ),
-            );
-        }
+    if mark_source {
+        // The logo sticks out of the picture, so the name after it needs a little room.
+        body.extend(source_mark(line, at, cx).map(|mark| div().pr(px(3.)).child(mark).into_any_element()));
     }
     let badges: Vec<&Value> = line["badges"].as_array().into_iter().flatten().collect();
     let badge = |index: usize, badge: &Value| {
@@ -2866,10 +2915,21 @@ impl ChatView {
         }
         let accent = line["accent"].as_str().map(|hex| color(hex, theme.border));
         let line_id = if seq > 0 { seq as usize } else { at };
-        let body = line_content(line, self.images.files(), line_id, &self.me, cx);
+        let combined = self.panes[pane].platform.is_none();
+        let body = line_content(line, self.images.files(), line_id, &self.me, !combined, cx);
         // A column of one chat has its logo in the header; the chats together tell them apart by it.
-        // The logo sits centred on the first body line alongside the timestamp and name.
-        let logo = self.panes[pane].platform.is_none().then(|| {
+        // The logo sits centred on the first body line alongside the timestamp and name. A message from another
+        // channel's shared chat has that channel's picture there, with the logo on it.
+        let logo = combined.then(|| {
+            if let Some(mark) = source_mark(line, line_id, cx) {
+                return div()
+                    .w(px(16.))
+                    .flex()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(mark)
+                    .into_any_element();
+            }
             div()
                 .id(("logo", at))
                 .h(px(LINE_BODY))
@@ -2882,6 +2942,7 @@ impl ChatView {
                         .flex_shrink_0(),
                 )
                 .test_support()
+                .into_any_element()
         });
         let main_row = div()
             .flex()

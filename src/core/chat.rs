@@ -9,7 +9,7 @@
 use crate::engine::badge::{self, Badge};
 use crate::{
     engine::{
-        chatlog::{platform_name, Line, Moderate, SourceChannel, PLATFORMS},
+        chatlog::{platform_name, Line, Moderate, PLATFORMS},
         Engine,
     },
     i18n::{tr, trf},
@@ -685,31 +685,15 @@ fn actions(line: &Line, can_reply: bool) -> Vec<&'static str> {
     list
 }
 
-/// The picture of a Shared Chat's channel, when it is on disk.
-fn source_avatar(engine: &Rc<Engine>, platform: &str, source: &SourceChannel) -> Option<String> {
-    let name = if source.login.is_empty() {
-        &source.name
-    } else {
-        &source.login
-    };
-    super::accounts::cached_channel_picture(platform, name).or_else(|| {
-        engine
-            .chatter_cached(platform, &source.id)
-            .and_then(|facts| facts.into_iter().find(|(k, _)| k == "Picture").map(|(_, v)| v))
-            .and_then(|url| super::images::lookup_on_disk(&url))
-            .map(|file| file.to_string_lossy().into_owned())
-    })
-}
-
 /// A number for all that lines are drawn with besides themselves: the options, what our role allows, the badge
 /// sets, the emotes and the names and pictures found later. A view drawn with another one starts over.
-fn look_with(engine: &Rc<Engine>, config: &crate::Config, roles: &[(u8, String); 4]) -> (u64, bool) {
+fn look_with(engine: &Rc<Engine>, config: &crate::Config, roles: &[(u8, String); 4], peek: bool) -> (u64, bool) {
     let window = &config.window;
     let raw_sources = engine.chat_sources();
     let has_sources = !raw_sources.is_empty();
     let sources: Vec<_> = raw_sources
         .iter()
-        .map(|(platform, source)| source_avatar(engine, platform, source))
+        .map(|(platform, source)| super::accounts::source_card(engine, platform, source, !peek))
         .collect();
     let hash = super::protocol::fingerprint(&(
         (&window.chat_hidden, window.chat_no_time, window.badges_shown()),
@@ -761,15 +745,20 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
         }
     }
     if let Some(source) = &line.source_channel {
+        let (known, picture) = super::accounts::source_card(engine, &line.platform, source, false);
+        // Read without a login, a message says only the channel's id.
+        let name = known
+            .filter(|_| source.name == source.id)
+            .unwrap_or_else(|| source.name.clone());
         let mut ch = json!({
             "id": source.id,
-            "name": source.name,
-            "tip": trf("chat.shared_from", &[("channel", &source.name)]),
+            "name": name,
+            "tip": trf("chat.shared_from", &[("channel", &name)]),
         });
         if !source.login.is_empty() {
             ch["login"] = source.login.clone().into();
         }
-        if let Some(avatar) = source_avatar(engine, &line.platform, source) {
+        if let Some(avatar) = picture {
             ch["avatar"] = avatar.into();
         }
         put("sourceChannel", ch);
@@ -1559,7 +1548,7 @@ fn read_page(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let (generation, mut reset, mut lines) = engine.chat_sync(client_gen, asked.unwrap_or(0).max(cleared));
     let (look, has_sources) = match cached_look {
         Some(cached) if !reset && lines.iter().all(|line| line.source_channel.is_none()) => (cached, false),
-        _ => look_with(engine, &config, &look_stamp.roles),
+        _ => look_with(engine, &config, &look_stamp.roles, peek),
     };
     let upto = asked.unwrap_or(0);
     let (trimmed, gone) = engine.chat_trimmed(req_trimmed);
@@ -4908,7 +4897,7 @@ mod tests {
             let _ = std::fs::write(&fake_avatar, b"png");
             let picture_url = "https://example.test/partner-avatar.png";
             crate::core::images::cache_for_test(picture_url, fake_avatar);
-            engine.chatter_cache_for_test("twitch", "2000", vec![("Picture".into(), picture_url.into())]);
+            crate::core::accounts::keep_channel_for_test("twitch", "id:2000", picture_url, "PartnerChan");
             raw.msg_id = "shared-overlay-check".into();
             let ui_line = line_model(
                 &engine,
@@ -4932,6 +4921,40 @@ mod tests {
             );
             assert_eq!(overlay["sourceChannel"]["name"], "PartnerChan");
             crate::roles::clear("twitch");
+        });
+    }
+
+    #[test]
+    fn a_shared_chat_channel_known_only_by_its_id_gets_its_name_and_picture() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            // Read without a login, Twitch says only the channel's id.
+            let args = json!({"args": {"sourceBroadcasterId": "424242"}});
+            engine
+                .inject_chat("twitch", "Guest", "5555", "viewer", "hi", &args)
+                .unwrap();
+            let page = read(&engine, &json!({"peek": true})).unwrap();
+            let (look, source) = (&page["chat"]["look"], &page["chat"]["lines"][0]["sourceChannel"]);
+            assert_eq!(source["name"], "424242");
+            assert!(source.get("avatar").is_none(), "{source}");
+
+            let folder = std::env::temp_dir().join("streamerz-test-shared-id");
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = folder.join("partner.png");
+            std::fs::write(&file, b"png").unwrap();
+            let url = "https://example.test/shared-by-id.png";
+            crate::core::images::cache_for_test(url, file.clone());
+            crate::core::accounts::keep_channel_for_test("twitch", "id:424242", url, "PartnerChan");
+
+            // What arrived later is drawn on the line that was already there.
+            let page = read(&engine, &json!({"peek": true})).unwrap();
+            let source = &page["chat"]["lines"][0]["sourceChannel"];
+            assert_ne!(&page["chat"]["look"], look, "the lines are drawn again");
+            assert_eq!(source["name"], "PartnerChan");
+            assert_eq!(source["avatar"], file.to_string_lossy().as_ref());
+            assert!(source["tip"].as_str().unwrap().contains("PartnerChan"), "{source}");
         });
     }
 

@@ -661,6 +661,33 @@ pub(super) fn bot(e: &Engine, line: &Value) -> bool {
     }
 }
 
+/// What stands for the picture of a shared chat's channel in a line's `files`: its address may be known
+/// only after the line was sent.
+const CHANNEL: &str = "channel:";
+/// Has the channel a shared chat's line comes from looked up, for its picture.
+fn shared_from(e: &Rc<Engine>, line: &mut Value) {
+    if crate::memory_saver() || !line["sourceChannel"].is_object() {
+        return;
+    }
+    let platform = line["platform"].as_str().unwrap_or_default().to_owned();
+    let Ok(source) = serde_json::from_value(line["sourceChannel"].clone()) else {
+        return;
+    };
+    super::accounts::source_card(e, &platform, &source, true);
+    let who = super::accounts::source_who(&platform, &source);
+    line["sourceChannel"]["avatar"] = format!("{CHANNEL}{platform}:{who}").into();
+}
+/// The address behind a picture of a line, once it is known.
+fn address(url: &str) -> Option<std::borrow::Cow<'_, str>> {
+    match url.strip_prefix(CHANNEL) {
+        Some(channel) => {
+            let (platform, who) = channel.split_once(':')?;
+            super::accounts::channel_picture_url(platform, who).map(Into::into)
+        }
+        None => Some(url.into()),
+    }
+}
+
 // File names never come from the message. Only the shared picture cache resolves URLs.
 fn pictures(line: &mut Value, opts: &Settings, missing: &mut std::collections::HashSet<String>) {
     if crate::memory_saver() {
@@ -675,9 +702,10 @@ fn pictures(line: &mut Value, opts: &Settings, missing: &mut std::collections::H
             return;
         }
         // Nothing yet: the window keeps its place. False: it won't come, and its name is written instead.
-        let file = match super::images::lookup(url) {
+        let at = address(url);
+        let file = match at.as_deref().and_then(super::images::lookup) {
             Some(path) => json!(path),
-            None if super::images::gone(url) => false.into(),
+            None if at.as_deref().is_some_and(super::images::gone) => false.into(),
             None => {
                 if missing.len() < 128 {
                     missing.insert(url.into());
@@ -690,6 +718,7 @@ fn pictures(line: &mut Value, opts: &Settings, missing: &mut std::collections::H
     if opts.avatars {
         add(&line["avatar"])
     }
+    add(&line["sourceChannel"]["avatar"]);
     if opts.badges {
         for badge in line["badges"].as_array().into_iter().flatten() {
             add(&badge["url"])
@@ -825,6 +854,7 @@ fn ready(
     }
     links(e, s, &mut line, later);
     s.format(&mut line);
+    shared_from(e, &mut line);
     pictures(&mut line, s, missing);
     if let Some(line) = line.as_object_mut() {
         line.remove("args");
@@ -1004,10 +1034,11 @@ async fn session(
             _=IMAGES.notified(),if !missing.is_empty()=>{
                 let mut files=serde_json::Map::new();
                 missing.retain(|url|{
-                    if let Some(path)=super::images::lookup_on_disk(url){
+                    let Some(at)=address(url) else {return true};
+                    if let Some(path)=super::images::lookup_on_disk(&at){
                         files.insert(url.clone(),json!(path));
                         false
-                    }else if super::images::gone(url){
+                    }else if super::images::gone(&at){
                         files.insert(url.clone(),false.into());
                         false
                     }else{true}
@@ -1187,6 +1218,29 @@ mod tests {
         let mut names: Vec<_> = missing.iter().filter_map(|url| url.rsplit('/').next()).collect();
         names.sort();
         assert_eq!(names, ["a", "b", "c", "g", "o", "p", "t", "u"]);
+    }
+
+    #[test]
+    fn floating_chat_finds_a_shared_chats_channel_after_its_line() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let mut missing = Default::default();
+            let mut line =
+                json!({"platform":"twitch","sourceChannel":{"id":"777","name":"777","avatar":"channel:twitch:id:777"}});
+            pictures(&mut line, &Settings::default(), &mut missing);
+            assert_eq!(line["files"], json!({"channel:twitch:id:777": null}));
+            assert!(missing.contains("channel:twitch:id:777"));
+            assert_eq!(address("channel:twitch:id:777"), None);
+
+            let file = std::env::temp_dir().join("streamerz-test-floating-shared.png");
+            std::fs::write(&file, b"png").unwrap();
+            let url = "https://example.test/floating-shared.png";
+            crate::core::images::cache_for_test(url, file.clone());
+            crate::core::accounts::keep_channel_for_test("twitch", "id:777", url, "Partner");
+            assert_eq!(address("channel:twitch:id:777").as_deref(), Some(url));
+            pictures(&mut line, &Settings::default(), &mut missing);
+            assert_eq!(line["files"], json!({"channel:twitch:id:777": file}));
+        });
     }
 
     #[test]
