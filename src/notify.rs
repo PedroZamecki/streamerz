@@ -237,11 +237,16 @@ fn app_id() -> windows::core::HSTRING {
             return;
         }
         const PNG: &[u8] = include_bytes!("../assets/brand/streamerz.png");
+        let key = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
+        // One that still shows it stays: a copy run from another folder, as a test's, would take it along.
+        let kept = crate::tray::reg_text(windows_sys::Win32::System::Registry::HKEY_CURRENT_USER, &key, "IconUri");
+        if kept.is_some_and(|icon| std::fs::read(icon).is_ok_and(|picture| picture == PNG)) {
+            return;
+        }
         let icon = crate::default_config_path().with_file_name("streamerz.png");
         if std::fs::read(&icon).map_or(true, |old| old != PNG) {
             let _ = std::fs::write(&icon, PNG);
         }
-        let key = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
         let icon = icon.display().to_string();
         let icon = icon.strip_prefix(r"\\?\").unwrap_or(&icon);
         for (name, value) in [("DisplayName", "Streamerz"), ("IconUri", icon)] {
