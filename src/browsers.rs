@@ -412,34 +412,13 @@ fn find(k: &Known) -> Option<Browser> {
 
 #[cfg(windows)]
 fn registry_app_path(program: &str) -> Option<PathBuf> {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     let file = Path::new(program).file_name()?.to_str()?;
-    let subkey = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{file}");
-    let subkey_w: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
-    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        let mut buf = [0u16; 512];
-        let mut size = (buf.len() * 2) as u32;
-        let res = unsafe {
-            RegGetValueW(
-                root,
-                subkey_w.as_ptr(),
-                std::ptr::null(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut size,
-            )
-        };
-        if res == 0 && size > 2 {
-            let len = (size as usize / 2).min(buf.len());
-            let s = String::from_utf16_lossy(&buf[..len]);
-            let path = PathBuf::from(s.trim_end_matches('\0').trim_matches('"'));
-            if path.is_file() && windows_path_suffix(&path.to_string_lossy(), program) {
-                return Some(path);
-            }
-        }
-    }
-    None
+    let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{file}");
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().find_map(|root| {
+        let path = PathBuf::from(crate::tray::reg_text(root, &key, "")?.trim_matches('"'));
+        (path.is_file() && windows_path_suffix(&path.to_string_lossy(), program)).then_some(path)
+    })
 }
 
 #[cfg(windows)]

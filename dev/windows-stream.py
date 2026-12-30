@@ -13,7 +13,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -76,7 +75,7 @@ def main():
         raise SystemExit("give a copy of OBS, not the installed one")
     label = "module" if module else "screenshots"
     port, name = stream.free_port(), "Streamerz stream " + uuid.uuid4().hex
-    with tempfile.TemporaryDirectory(prefix="streamerz-stream-", ignore_cleanup_errors=True) as work:
+    with harness.scratch("streamerz-stream-") as work:
         work = Path(os.path.realpath(work))
         pages = work / "pages"
         pages.mkdir()

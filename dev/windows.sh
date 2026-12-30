@@ -26,7 +26,8 @@ case "${1:-}" in
     t=$(cargo xwin test --profile fast --locked --no-run --bin Streamerz --target "$target" --target-dir "$dir" 2>&1 \
       | tee /dev/stderr | sed -n 's/.*Executable.*(\(.*\.exe\)).*/\1/p' | tail -1)
     mkdir -p /tmp/szwinetest
-    WINEPREFIX=/tmp/szwinetest WINEDEBUG=-all wine "$t" --test-threads=4 ;;
+    # Not run by cargo, so it needs the stack .cargo/config.toml gives the tests.
+    RUST_MIN_STACK=8388608 WINEPREFIX=/tmp/szwinetest WINEDEBUG=-all wine "$t" --test-threads=4 ;;
   live)
     env -u WAYLAND_DISPLAY DISPLAY="${DISPLAY_SMOKE:-:99}" WINEPREFIX="${WINEPREFIX:-/tmp/szwine}" python3 -P dev/windows-live.py "$exe" ;;
   scenarios)

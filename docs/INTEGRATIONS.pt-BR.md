@@ -103,8 +103,8 @@ servidor. `kick_follows` no MCP tem `test_relay` e `forget_relay_secret`.
   Use a lista para Esc, F13 a F24 ou uma combinação que o ambiente reserva. Escolha os modificadores e busque
   a tecla. A borracha desativa um atalho salvo. Salve o formulário para aplicar as mudanças.
   Durante a gravação, o Streamerz solta os próprios atalhos. Outro programa ou o ambiente gráfico ainda pode pegar
-  uma tecla, mesmo que você a escolha à mão. AltGr não tem um modificador separado neste formato. O Windows trata as duas
-  teclas Enter igualmente nos atalhos globais. As teclas têm o nome do que o layout do seu teclado imprime nelas,
+  uma tecla, mesmo que você a escolha à mão. AltGr não tem um modificador separado neste formato. O Windows distingue as duas
+  teclas Enter, e as do teclado numérico funcionam com qualquer estado do Num Lock. As teclas têm o nome do que o layout do seu teclado imprime nelas,
   e a lista só traz as que ele digita sem Shift. No Windows, o código de uma pontuação é o lugar da tecla, como no
   Streamer.bot: 47 é **/** num teclado americano e **;** num brasileiro. No Linux, é o próprio sinal. Sinais sem código
   no Streamer.bot (**ç**, acentos, outros alfabetos) têm códigos próprios do Streamerz, que o Streamer.bot não conhece.
@@ -124,8 +124,9 @@ servidor. `kick_follows` no MCP tem `test_relay` e `forget_relay_secret`.
     continuam fechados. **Remover acesso** apaga a regra. Só os pressionamentos de botão são lidos. A posição do ponteiro
     vem do Hyprland; outros ambientes Wayland não a compartilham (`mouse.x` e `mouse.y` são 0), e os
     toques do touchpad não são cliques que o dispositivo vê.
-  - Windows: RegisterHotKey (uma combinação que outro programa já segura não pode ser tomada) e um gancho de mouse
-    só enquanto um gatilho Mouse Click é usado.
+  - Windows: os atalhos do próprio Windows (RegisterHotKey) e o teclado em si (raw input), então uma combinação que
+    outro programa já segura funciona mesmo assim, nos dois. Nada é lido enquanto nenhuma ação usa uma tecla. Um gancho de
+    mouse só enquanto um gatilho Mouse Click é usado.
   - O **Botão** do Mouse Click é um dos cinco, ou **Qualquer botão**. `mouse.button` é 1 esquerdo, 2 direito, 3 do meio, 4 voltar, 5 avançar.
 - **MIDI**: o gatilho MIDI Message lê todas as entradas enquanto uma ação ativa o usa, e as subações MIDI Out enviam
   para o dispositivo que indicam. O Linux usa os dispositivos MIDI crus do sistema, o Windows usa winmm.

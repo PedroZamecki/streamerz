@@ -1,6 +1,7 @@
 """Shared helpers for the Smoke and capture scripts: the dev instance's WebSocket client and the
 port and instance checks that keep a test from driving an instance that is not its own."""
-import base64, json, os, socket, struct
+import base64, contextlib, json, os, re, shutil, socket, struct, tempfile, time
+from pathlib import Path
 
 PORT = int(os.environ.get("STREAMERZ_SMOKE_PORT", "8095"))
 # A test window never opens on the desktop someone is using: under a Wayland session it goes to the hidden display.
@@ -10,12 +11,36 @@ env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":99"), STREAMERZ_DEV="
 env.pop("WAYLAND_DISPLAY", None)
 
 
+@contextlib.contextmanager
+def scratch(prefix):
+    """A temporary folder that is really gone afterwards. Windows keeps a program's file for a moment after it ends, and
+    a folder left behind each run holds a copy of the program: 3 GB of them once filled the test computer. Those a
+    killed run left are taken along after a day."""
+    ours = re.compile(r"streamerz-(chats|cost|crash|dev|engine|face|floating|looks|made|shortcuts|sound|stream|sync|test|ui-source)-")
+    for old in Path(tempfile.gettempdir()).glob("streamerz-*"):
+        with contextlib.suppress(OSError):
+            if ours.match(old.name) and not old.is_symlink() and old.is_dir() and time.time() - old.stat().st_mtime > 86400:
+                shutil.rmtree(old, ignore_errors=True)
+    folder = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield folder
+    finally:
+        for _ in range(40):
+            shutil.rmtree(folder, ignore_errors=True)
+            if not os.path.exists(folder):
+                break
+            time.sleep(.25)
+        else:
+            print("left behind, still in use:", folder)
+
+
 class Ws:
-    def __init__(self, expected_name=None):
+    def __init__(self, expected_name=None, path="/", origin="", first=None):
         self.s = socket.create_connection(("127.0.0.1", PORT), timeout=15)
         try:
             key = base64.b64encode(os.urandom(16)).decode()
-            self.s.sendall(f"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+            origin = origin and f"Origin: {origin}\r\n"
+            self.s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n{origin}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
             headers = bytearray()
             while not headers.endswith(b"\r\n\r\n"):
                 if len(headers) == 16_384:
@@ -23,6 +48,8 @@ class Ws:
                 headers.extend(self._read_exactly(1))
             if headers.split(b"\r\n", 1)[0].split()[1:2] != [b"101"]:
                 raise ConnectionError("WebSocket upgrade was refused")
+            if first is not None:
+                self.send(first)
             self.hello = self.read()
             if expected_name is not None:
                 verify_instance(self.hello, expected_name)
@@ -48,7 +75,7 @@ class Ws:
             n = struct.unpack(">Q", self._read_exactly(8))[0]
         return json.loads(self._read_exactly(n))
 
-    def ask(self, req):
+    def send(self, req):
         data = json.dumps(req).encode()
         mask = os.urandom(4)
         size = len(data)
@@ -59,6 +86,9 @@ class Ws:
         else:
             hdr = bytes([0x81, 0x80 | 127]) + struct.pack(">Q", size)
         self.s.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def ask(self, req):
+        self.send(req)
         return self.read()
 
 

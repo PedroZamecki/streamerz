@@ -28,7 +28,7 @@ fn label(mask: i64, key: &str) -> String {
         .join("+")
 }
 
-/// Windows 11 keeps Print Screen on its own for screen capture unless that is turned off.
+/// Windows 11 also opens its screen capture for Print Screen alone, unless that is turned off.
 fn windows_takes(code: &Value, mask: i64, windows: bool) -> bool {
     windows && mask == 0 && *code == 154
 }

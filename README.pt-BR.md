@@ -122,7 +122,7 @@ espera (`%APPDATA%\\streamerz`, `~/.config/streamerz`). **Configurações > Arqu
 **Abrir arquivo**, **Copiar caminho** e **Abrir pasta** (ou passe `--config <path>` ao iniciar para usar outro
 arquivo). Ao lado do arquivo de configurações:
 
-- `logs/`: o registro atual (`latest.log`), os sete últimos compactados e um `crash-*.txt` para cada falha.
+- `logs/`: o registro atual (`latest.log`), os 30 últimos compactados e um `crash-*.txt` para cada falha.
   O relatório diz o que o app estava fazendo (a página, os últimos cliques, seu sistema), para o problema poder
   ser reproduzido. A página **Falhas** os lista, e **Backups** cria backups automáticos nas atualizações
   (guardando os 10 últimos), além de cópias manuais das suas configurações e dos dados da Comunidade.

@@ -76,7 +76,20 @@ export function cleanEvent(entry) {
   return { code, component: code.split(".")[0], at, count: Math.max(1, count(entry?.count) ?? 1) };
 }
 
+// A desktop diagnostic carries just a known code, never the popup snapshot.
+export const DIAGNOSTICS = Object.freeze([
+  "page.opening", "page.restored", "page.idle", "page.closed",
+  "page.unreachable", "page.failed", "page.replacing", "account.ready",
+  "account.loadFailed", "account.loginRequired", "account.sessionChanged", "heartbeat.missed",
+  "heartbeat.recovered", "relay.opened", "relay.closed", "send.pending",
+  "send.recalled", "send.unknown", "send.recordFailed",
+]);
+
 export function project(raw) {
+  if (Object.hasOwn(raw, "diagnostic")) {
+    const code = oneOf(raw.diagnostic, DIAGNOSTICS, null);
+    return code && { op: "diagnostic", code };
+  }
   return {
     revision: count(raw.revision) ?? 0,
     connection: oneOf(raw.connection, CONNECTIONS, "disconnected"),

@@ -1728,6 +1728,7 @@ impl Engine {
                 RUN_OUTCOME.with(|state| state.borrow().clone())
             })
             .await;
+        self.tell_run(&run.name, &ctx.args, started.0, &outcome);
         self.emit("Raw", "ActionCompleted", || {
             let head = json!({"duration": started.0.elapsed().as_secs_f64() * 1000.0, "queuedAt": run.queued_at,
                 "startedAt": started.1, "completedAt": globals::iso_now(), "success": outcome.errors == 0,
@@ -1757,6 +1758,33 @@ impl Engine {
             ms: started.0.elapsed().as_secs_f64() * 1000.0,
         });
         true
+    }
+
+    /// The log's line about an action that ran: what started it, how long it took, and where it failed. One that
+    /// runs all the time (on each message, every second) is told once a minute.
+    fn tell_run(&self, name: &str, args: &Obj, began: std::time::Instant, outcome: &RunOutcome) {
+        let ms = began.elapsed().as_millis();
+        let by = match s(args, "triggerName") {
+            "" => String::new(),
+            trigger => format!(" (started by {trigger})"),
+        };
+        if let Some(error) = &outcome.error {
+            let step = outcome.failed_step.and_then(|kind| {
+                let at = crate::types::SUB_ACTION_INFO.binary_search_by_key(&(kind as u32), |info| info.0);
+                at.ok().map(|at| crate::types::SUB_ACTION_INFO[at].1)
+            });
+            let step = step.map_or_else(String::new, |step| format!(" at {step}"));
+            crate::debug(format!("Action {name}{by}: failed{step} after {ms} ms: {error}"));
+        } else if let Some(more) = crate::logs::seldom(&format!("{name}{by}"), std::time::Duration::from_secs(60)) {
+            let skipped = match outcome.skipped {
+                0 => String::new(),
+                n => format!(", {n} steps skipped"),
+            };
+            crate::debug(format!(
+                "Action {name}{by}: ran in {ms} ms{skipped}{}",
+                crate::logs::more(more)
+            ));
+        }
     }
 
     /// Run a sub-action list: in order, or one of the enabled ones at random (by weight).

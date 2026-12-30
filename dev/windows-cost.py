@@ -13,7 +13,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -54,7 +53,7 @@ def main():
         probe.bind(("127.0.0.1", 0))
         harness.PORT = probe.getsockname()[1]
     name = "Streamerz cost " + uuid.uuid4().hex
-    with tempfile.TemporaryDirectory(prefix="streamerz-cost-", ignore_cleanup_errors=True) as folder:
+    with harness.scratch("streamerz-cost-") as folder:
         home = Path(folder) / "streamerz"
         home.mkdir()
         (home / "streamerz.json").write_text(json.dumps({

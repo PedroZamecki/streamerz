@@ -416,6 +416,22 @@ For every item:
 - [x] Website: new sample streamers (none reused from Departures), widgets that really work (music, camera, hype
   train), the sound button on the overlay preview, previews shown when loaded, smooth on phones.
 
+## 1.17.2
+
+- [x] TikTok messages keep going when TikTok stops answering its page in the browser: a new page is opened and the
+  message goes from it, once.
+- [x] A Kick reply that is refused goes as a message of its own.
+- [x] A message that fails is an error in the log, with what the platform answered and how sending had gone before it.
+- [x] The log says much more: each start and how things stand, every connection, request, command (also the ones not
+  allowed or waiting), action and shortcut. Never what was written in chat, a login or the home folder's name.
+- [x] A new Log page: earlier runs, one part of the app at a time, search, previous and next problem, the lines around
+  one, and a single file to send with the last 3 days.
+- [x] Keep delivery notices on Chat and out of floating chat and overlays, including their history.
+  Put TikTok browser events, send attempts and OBS module results in the app log.
+- [x] Shortcuts on Windows work when another program holds the same combination, for F12 alone, and for the keypad
+  whatever Num Lock says.
+- [x] The tests clean up after themselves, which had filled a disk.
+
 ## Open items
 
 ### Face filters (1.17.0)

@@ -223,6 +223,106 @@ fn retry_read(kind: &str, data: &Value) -> bool {
             ))
 }
 
+/// Only our module's documented requests. Vendor data can include scene settings and access tokens.
+fn module_request(kind: &str, data: &Value) -> Option<&'static str> {
+    if kind != "CallVendorRequest" || data["vendorName"] != "streamerz" {
+        return None;
+    }
+    let name = data["requestType"].as_str()?;
+    [
+        "version",
+        "outputs",
+        "profile_begin",
+        "profile_read",
+        "scene_links",
+        "scene_adopt",
+        "scene_link",
+        "view_open",
+        "view_close",
+        "levels_open",
+        "aitum_refresh",
+        "transitions",
+        "transition_set",
+        "transition_remove",
+        "vertical_transitions",
+        "vertical_transition_set",
+        "vertical_transition_remove",
+        "vertical_transition_scene",
+    ]
+    .into_iter()
+    .find(|&known| name == known)
+}
+
+/// The module can refuse a request even when obs-websocket reports success.
+fn module_answer(kind: &str, reply: &Result<Value, String>) -> &'static str {
+    let data = match reply {
+        Ok(response) => &response["responseData"],
+        Err(error) => {
+            return match error.as_str() {
+                NOT_READY => "OBS still loading (207)",
+                "No vendor was found by that name." => "module missing",
+                "No request was found by that name." => "request unavailable",
+                "OBS request timed out" => "timed out",
+                "OBS connection closed" | "OBS is not connected" | "No configured OBS connection" => "disconnected",
+                "OBS request cancelled" | "OBS runner is down" => "cancelled",
+                _ => "request refused",
+            }
+        }
+    };
+    if kind == "version" && data["version"].is_u64() {
+        return "loaded";
+    }
+    if kind == "profile_begin" && data["token"].is_u64() {
+        return "sampling";
+    }
+    match data["state"].as_str() {
+        Some("ready") => "ready",
+        Some("invalid") => "invalid request",
+        Some("unsupported") => "unsupported",
+        Some("no_scene") => "scene missing",
+        Some("no_vertical") => "vertical scene missing",
+        Some("no_list") => "Aitum list missing",
+        Some("no_canvas") => "canvas missing",
+        Some("no_input") => "no input with sound",
+        Some("no_transition") => "transition missing",
+        Some("conflict") => "conflict",
+        Some("failed") => "change failed",
+        Some("busy") => "busy",
+        Some("empty") => "empty",
+        Some("expired") => "expired",
+        _ => "unexpected answer",
+    }
+}
+
+fn log_module(kind: &str, reply: &Result<Value, String>, elapsed: Duration) {
+    let state = module_answer(kind, reply);
+    let Some(skipped) = crate::logs::seldom_unless_changed(kind, state, Duration::from_secs(60)) else {
+        return;
+    };
+    let version = reply
+        .as_ref()
+        .ok()
+        .filter(|_| state == "loaded")
+        .map(|v| {
+            let data = &v["responseData"];
+            let mut version = format!(", protocol {}", data["version"]);
+            if let Some(release) = data["release"].as_str().filter(|s| crate::addons::version(s).is_some()) {
+                version.push_str(&format!(", release {release}"));
+            }
+            version
+        })
+        .unwrap_or_default();
+    let line = format!(
+        "OBS module: {kind}, {state}{version} in {} ms{}",
+        elapsed.as_millis(),
+        crate::logs::more(skipped)
+    );
+    match state {
+        "change failed" | "timed out" | "unexpected answer" => crate::warn(line),
+        _ => crate::debug(line),
+    }
+}
+
 impl crate::ports::ObsPort for ObsHandle {
     fn send_request<'a>(
         &'a self,
@@ -231,8 +331,10 @@ impl crate::ports::ObsPort for ObsHandle {
         request_data: Value,
     ) -> crate::ports::Fut<'a, Result<Value, String>> {
         Box::pin(async move {
-            let send = |request_data| {
-                crate::runner::ask(
+            let module = module_request(request_type, &request_data);
+            let send = |request_data| async move {
+                let started = module.map(|_| std::time::Instant::now());
+                let result = crate::runner::ask(
                     &self.tx,
                     crate::runner::ReplyErrors {
                         down: "OBS runner is down",
@@ -246,6 +348,11 @@ impl crate::ports::ObsPort for ObsHandle {
                         resp,
                     },
                 )
+                .await;
+                if let (Some(kind), Some(started)) = (module, started) {
+                    log_module(kind, &result, started.elapsed());
+                }
+                result
             };
             if retry_read(request_type, &request_data) {
                 // The page waits for these, so not for long: `once_ready` reads again when OBS has loaded.
@@ -1402,6 +1509,37 @@ fn is_capability_answer(what: &str, code: u64, comment: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_log_uses_only_known_requests_and_states() {
+        let request = |name: &str| {
+            module_request(
+                "CallVendorRequest",
+                &json!({"vendorName":"streamerz","requestType":name}),
+            )
+        };
+        assert_eq!(request("outputs"), Some("outputs"));
+        assert_eq!(request("secret"), None);
+        assert_eq!(
+            module_request(
+                "CallVendorRequest",
+                &json!({"vendorName":"another","requestType":"outputs"})
+            ),
+            None
+        );
+        let answer = |data: Value| module_answer("view_open", &Ok(json!({"responseData":data})));
+        assert_eq!(answer(json!({"state":"no_scene","name":"secret"})), "scene missing");
+        assert_eq!(answer(json!({"state":"secret"})), "unexpected answer");
+        assert_eq!(
+            module_answer("version", &Err("No vendor was found by that name.".into())),
+            "module missing"
+        );
+        assert_eq!(
+            module_answer("outputs", &Err(NOT_READY.into())),
+            "OBS still loading (207)"
+        );
+        assert_eq!(module_answer("outputs", &Err("secret".into())), "request refused");
+    }
 
     #[tokio::test]
     async fn startup_refusals_retry_reads_and_never_replay_changes() {

@@ -57,7 +57,7 @@ pub struct Frontend {
     chat_subscription: Option<Subscription>,
     actions: Option<Entity<ActionsPage>>,
     actions_subscription: Option<Subscription>,
-    log_filter: (usize, String),
+    log_filter: Filter,
     log_subscription: Option<Subscription>,
     sections: Option<Entity<Sections>>,
     sections_subscription: Option<Subscription>,
@@ -199,7 +199,10 @@ impl Frontend {
             reading_workspace: None,
             query_subscription: None,
             log: None,
-            log_filter: (1, String::new()),
+            log_filter: Filter {
+                level: 1,
+                ..Default::default()
+            },
             log_subscription: None,
             chat: None,
             chat_subscription: None,
@@ -481,7 +484,8 @@ impl Frontend {
             "StreamerzCoreRead"
         };
         json!({"request": request, "domain": page.to_lowercase().replace(' ', "_"), "id": id,
-            "level": self.log_filter.0, "search": self.log_filter.1.clone(), "view": view})
+            "level": self.log_filter.level, "search": self.log_filter.search,
+            "view": if page == "Log" { self.log_filter.view.clone() } else { view }})
     }
     /// Remembers a table's sort or hidden filter options, or the shown tab, for the next read.
     fn change_view(&mut self, change: &ViewChange) {
@@ -1077,8 +1081,8 @@ impl Frontend {
             self.status_tick = true;
             return;
         }
-        // A button of a settings form (a `button` setting, Play): what it did, or why it didn't.
-        if id == "overlay:press" {
+        // A button of a settings form (a `button` setting, Play) or of the Log page: what it did, or why it didn't.
+        if matches!(id.as_str(), "overlay:press" | "log:save" | "log:open_folder") {
             if let Some(err) = crate::error::StreamerzError::from_response(&value) {
                 window.push_notification(err.summary_line(), cx);
             } else if let Some(message) = value["message"].as_str() {
@@ -1230,7 +1234,7 @@ impl Frontend {
                     None => {
                         let log = cx.new(|cx| LogView::new(model, window, cx));
                         self.log_subscription = Some(cx.subscribe(&log, |this, _, filter: &Filter, cx| {
-                            this.log_filter = (filter.level, filter.search.clone());
+                            this.log_filter = filter.clone();
                             this.request_read();
                             cx.notify();
                         }));

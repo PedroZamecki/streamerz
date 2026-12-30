@@ -107,12 +107,23 @@
     }
     const u = new URL(url);
     if (u.protocol !== "https:" || !["www.tiktok.com", "webcast.tiktok.com"].includes(u.hostname)) throw new Error("unsupported TikTok address");
+    const started = performance.now();
+    // What Streamerz writes in its log when TikTok doesn't take a request: never what was asked or said.
+    const trace = more => ({ page: Math.round(started / 1000), ms: Math.round(performance.now() - started), ...more });
     try {
       const res = await fetch(url, { ...m.init, credentials: "include" });
-      return { status: res.status, body: await res.text() };
+      // TikTok's wrapper can swallow a failure and give nothing back.
+      if (!res) throw new Error("TikTok's page gave no answer");
+      const body = await res.text();
+      const headers = [...(res.headers?.keys?.() ?? [])];
+      const check = headers.includes("bdturing-verify") ? "bdturing-verify"
+        : headers.some(name => /verify|captcha|turing/i.test(name)) ? "verification" : "";
+      const mime = res.headers?.get("content-type")?.split(";")[0].trim().toLowerCase();
+      const type = ["text/plain", "text/html", "application/json", "application/octet-stream"].includes(mime) ? mime : "other";
+      return { status: res.status, body, trace: trace({ type, size: body.length, ...(check && { check }) }) };
     } catch (err) {
       // The page works, this request didn't: it may or may not have reached TikTok.
-      throw Object.assign(err, { code: "request_failed" });
+      throw Object.assign(new Error(String(err?.message || err)), { code: "request_failed", trace: trace() });
     }
   }
   window.addEventListener("message", async e => {
@@ -121,7 +132,7 @@
     if (fromExt) parentOrigin = fromExt;
     // Heartbeats and acks come without an id: nobody waits for an answer.
     let result;
-    try { result = await request(e.data.request); } catch (err) { result = { error: String(err.message || err), code: err.code || undefined }; }
+    try { result = await request(e.data.request); } catch (err) { result = { error: String(err.message || err), code: err.code || undefined, trace: err.trace }; }
     if (e.data.id != null) send({ id: e.data.id, result });
   });
   // Only while loading, never an idle poll.

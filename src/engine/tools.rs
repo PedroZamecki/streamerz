@@ -252,7 +252,7 @@ impl Engine {
         tokio::task::spawn_local(async move {
             let (_, outcome) = engine.execute_one(582, settings).await;
             if let Some(error) = outcome.error {
-                engine.chat_note("twitch", format!("{what}: {error}"));
+                engine.chat_failed("twitch", &what, &error);
             }
         });
     }

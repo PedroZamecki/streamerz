@@ -4,6 +4,7 @@
 //! The extension connects to the WebSocket server on [`PATH`] with the
 //! token Streamerz wrote next to it, and its hidden context closes when Streamerz does.
 
+mod page;
 mod recovery;
 pub(crate) use recovery::recover;
 
@@ -26,7 +27,7 @@ pub const EXTENSION_ID: &str = "lhijoeeghjcohapolkfkacipklhbnecc";
 /// The extension version this Streamerz is built with: what it writes to disk, and the signed Firefox
 /// add-on it downloads. Store copies update themselves and may be newer; they work while their
 /// protocol is in [`MIN_PROTOCOL`]..=[`PROTOCOL`].
-pub const EXTENSION_VERSION: &str = "1.7.2";
+pub const EXTENSION_VERSION: &str = "1.7.3";
 /// The published Google Chrome Web Store extension ID.
 pub const CHROME_STORE_ID: &str = "anckdakmhognoancpeefjlgicihplcjc";
 /// The Chrome Web Store installation URL.
@@ -744,6 +745,9 @@ pub enum SendError {
     NotSent(String),
     /// It may have reached TikTok.
     Unknown(String),
+    /// TikTok's side turned the request away without a word about the message: its page needs replacing.
+    /// `sure` when the answer itself says that nothing was posted.
+    Blocked { why: String, sure: bool },
     /// TikTok said no.
     Refused(String),
     /// Only the person can fix it (log in, set the extension up).
@@ -753,7 +757,11 @@ pub enum SendError {
 impl SendError {
     pub fn reason(&self) -> &str {
         match self {
-            Self::NotSent(why) | Self::Unknown(why) | Self::Refused(why) | Self::NeedsPerson(why) => why,
+            Self::NotSent(why)
+            | Self::Unknown(why)
+            | Self::Blocked { why, .. }
+            | Self::Refused(why)
+            | Self::NeedsPerson(why) => why,
         }
     }
 }
@@ -762,6 +770,7 @@ impl SendError {
 #[derive(Default)]
 pub struct Bridge {
     recovery: recovery::Recovery,
+    care: page::Care,
     /// The room and title saved at the start of this live, until an attempt may have reached TikTok.
     pub(crate) pending_title: RefCell<Option<(String, String)>>,
     link: RefCell<Option<Link>>,
@@ -1312,7 +1321,51 @@ impl Bridge {
 
     /// `quiet`: a failure says nothing about the account or signing (a relay that didn't open), so it
     /// leaves the extension's state alone.
-    async fn call_with(&self, mut msg: Value, quiet: bool) -> Result<Value, String> {
+    async fn call_with(&self, msg: Value, quiet: bool) -> Result<Value, String> {
+        // The path says what was asked. The query has the account's own signs.
+        let url = msg["url"].as_str().unwrap_or_default();
+        let path = url.split(['?', '#']).next().unwrap_or_default();
+        let what = format!(
+            "{} {}",
+            msg["op"].as_str().unwrap_or_default(),
+            path.trim_start_matches("https://")
+        );
+        let what = format!("TikTok: asked the browser for {}", what.trim());
+        let began = std::time::Instant::now();
+        let answer = self.answer_to(msg, quiet).await;
+        let ms = began.elapsed().as_millis();
+        match &answer {
+            Ok(answer) => {
+                let status = answer["status"].as_u64();
+                let unusual = status.is_some_and(|s| {
+                    s != 200
+                        || answer["body"] == ""
+                        || answer["trace"]["type"] == "text/html"
+                        || answer["trace"]["check"].is_string()
+                });
+                let left_out = if !unusual {
+                    crate::logs::seldom(&what, Duration::from_secs(60))
+                } else {
+                    Some(0)
+                };
+                if let Some(left_out) = left_out {
+                    let detail = if unusual {
+                        format!(", {}", page::describe(answer))
+                    } else {
+                        status.map_or_else(String::new, |s| format!(", HTTP {s}"))
+                    };
+                    crate::debug(format!(
+                        "{what}: answered in {ms} ms{detail}{}",
+                        crate::logs::more(left_out)
+                    ));
+                }
+            }
+            Err(error) => crate::debug(format!("{what}: failed after {ms} ms ({error})")),
+        }
+        answer
+    }
+
+    async fn answer_to(&self, mut msg: Value, quiet: bool) -> Result<Value, String> {
         let (rx, id, serial) = {
             let mut link = self.link.borrow_mut();
             let l = link.as_mut().ok_or(NOT_CONNECTED)?;
@@ -1520,14 +1573,27 @@ pub async fn send_message(e: &Rc<Engine>, text: &str, key: &str) -> Result<(), S
     let reply = match b.call_raw_with_timeout(request, SEND).await {
         Ok(reply) => reply,
         Err(HandoffError::NotConnected) => return Err(SendError::NotSent(NOT_CONNECTED.into())),
-        Err(HandoffError::Timeout) => return Err(SendError::Unknown(NO_ANSWER.into())),
-        Err(_) => return Err(SendError::Unknown(LINK_LOST.into())),
+        Err(HandoffError::Timeout) => {
+            b.note_said(format!("no answer from the browser in {} s", SEND.as_secs()));
+            return Err(SendError::Unknown(NO_ANSWER.into()));
+        }
+        Err(_) => {
+            b.note_said(LINK_LOST.into());
+            return Err(SendError::Unknown(LINK_LOST.into()));
+        }
     };
+    let detail = page::describe(&reply);
+    crate::debug(format!(
+        "TikTok extension: chat reply on connection {}: {detail}",
+        b.serial()
+    ));
+    b.note_said(detail);
     let result = sent(&reply);
     match &result {
         Ok(()) => {
             b.ready.set(true);
             b.error.borrow_mut().clear();
+            b.page_worked();
         }
         Err(SendError::NeedsPerson(why)) => {
             b.ready.set(false);
@@ -1560,6 +1626,10 @@ fn sent(reply: &Value) -> Result<(), SendError> {
         // A status code is TikTok's word on it. Without one, nobody knows.
         if body["status_code"].is_i64() {
             SendError::Refused(why)
+        } else if (400..500).contains(&status) {
+            SendError::Blocked { why, sure: true }
+        } else if (200..300).contains(&status) && body.is_null() {
+            SendError::Blocked { why, sure: false }
         } else {
             SendError::Unknown(why)
         }
@@ -1595,10 +1665,25 @@ async fn webcast_try(e: &Rc<Engine>, endpoint: &str, mut body: Value) -> Result<
     let url = format!("https://webcast.tiktok.com/webcast/room/{endpoint}/?{}", q.join("&"));
     body["room_id"] = room.into();
     let init = json!({"method": "POST", "headers": {"content-type": "application/json; charset=UTF-8"}, "body": body.to_string()});
-    let (status, json) = b.fetch(&url, init).await.map_err(SendError::Unknown)?;
+    let serial = b.serial();
+    let (status, json) = match b.fetch(&url, init).await {
+        Ok(answer) => answer,
+        Err(why) => {
+            b.note_said(format!("{endpoint}: {why}"));
+            if b.serial() == serial {
+                b.replace_page().await;
+            }
+            return Err(SendError::Unknown(why));
+        }
+    };
     let r = answer(status, &json);
     if r.is_err() {
         b.params.borrow_mut().take();
+        // Nothing TikTok would say: the page is what fails, for this and for the messages too.
+        if json.is_null() && status < 500 {
+            b.note_said(format!("{endpoint}: TikTok answered HTTP {status} with nothing in it"));
+            b.replace_page().await;
+        }
     }
     r.map_err(SendError::Refused)
 }
@@ -1870,6 +1955,7 @@ fn resumed(e: &Rc<Engine>, serial: u64) {
 fn warm_again(e: &Rc<Engine>, serial: u64, secs: u64) {
     let e = e.clone();
     let epoch = e.tiktok_bridge.session_epoch();
+    crate::debug(format!("TikTok extension: checking the account again in {secs} s"));
     tokio::task::spawn_local(async move {
         tokio::time::sleep(Duration::from_secs(secs)).await;
         let b = &e.tiktok_bridge;
@@ -2034,6 +2120,7 @@ where
             .is_some_and(|f| f.iter().any(|f| f == name))
     };
     let wants_telemetry = has_feature("telemetry");
+    let diagnostics = wants_telemetry && has_feature("diagnostics");
     b.relays.set(has_feature("relay"));
     b.moderation_handoff.set(has_feature("moderation_handoff"));
     b.telemetry.set(wants_telemetry);
@@ -2047,7 +2134,7 @@ where
             "protocol": PROTOCOL,
             "minimum": MIN_PROTOCOL,
             "maximum": PROTOCOL,
-            "features": ["telemetry", "relay", "moderation_handoff", "once", "resume"],
+            "features": ["telemetry", "relay", "moderation_handoff", "once", "resume", "diagnostics"],
         })
         .to_string();
         let _ = tx.send(ack);
@@ -2061,6 +2148,14 @@ where
     if wants_telemetry {
         push_desktop_state(&e);
     }
+    let version = hello["version"]
+        .as_str()
+        .filter(|s| crate::addons::version(s).is_some())
+        .unwrap_or("unknown");
+    crate::debug(format!(
+        "TikTok extension: connection {serial}, version {version}, protocol {PROTOCOL}, diagnostics {diagnostics}, saved answers {}, relay {}",
+        b.ledger().is_some(), b.relays()
+    ));
     if b.resume(hello["resume"].as_str().unwrap_or_default()) {
         crate::say("TikTok: the browser extension is back".into());
         resumed(&e, serial);
@@ -2108,7 +2203,16 @@ where
                         }
                         continue;
                     }
+                    if v["op"] == "diagnostic" {
+                        if diagnostics {
+                            if let Some(event) = v["code"].as_str().and_then(page::diagnostic) {
+                                crate::debug(format!("TikTok extension: connection {serial}, {event}"));
+                            }
+                        }
+                        continue;
+                    }
                     if v["op"] == "session_changed" {
+                        crate::debug("TikTok extension: checking the account again after a session change".into());
                         b.session_epoch.set(b.session_epoch.get().wrapping_add(1));
                         warm(&e, serial);
                         continue;
@@ -2280,6 +2384,19 @@ mod tests {
         assert!(matches!(said(login), Err(SendError::NeedsPerson(_))));
         let refused = json!({"status": 200, "body": "{\"status_code\":4003,\"data\":{\"prompts\":\"muted\"}}"});
         assert!(matches!(said(refused), Err(SendError::Refused(_))));
+        // TikTok's side answered, and not about the message.
+        for (status, body, sure) in [
+            (200, "", false),
+            (200, "<html>", false),
+            (403, "<html>", true),
+            (403, "{}", true),
+        ] {
+            let blocked = said(json!({"status": status, "body": body}));
+            assert!(
+                matches!(blocked, Err(SendError::Blocked { sure: said, .. }) if said == sure),
+                "{status} {body}"
+            );
+        }
         assert!(matches!(
             said(json!({"status": 502, "body": "<html>"})),
             Err(SendError::Unknown(_))
@@ -3104,7 +3221,7 @@ mod tests {
             let (mut c, s) = ws_pair().await;
             let srv = tokio::task::spawn_local(serve(e.clone(), s));
             c.send(Message::Text(
-                json!({"op": "hello", "token": token, "protocol": PROTOCOL, "version": "1.6.0", "features": ["relay", "moderation_handoff", "telemetry"]})
+                json!({"op": "hello", "token": token, "protocol": PROTOCOL, "version": "1.6.0", "features": ["relay", "moderation_handoff", "telemetry", "diagnostics"]})
                     .to_string()
                     .into(),
             ))
@@ -3133,6 +3250,16 @@ mod tests {
             assert_eq!(state["queue"]["limit"], 10);
             assert_eq!(state["moderation"], json!({"twitch": 0, "youtube": 0}));
 
+            assert!(ack["features"].as_array().unwrap().iter().any(|v| v == "diagnostics"));
+            for code in ["page.unreachable", "secret-event"] {
+                c.send(Message::Text(
+                    json!({"op":"diagnostic","code":code,"id":1,"extra":"secret-event"})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            }
             // Send ping with seq=7 and verify matching pong arrives.
             c.send(Message::Text(json!({"op": "ping", "seq": 7}).to_string().into()))
                 .await
@@ -3152,6 +3279,13 @@ mod tests {
                 }
             }
             assert!(got_pong, "desktop must answer ping seq with pong seq");
+            let log = crate::log_lines(100, crate::Level::Debug, 0);
+            assert!(log
+                .iter()
+                .any(|line| line["text"].as_str().unwrap().ends_with("lost contact with the page")));
+            assert!(!log
+                .iter()
+                .any(|line| line["text"].as_str().unwrap().contains("secret-event")));
             assert!(e.tiktok_bridge.supports_telemetry());
 
             let _ = c.close(None).await;

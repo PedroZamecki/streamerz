@@ -176,6 +176,29 @@ pub fn accent() -> Option<(u8, u8, u8)> {
     Some((v as u8, (v >> 8) as u8, (v >> 16) as u8))
 }
 
+/// A text from the registry (`name` empty for a key's own).
+#[cfg(windows)]
+pub(crate) fn reg_text(root: windows_sys::Win32::System::Registry::HKEY, key: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+    let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (w(key), w(name));
+    let mut text = [0u16; 512];
+    let mut size = std::mem::size_of_val(&text) as u32;
+    // SAFETY: NUL-terminated UTF-16 strings that outlive the call; `text` has room for `size` bytes.
+    let err = unsafe {
+        RegGetValueW(
+            root,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            text.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    (err == 0).then(|| String::from_utf16_lossy(&text[..(size as usize / 2).saturating_sub(1)]))
+}
+
 /// A DWORD from HKEY_CURRENT_USER.
 #[cfg(windows)]
 fn reg_dword(key: &str, name: &str) -> Option<u32> {

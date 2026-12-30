@@ -108,7 +108,7 @@ how it comes back. For every feature, fix and review:
   browser's extensions) is changed only after the user agrees, with everything it will do explained, and
   the steps only the user can take are shown and ticked off. See "Set it up for the user" in `docs/UI.md`.
 - Raw JSON is for power users: show values as forms or tables, with JSON one button away.
-- Dates and times on screen go through `fmt::shown_date`, `shown_time`, `shown_iso` or `shown_clock`
+- Dates and times on screen go through `fmt::shown_date`, `shown_time`, `shown_iso`, `shown_clock` or (a log) `shown_seconds`
   (the user's pick in Settings, else the system's). Never format a date by hand for display.
 - Check every UI change on the hidden display (`DISPLAY=:99`) with a screenshot, narrow and wide. Use the
   MCP `ui` tool (dev mode): `shot` saves the app's own window as a PNG (no desktop screenshot, no blind

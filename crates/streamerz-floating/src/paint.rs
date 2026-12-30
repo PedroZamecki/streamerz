@@ -617,7 +617,15 @@ impl Paint {
     }
 
     pub fn draw(&mut self) -> Frame {
-        let (now, today) = (Instant::now(), SystemTime::now());
+        self.draw_at(Instant::now(), SystemTime::now())
+    }
+
+    #[cfg(test)]
+    pub fn draw_at_age(&mut self, now: Instant, age: Duration) -> Frame {
+        self.draw_at(now, self.rows[0].born + age)
+    }
+
+    fn draw_at(&mut self, now: Instant, today: SystemTime) -> Frame {
         let ttl = self.ttl;
         // A clock set back must not keep a line for ever: from the future counts as just written.
         let age = |row: &Row| today.duration_since(row.born).unwrap_or_default();

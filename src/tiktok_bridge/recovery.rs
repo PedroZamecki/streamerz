@@ -40,6 +40,7 @@ impl Recovery {
 
 impl Bridge {
     pub(crate) fn stop_recovery(&self) {
+        self.trust_page();
         if let Some(task) = self.recovery.task.borrow_mut().take() {
             task.abort();
         }
@@ -51,6 +52,7 @@ impl Bridge {
     pub(crate) fn sending_warning(&self) -> Option<&'static str> {
         (self.recovery.phase.get() == Phase::Warned && !self.is_connected())
             .then(|| crate::i18n::tr("accounts.tiktok_sending.away"))
+            .or_else(|| self.page_warning())
     }
 }
 

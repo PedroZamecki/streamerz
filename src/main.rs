@@ -46,6 +46,7 @@ mod instance;
 mod irc;
 pub mod kick;
 mod listen;
+mod logs;
 mod mcp;
 mod midi;
 mod moderator_bridge;
@@ -232,8 +233,6 @@ pub struct Config {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     camera_timing: std::collections::BTreeMap<String, std::collections::BTreeMap<String, core::face::timing::Options>>,
     autostart: bool,
-    /// Keep [DEBUG] lines in the log.
-    debug_log: bool,
     /// Actions, groups and queues, in Streamer.bot's actions.json shape.
     actions: model::ActionsFile,
     /// Persisted globals, and persisted user globals by user ("platform:id", then name).
@@ -394,7 +393,6 @@ impl Default for Config {
             face_quality: String::new(),
             camera_timing: Default::default(),
             autostart: false,
-            debug_log: false,
             actions: model::ActionsFile::default(),
             globals: Map::new(),
             action_group_variables: Map::new(),
@@ -819,8 +817,8 @@ impl Level {
     }
 }
 
-/// Debug lines are dropped unless Settings turns them on.
-static DEBUG_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether captured lines (`capture`) have the details too.
+static CAPTURE_DEBUG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Log lines aren't printed (the scenario runner prints its own results).
 static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -835,12 +833,12 @@ fn capture(on: bool) -> Vec<String> {
     CAPTURE.with_borrow_mut(|c| std::mem::replace(c, on.then(Vec::new)).unwrap_or_default())
 }
 
-fn set_quiet(on: bool) {
-    QUIET.store(on, std::sync::atomic::Ordering::Relaxed);
+fn capture_debug(on: bool) {
+    CAPTURE_DEBUG.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn set_debug_log(on: bool) {
-    DEBUG_LOG.store(on, std::sync::atomic::Ordering::Relaxed);
+fn set_quiet(on: bool) {
+    QUIET.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// What the window and tray show. Shared by the tasks.
@@ -922,9 +920,6 @@ fn redact(line: &str) -> String {
 
 /// Logs `line` at `level`: printed, written to the log file, and kept for the Log page.
 fn log(level: Level, line: String) {
-    if level == Level::Debug && !DEBUG_LOG.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
     let line = redact(&line);
     if matches!(level, Level::Error | Level::Fatal) {
         engine::record_error(&line);
@@ -934,12 +929,13 @@ fn log(level: Level, line: String) {
     if !QUIET.load(std::sync::atomic::Ordering::Relaxed) {
         let _ = writeln!(std::io::stdout(), "[{}] {line}", level.tag());
     }
-    crash::line(level, &line);
-    if level >= Level::Error {
-        crash::flush_log();
-    }
+    logs::line(level, &line);
+    core::status::note(level);
     CAPTURE.with_borrow_mut(|c| {
-        if let Some(c) = c {
+        if let Some(c) = c
+            .as_mut()
+            .filter(|_| level != Level::Debug || CAPTURE_DEBUG.load(std::sync::atomic::Ordering::Relaxed))
+        {
             c.push(line.clone());
         }
     });
@@ -968,7 +964,7 @@ fn say(line: String) {
     log(Level::Info, line);
 }
 
-/// Detail for finding a problem; only kept when Settings turns debug lines on.
+/// Detail for finding a problem. Always in the file; the Log page shows it when asked for everything.
 fn debug(line: String) {
     log(Level::Debug, line);
 }
@@ -1106,6 +1102,32 @@ fn portable_config() -> Option<PathBuf> {
     Some(exe.parent()?.join("streamerz.json")).filter(|p| p.is_file())
 }
 
+/// Deletes what the tests of the days before left: some keep files open until they end.
+#[cfg(test)]
+fn sweep_test_folders(temp: &Path) {
+    const OURS: [&str; 5] = [
+        "streamerz-test-",
+        "streamerz-sound-",
+        "streamerz-engine-sound-",
+        "streamerz-chats-",
+        "streamerz-made-",
+    ];
+    for old in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let ours = old
+            .file_name()
+            .to_str()
+            .is_some_and(|name| OURS.iter().any(|start| name.starts_with(start)));
+        let age = old.metadata().and_then(|about| about.modified()).ok();
+        if ours
+            && age
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > 86_400)
+        {
+            let _ = std::fs::remove_dir_all(old.path());
+        }
+    }
+}
+
 pub(crate) fn config_path() -> PathBuf {
     if let Some(dir) = DEV_DIR.get() {
         return dir.join("streamerz.json");
@@ -1117,8 +1139,9 @@ pub(crate) fn config_path() -> PathBuf {
         static TEST_PATH: OnceLock<PathBuf> = OnceLock::new();
         return TEST_PATH
             .get_or_init(|| {
-                std::env::temp_dir()
-                    .join(format!("streamerz-test-{}", std::process::id()))
+                let temp = std::env::temp_dir();
+                sweep_test_folders(&temp);
+                temp.join(format!("streamerz-test-{}", std::process::id()))
                     .join("streamerz.json")
             })
             .clone();
@@ -1943,7 +1966,6 @@ fn main() {
         let err = error::StreamerzError::corrupted_config(&corrupt.path, &corrupt.detail, corrupt.recovered_backup);
         error::record_active("config.corrupted", err);
     }
-    set_debug_log(cfg.debug_log);
     fmt::set_shown_as(&cfg.date_format, &cfg.time_format);
     say(format!("config: {}", display_config_path(&config_path())));
     // ponytail: one runtime thread is plenty for a few sockets, and lighter than one per core.
@@ -1983,6 +2005,7 @@ fn main() {
                 save_later(c);
             });
             engine::set_current(&e, crash_tx);
+            core::status::start(&e);
             e.floating_allowed.set(true);
             core::floating::sync(&e);
             engine::Engine::forget_saved_chat_history();
@@ -2137,25 +2160,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn run_at_login_sets_and_removes_the_value() {
-        use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
-        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let read = || {
-            let mut buf = [0u16; 512];
-            let mut size = (buf.len() * 2) as u32;
-            // SAFETY: NUL-terminated names; the buffer and its size in bytes.
-            let r = unsafe {
-                RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    w(RUN_KEY).as_ptr(),
-                    w("streamerz-test").as_ptr(),
-                    RRF_RT_REG_SZ,
-                    std::ptr::null_mut(),
-                    buf.as_mut_ptr().cast(),
-                    &mut size,
-                )
-            };
-            (r == 0).then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
-        };
+        use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+        let read = || tray::reg_text(HKEY_CURRENT_USER, RUN_KEY, "streamerz-test");
         run_at_login("streamerz-test", Some(r#""C:\Program Files\Streamerz\Streamerz.exe""#)).unwrap();
         assert_eq!(read().as_deref(), Some(r#""C:\Program Files\Streamerz\Streamerz.exe""#));
         run_at_login("streamerz-test", None).unwrap();

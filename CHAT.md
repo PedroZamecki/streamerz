@@ -11,6 +11,14 @@ Everything the platforms' own chats show, and what Streamerz's chat (and the use
 Events come from the triggers (`engine/chatlog.rs`, `event_of`), so every trigger that fires one also
 puts it in the chat, whatever reads it. Try them without a live channel: `FireTrigger` (dev mode).
 
+A failed or unconfirmed send gets a short notice on the Chat page. Floating chat and overlays leave
+these notices out, even when they load earlier messages. The technical details go to the app log.
+
+To investigate, open **Log**, pick the run and choose **Everything**. Filter by **TikTok** for the
+browser connection, hidden page, account checks, send attempts and replies. Filter by **OBS** for
+the Streamerz module's requests, results and timings. **Save to send** includes the last three days
+even if a filter is on.
+
 ## Messages, every platform
 
 | Effect | Twitch | Kick | YouTube | TikTok |

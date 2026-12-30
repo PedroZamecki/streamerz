@@ -489,3 +489,124 @@ computer with a made-up key: no real provider was asked and nothing was sent to 
 | The floating window's Windows build under Wine, in a prefix of its own | The tools at 400 to 760 wide, pulling the column's edge and the retro windows, looked at |
 | Not run | Windows itself: the laptop didn't answer. A real AI provider, a real Ollama or LM Studio, and an answer sent to a live chat. Signing and GitHub-only checks |
 | The moving emote's test, after it failed once on the Windows of the CI | It counted pictures in 400 ms, which a busy computer misses. It now waits for seven moves and fails only when they come too fast or never: 120 of 120 passed here under full load |
+
+## Chat messages that fail: TikTok's page, Kick's refusals, the log, 2026-12-29
+
+Linux (i7-1355U), private settings, `env -u WAYLAND_DISPLAY DISPLAY=:99`. The browser, TikTok's answers and Kick's were
+pretend ones: nothing was sent to a real chat.
+
+| What | Result |
+|---|---|
+| The extension as it was, with five messages answered by an empty 200, a page of HTML or a failed request | It kept the same dead page every time. Only a 30 second timeout replaced it |
+| `npm run check` in streamerz-extension | Passed, 133 tests |
+| `python3 -P dev/check.py --fast --windows` | All 16 steps passed, `cargo xwin check` included |
+| `dev/scan_secrets.py --history`, `cargo audit`, `target/release/Streamerz --scenario tests/scenarios` | Passed, 197 of 197 scenarios |
+| Release build, `dev/appimage.sh`, `dev/packages.sh` | Built. `dev/check-packages.sh` wasn't run: `dpkg-deb` and `rpm` aren't on this computer |
+| Journeys `tiktok-refusing`, `tiktok-refusing-pt` (new, 1152 and 640 wide) and `tiktok-sending` | Passed and looked at |
+| Journeys `command`, `ai`, `chat-links` | Passed alone. Beside a release build some first changes took over 200 ms |
+| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed, 12.7 MB and 0.00% idle |
+| `dev/hidden.py`, 1.17.1 and now | 6.8 and 6.7 MB alone, 13.8 and 13.5 MB with OBS, 0.00% idle in both |
+| `dev/busy.py`, 1.17.1 and now | The same: 22 to 24 us a message, the slowest 0.8 to 1.0 ms. Compare builds from the same disk: one in `/tmp` looked 3 ms faster on its slowest message |
+| `dev/crash.py` on the release build | Back with OBS within 0.4 s after each crash, stays closed after the fourth and after quit |
+| `dev/windows.sh scenarios` (Wine) | 197 of 197 |
+| `dev/windows.sh tests` (Wine) | It ended in a stack overflow, since only cargo gave the tests their stack: the script does now. 2,039 passed and three failed. One passes alone. A folder watched again and an open module replaced fail alone too, in code this version doesn't change: they passed on the Windows of 1.17.1's CI |
+| Not run | Windows itself: the laptop didn't answer. A real TikTok live, a real Kick chat, and what made TikTok stop answering: the log didn't say, and now it does. Signing and GitHub-only checks |
+
+## The log, its page and Windows shortcuts, 2026-12-30
+
+Linux (i7-1355U) with private settings, `env -u WAYLAND_DISPLAY DISPLAY=:99`, and a real Windows 11 laptop with a Brazilian
+keyboard.
+
+| What | Result |
+|---|---|
+| `python3 -P dev/check.py --fast --windows` | All 16 steps passed. The log, crash and scenario tests ran again after the last two fixes |
+| Release build: `--scenario tests/scenarios`, `dev/crash.py` | 197 of 197. Back with OBS within 0.3 s after each crash, stays closed after the fourth and after quit |
+| `dev/windows.sh scenarios` (Wine) | 197 of 197 |
+| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed, 12.7 MB and 0.00% idle |
+| `dev/hidden.py`, 1.17.1 and now | 6.5 and 6.1 MB alone, 13.5 and 13.2 MB with OBS, 0.00% idle in both |
+| `dev/busy.py`, 1.17.1 and now | 23 and 21 us a message, 210 and 207 with actions. The start had become 5 ms slower, by putting the last run's log away: that waits 3 seconds now, and it takes 19.8 ms against 19.7 |
+| Journeys `log`, `log-pt` (new, 1152 and 640 wide) | Passed and looked at |
+| Windows: real keys, `dev/windows-shortcuts.py`, 1.17.1 | 10 of 17 checks failed, with nothing run or the wrong shortcut: one another program holds, F12, the keypad with Num Lock off or Shift, its Enter, Ctrl+Pause, and any over a game that turns shortcuts off |
+| Windows: the same, now | All 17 passed, twice in a row, and Print Screen too (Windows opens its screen capture as well) |
+| Journeys: 21 others that the log or the forms could touch | Passed, but `windows-kinds`: its "Add" took 202 to 222 ms where 200 are allowed. Repeated alone, five times each, it takes 171 ms before this version and 172 now |
+| Windows: `cargo test --workspace`, window tests, scenarios | 2,316, 315 and 197, all passed |
+| Windows: `dev/windows-crash.py` on a release build | Back in 0.5 to 1 s, with OBS in 1.4 to 1.9 s, stays closed after the fourth. 4.5 MB of its own hidden with OBS, 0.00% idle |
+| Windows: `dev/ui-smoke.py`, both languages | Passed |
+| Windows: the Log page, both languages, wide and at 640 | Right, and Save to send opens its folder. Found and fixed: a user name written with `/`, in lower case or inside JSON wasn't hidden, the search was too narrow at 640, and the start didn't say which Windows it is |
+| Not run | A real game, above all one run as administrator. A person's own keyboard: the keys were sent by the test. Signing, the .deb and .rpm checks and what only GitHub does |
+
+## Chat notices and diagnostics, 2026-12-30
+
+- The Chat test listens for live lines and alerts and reads both kinds of history after a failed Kick
+  send and an unconfirmed TikTok send. Chat shows both notices, the log keeps the details and the
+  viewer feeds get neither.
+- In the extension, `EXTENSION_VERSION=1.7.3 npm run check` passed all 134 tests, including two page
+  failures, reuse of a saved answer, a reconnect to an older desktop and filtering unexpected headers.
+  `python3 -P dev/sync-extension.py` and `python3 -P dev/verify-contracts.py` passed.
+- In the OBS module, `cmake -S . -B build`, `cmake --build build --target streamerz-obs -j 4`,
+  `ctest --test-dir build -R '^(profiler|links|view|outputs|film)$' --output-on-failure` under Xvfb
+  and `python3 -P -m unittest discover -s tests` passed (5 libobs and 11 script tests).
+- `env -u WAYLAND_DISPLAY xvfb-run -n 99 python3 -P dev/test-obs-module.py ../streamerz-obs/build/streamerz-obs.so`
+  passed for stock OBS, sound levels and Aitum Vertical. Fixed the test's setup to use the private
+  plugin folder the fixture makes. Each OBS log identified the build that answered.
+- With `cargo build --profile fast --features dev-ui` on display 99, a private Chromium profile with
+  the bundled extension reported the missing TikTok login in the app's disk log without the pairing
+  token. A private OBS answered version and outputs, then refused a view of a missing scene. The app
+  logged the request, result and time, folded duplicate reads and left out the scene name.
+- `python3 -P dev/check.py --fast --windows` passed 15 steps including the Windows type check and
+  317 frontend tests. The remaining step, `cargo test --profile ci-test --workspace --exclude streamerz-frontend --locked`,
+  passed on rerun (2,207 passed, 23 ignored). The first run had the earlier copy of the Chat guide
+  built in and a local donation socket took 3.25 s during linking, longer than the test's 300 ms.
+  `cargo clippy --all-targets -- -D warnings` passed after keeping the filter for known browser codes
+  explicit. `target/fast/Streamerz --scenario tests/scenarios` passed all 197.
+- No live chat posts, native Windows run of these diagnostics, signing, store, release packaging or
+  GitHub-only checks in this pass.
+
+## Release checks for 1.17.2, 2026-12-30
+
+- `python3 -P dev/check.py --windows` passed all 21 steps on Linux, including 2,207 core and
+  workspace tests (23 ignored), 317 frontend tests, Voice, Clippy, locale and workflow checks,
+  extension packaging, the history scan and the MSVC cross-check. The first audit reported
+  RUSTSEC-2026-0741. After `cargo update -p zvariant --precise 5.15.2` the audit passed with
+  13 allowed warnings. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` passed.
+- `STREAMERZ_VERSION=v1.17.2 cargo build --release --locked` and
+  `cargo build --release --locked --manifest-path voice/Cargo.toml` passed.
+  `target/release/Streamerz --scenario tests/scenarios` passed all 197.
+  `sh dev/appimage.sh v1.17.2`, `dev/packages.sh v1.17.2` and `bash dev/check-packages.sh`
+  passed for the standalone program, AppImage and zsync file, deb, rpm, Arch and Flatpak repository.
+  Both `dpkg-deb` and `rpm` read version 1.17.2.
+- After `cargo build --profile fast --features dev-ui`, `python3 -P dev/ui-smoke.py` passed in
+  English and with `--locale pt_BR` on display 99. `python3 -P dev/crash.py target/release/Streamerz`
+  reconnected to the OBS fixture in 0.3 to 0.4 s, kept three reports and stayed closed after
+  a fourth crash and after quit.
+- `python3 -P dev/hidden.py` compared the published 1.17.1 and this build in private profiles.
+  Hidden RSS went from 6.3 to 6.2 MB alone, from 13.1 to 13.2 MB with the OBS fixture and
+  stayed at 6.2 MB with Kick only. Idle CPU was 0.00% in every case.
+- In both component repositories, `scripts/commits.sh origin/main..HEAD`, `git diff --check origin/main`
+  and `actionlint` passed. The extension checks above passed again for 1.7.3.
+  In the OBS repository, `shellcheck scripts/*.sh .githooks/*`, the 11 script tests and
+  `cmake --build build --parallel 3` passed. Under Xvfb with software rendering,
+  `ctest --test-dir build --output-on-failure --timeout 300` passed 21 of 22.
+  The timing check in `face clip set` failed intermittently during compilation. Once the builds
+  finished, `ctest --test-dir build -R '^face clip set$' --repeat until-fail:3` passed three
+  times in a row without changing the test or its limits.
+- No live chat posts or combined live Twitch and OBS measurement. Native Windows execution of the
+  final changes, packaging the OBS DLL with the Linux module, signing, store submissions and
+  GitHub artifact reuse were outside these local checks.
+
+### Floating chat on Windows
+
+The Windows job on 0059a6da counted three frames while fading a line. The test slept between
+frames and could miss a 45 ms step. It now advances both clocks to just past each requested
+redraw and stops at expiry. It checks all seven opacity levels, that the line clears at one
+second and that an empty window schedules nothing. The app still uses the system clocks.
+
+- `cargo test --profile ci-test --locked -p streamerz-floating --lib` passed 29 tests on Linux.
+- `cargo xwin test --profile fast --locked --no-run -p streamerz-floating --lib --target x86_64-pc-windows-msvc --target-dir target/xwin`
+  built the Windows tests. In a private Wine prefix the fade test passed five consecutive
+  runs, then all 28 active tests passed with four test threads. Native Windows runs in CI.
+- `python3 -P dev/check.py --windows` passed all 21 steps again, including 2,207 workspace
+  and 317 frontend tests. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `python3 -P dev/sync-extension.py` and `python3 -P dev/verify-contracts.py` passed.
+- Repeated the 1.17.2 release build and Linux packaging commands above. All 197 scenarios
+  passed on the rebuilt binary and `bash dev/check-packages.sh` passed.

@@ -708,6 +708,14 @@ goes back to the gallery, Save and use on stream does both. Leaving with somethi
 holds, and opens as one being made. Add, Another file and
 Edit JSON are at the title. At a narrow size the head is above the settings, and a file can be dropped anywhere.
 
+## The Log page
+
+`frontend/src/controls/log.rs`. The pickers are at the top: the run (now or an earlier one), the part of the app and how
+serious. Search marks what it found. The arrows go to the previous and next problem. Warnings and errors have a light
+tint, days a heading, platforms their logo. A picked line shows Copy and Lines around it, also in its right-click menu.
+New lines keep the page at the end only while it is there already. **Save to send** makes one file and opens its folder:
+that is what a person is asked for, never "copy the log".
+
 ## Check before finishing
 
 - Reuse the shared helpers before adding a new control or pattern. If a reusable helper is missing, extend

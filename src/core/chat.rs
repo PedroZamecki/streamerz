@@ -2511,7 +2511,7 @@ fn card_extra(engine: &Rc<Engine>, line: &Line, act: &str, reason: Option<String
         tokio::task::spawn_local(async move {
             let (_, outcome) = engine.execute_one(565, settings).await;
             if let Some(error) = outcome.error {
-                engine.chat_note(&platform, format!("{what}: {error}"));
+                engine.chat_failed(&platform, &what, &error);
             }
         });
         return;
@@ -2527,7 +2527,7 @@ fn card_extra(engine: &Rc<Engine>, line: &Line, act: &str, reason: Option<String
             tokio::task::spawn_local(async move {
                 use crate::core::moderation_tiktok::{chat_act, ChatAct};
                 if let Err(why) = chat_act(&engine2, &line2.user_id, &line2.user, ChatAct::Unmute).await {
-                    engine2.chat_note("tiktok", format!("/unmute {}: {why}", line2.user));
+                    engine2.chat_failed("tiktok", &format!("/unmute {}", line2.user), &why);
                 }
             });
             return;
@@ -2540,7 +2540,7 @@ fn card_extra(engine: &Rc<Engine>, line: &Line, act: &str, reason: Option<String
                     None => engine2.kick_start().unban_user(&line2.user).await,
                 };
                 if let Err(why) = result {
-                    engine2.chat_note("kick", format!("/unban {}: {why}", line2.user));
+                    engine2.chat_failed("kick", &format!("/unban {}", line2.user), &why);
                 }
             });
             return;
@@ -2565,7 +2565,7 @@ fn card_extra(engine: &Rc<Engine>, line: &Line, act: &str, reason: Option<String
     tokio::task::spawn_local(async move {
         let (_, outcome) = engine.execute_one(code, settings).await;
         if let Some(error) = outcome.error {
-            engine.chat_note(&platform, format!("{what}: {error}"));
+            engine.chat_failed(&platform, &what, &error);
         }
     });
 }
@@ -2738,7 +2738,7 @@ fn set_mode(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
                     apply_local(&engine);
                 }
             }
-            Err(err) => engine.chat_note("twitch", format!("{what}: {err}")),
+            Err(err) => engine.chat_failed("twitch", &what, &err),
         }
     });
     Ok(json!({"accepted": true}))

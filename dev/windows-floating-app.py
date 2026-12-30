@@ -18,7 +18,6 @@ import re
 import shutil
 import subprocess as sp
 import sys
-import tempfile
 from threading import Thread
 import time
 import uuid
@@ -320,7 +319,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     # The browser lets go of its files a little after it ends.
-    with tempfile.TemporaryDirectory(prefix="streamerz-floating-", ignore_cleanup_errors=True) as folder, ExitStack() as stack:
+    with harness.scratch("streamerz-floating-") as folder, ExitStack() as stack:
         folder = Path(folder)
         if WINDOWS:
             env = dict(os.environ, HOME=str(folder), USERPROFILE=str(folder), APPDATA=str(folder),

@@ -18,7 +18,6 @@ import json
 import os
 import shutil
 import subprocess
-import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -48,7 +47,7 @@ def main():
     port, obs_port = harness.free_port(), harness.free_port()
     harness.PORT = port
     name = "Streamerz face test " + uuid.uuid4().hex
-    with tempfile.TemporaryDirectory(prefix="streamerz-face-", ignore_cleanup_errors=WINDOWS) as folder:
+    with harness.scratch("streamerz-face-") as folder:
         config = Path(folder) / "streamerz"
         config.mkdir()
         (config / "fixture.json").write_text(json.dumps({
