@@ -232,57 +232,6 @@
       }
     }
   },
-  "moderation_heading": {
-    "message": "Moderation bridge"
-  },
-  "moderation_count": {
-    "message": "$P1$ $P2$",
-    "placeholders": {
-      "p1": {
-        "content": "$1"
-      },
-      "p2": {
-        "content": "$2"
-      }
-    }
-  },
-  "moderation_countUnavailable": {
-    "message": "$P1$ unavailable",
-    "placeholders": {
-      "p1": {
-        "content": "$1"
-      }
-    }
-  },
-  "moderation_connecting": {
-    "message": "Connecting $P1$",
-    "placeholders": {
-      "p1": {
-        "content": "$1"
-      }
-    }
-  },
-  "moderation_manage": {
-    "message": "Manage in Streamerz"
-  },
-  "moderation_explain": {
-    "message": "Turning this on lets Streamerz read raid highlights and held messages in the Twitch and YouTube moderator chats you attach."
-  },
-  "moderation_failed": {
-    "message": "Unavailable. Run browser moderation setup in Streamerz."
-  },
-  "moderation_unsupported": {
-    "message": "Open a Twitch moderator view or stream manager, or a YouTube live chat popout."
-  },
-  "moderation_attachHint": {
-    "message": "Only the tabs you attach are read."
-  },
-  "moderation_attach": {
-    "message": "Attach this tab"
-  },
-  "moderation_detach": {
-    "message": "Detach this tab"
-  },
   "diagnostics_heading": {
     "message": "Diagnostics"
   },
@@ -330,9 +279,6 @@
   "component_queue": {
     "message": "Queue"
   },
-  "component_moderation": {
-    "message": "Moderation"
-  },
   "component_unknown": {
     "message": "Other"
   },
@@ -378,21 +324,6 @@
   "event_queue_full": {
     "message": "The send queue is full"
   },
-  "event_moderation_enabled": {
-    "message": "Moderation bridge turned on"
-  },
-  "event_moderation_disabled": {
-    "message": "Moderation bridge turned off"
-  },
-  "event_moderation_attached": {
-    "message": "Moderator tab attached"
-  },
-  "event_moderation_detached": {
-    "message": "Moderator tab detached"
-  },
-  "event_moderation_failed": {
-    "message": "Moderator tab could not connect"
-  },
   "event_unknown": {
     "message": "Unknown event"
   },
@@ -402,15 +333,6 @@
   "result_failed": {
     "message": "That did not work. Try again."
   },
-  "result_refused": {
-    "message": "Access was not granted"
-  },
-  "result_unsupportedTab": {
-    "message": "This tab is not a supported moderator chat"
-  },
-  "result_notConfigured": {
-    "message": "Run browser moderation setup in Streamerz"
-  },
   "result_notPaired": {
     "message": "Pair with Streamerz first"
   },
@@ -419,8 +341,5 @@
   },
   "result_invalidPort": {
     "message": "Enter a port from 1 to 65535."
-  },
-  "result_unavailable": {
-    "message": "Not available"
   }
 }

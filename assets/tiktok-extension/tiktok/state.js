@@ -9,7 +9,6 @@ export const EVENT_CODES = Object.freeze([
   "heartbeat.missed",
   "account.ready", "account.loginRequired", "account.loadFailed", "account.sessionChanged",
   "queue.limited", "queue.full",
-  "moderation.enabled", "moderation.disabled", "moderation.attached", "moderation.detached", "moderation.failed",
   "unknown",
 ]);
 export const RING_SIZE = 5;
@@ -19,7 +18,6 @@ export const ACCOUNT_STATES = Object.freeze(["ready", "loginRequired", "loading"
 export const ACCOUNT_REASONS = Object.freeze(["idle", "disconnected", "loadFailed", "sessionChanged"]);
 export const QUEUE_STATES = Object.freeze(["ready", "paced", "limited", "full", "unavailable"]);
 export const HOSTS = Object.freeze(["127.0.0.1", "localhost", "[::1]"]);
-export const TAB_STATES = Object.freeze(["eligible", "attached", "connecting", "unsupported"]);
 
 // TikTok handles are at most 24 characters, which also keeps credentials out of this field.
 const HANDLE_RE = /^[A-Za-z0-9._]{1,24}$/;
@@ -53,21 +51,6 @@ function capacity(value) {
   if (depth === null && state === null) return null;
   const next = Number.isSafeInteger(value.nextSendAt) && value.nextSendAt > 0 ? value.nextSendAt : null;
   return { depth, limit: limit || null, state, nextSendAt: next };
-}
-
-function moderation(value) {
-  if (!value || typeof value !== "object") return null;
-  const mode = oneOf(value.mode, ["controller", "readonly"], null);
-  if (!mode) return null;
-  return {
-    mode,
-    enabled: value.enabled === true,
-    available: value.available !== false,
-    twitch: count(value.twitch),
-    youtube: count(value.youtube),
-    connecting: count(value.connecting) ?? 0,
-    tab: oneOf(value.tab, TAB_STATES, null),
-  };
 }
 
 export function cleanEvent(entry) {
@@ -107,7 +90,6 @@ export function project(raw) {
     // "" is a confirmed "no active room", null is "not reported".
     roomHandle: raw.roomHandle === "" ? "" : cleanHandle(raw.roomHandle),
     capacity: capacity(raw.capacity),
-    moderation: moderation(raw.moderation),
     events: (Array.isArray(raw.events) ? raw.events : []).slice(0, RING_SIZE).map(cleanEvent),
   };
 }
@@ -135,7 +117,7 @@ export function createState({ now = Date.now } = {}) {
     connection: "disconnected", pairing: "notPaired", host: "127.0.0.1", port: DEFAULT_PORT, pendingPort: null,
     protocolRange: null, updateSide: null, heartbeatMs: null, heartbeatStale: false,
     accountState: "notActive", accountReason: "idle", handle: null, roomHandle: null,
-    capacity: null, moderation: null,
+    capacity: null,
   };
   let revision = 0;
   let last = "";

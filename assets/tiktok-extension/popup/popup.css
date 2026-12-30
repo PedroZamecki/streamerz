@@ -181,33 +181,6 @@ input[type="text"], textarea {
 input[type="text"] { width: 7ch; min-width: 72px; font-variant-numeric: tabular-nums; }
 textarea { width: 100%; resize: vertical; font-family: ui-monospace, monospace; font-size: 0.75rem; }
 
-[role="switch"] {
-  appearance: none;
-  flex: none;
-  position: relative;
-  width: 36px;
-  height: 20px;
-  margin: 0;
-  border: 1px solid var(--boundary);
-  border-radius: 999px;
-  background: var(--card);
-  cursor: pointer;
-}
-
-[role="switch"]::before {
-  content: "";
-  position: absolute;
-  top: 3px;
-  left: 3px;
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  background: var(--boundary);
-}
-
-[role="switch"]:checked { border-color: var(--accent); background: var(--accent); }
-[role="switch"]:checked::before { left: 19px; background: var(--on-accent); }
-
 meter { width: 100%; height: 8px; }
 
 summary { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; list-style: none; }
@@ -241,8 +214,4 @@ summary::-webkit-details-marker { display: none; }
   .dot { background: CanvasText; forced-color-adjust: none; }
   .card { border-color: CanvasText; }
   .button.primary { border: 2px solid Highlight; }
-  [role="switch"] { forced-color-adjust: none; border-color: ButtonText; background: ButtonFace; }
-  [role="switch"]::before { background: ButtonText; }
-  [role="switch"]:checked { background: Highlight; }
-  [role="switch"]:checked::before { background: HighlightText; }
 }

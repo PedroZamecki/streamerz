@@ -1,5 +1,5 @@
 // The popup only reads the bridge's state. Everything it does is a button the user presses.
-import { POPUP_PORT, MODERATION_ACCESS } from "../tiktok/protocol.js";
+import { POPUP_PORT } from "../tiktok/protocol.js";
 import { validPort } from "../tiktok/state.js";
 import * as model from "./model.js";
 
@@ -111,23 +111,6 @@ function renderCapacity() {
   setText($("queue-state"), parts.filter(Boolean).join(". "));
 }
 
-function renderModeration() {
-  const view = model.moderation(snapshot);
-  $("moderation").hidden = !view;
-  if (!view) return;
-  const toggle = $("moderation-switch");
-  toggle.hidden = !view.controller;
-  toggle.checked = view.enabled;
-  toggle.disabled = lost || busy.has("moderationEnable");
-  setText($("moderation-hint"), t(view.hint));
-  $("moderation-counts").hidden = view.controller && !view.enabled;
-  setText($("moderation-twitch"), t(view.twitch));
-  setText($("moderation-youtube"), t(view.youtube));
-  line($("moderation-connecting"), view.connecting);
-  $("attach").hidden = !view.attach;
-  $("detach").hidden = !view.detach;
-}
-
 let shownEvents = "";
 function renderEvents() {
   const events = snapshot?.events ?? [];
@@ -151,8 +134,8 @@ function renderEvents() {
 }
 
 function eventIcon(code) {
-  if (["desktop.connected", "account.ready", "pairing.saved", "moderation.attached"].includes(code)) return "circle-check";
-  if (["pairing.refused", "account.loadFailed", "moderation.failed", "queue.full"].includes(code)) return "circle-alert";
+  if (["desktop.connected", "account.ready", "pairing.saved"].includes(code)) return "circle-check";
+  if (["pairing.refused", "account.loadFailed", "queue.full"].includes(code)) return "circle-alert";
   if (code.startsWith("protocol.") || ["account.loginRequired", "queue.limited", "heartbeat.missed"].includes(code)) return "triangle-alert";
   return "info";
 }
@@ -171,9 +154,8 @@ function render() {
   renderDesktop();
   renderAccount();
   renderCapacity();
-  renderModeration();
   renderEvents();
-  for (const [id, action] of [["login", "login"], ["retry", "retryAccount"], ["open-live", "openLive"], ["attach", "attachCurrent"], ["detach", "detachCurrent"]]) {
+  for (const [id, action] of [["login", "login"], ["retry", "retryAccount"], ["open-live", "openLive"]]) {
     $(id).disabled = lost || busy.has(action);
   }
   renderPrimary();
@@ -278,16 +260,6 @@ $("reconnect").addEventListener("click", () => send("reconnect"));
 $("login").addEventListener("click", () => send("login"));
 $("retry").addEventListener("click", () => send("retryAccount"));
 $("open-live").addEventListener("click", () => send("openLive"));
-$("attach").addEventListener("click", () => send("attachCurrent"));
-$("detach").addEventListener("click", () => send("detachCurrent"));
-$("moderation-switch").addEventListener("change", async event => {
-  const toggle = event.target;
-  if (!toggle.checked) return send("moderationEnable", { enable: false });
-  // Must be asked for right here, inside the click.
-  const granted = await ext.permissions.request(MODERATION_ACCESS).catch(() => false);
-  if (granted) send("moderationEnable", { enable: true });
-  else toggle.checked = false;
-});
 $("copy").addEventListener("click", copy);
 
 localize();
