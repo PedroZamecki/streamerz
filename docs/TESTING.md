@@ -610,3 +610,22 @@ second and that an empty window schedules nothing. The app still uses the system
   `python3 -P dev/sync-extension.py` and `python3 -P dev/verify-contracts.py` passed.
 - Repeated the 1.17.2 release build and Linux packaging commands above. All 197 scenarios
   passed on the rebuilt binary and `bash dev/check-packages.sh` passed.
+
+## Shared chat pictures, the moderation bridge removed, 2026-12-30
+
+- `python3 -P dev/check.py --windows` passed all 21 steps on the final code: formatting, Clippy, the
+  workspace, window and Voice tests, the Windows type check, scripts, locales, secrets, `cargo audit` and workflows.
+- `cargo test --profile ci-test --locked -p streamerz-floating --lib -- --include-ignored` passed 31 tests.
+  With `SHOW` set it drew a shared chat line in all ten looks, checked by eye.
+- `python3 -P dev/ui-chat.py` at 640, 1100 and 1500 wide, dark and light, together and side by side: a real
+  Twitch channel's picture was found by its id and drawn with the logo, an unknown channel got the icon.
+- `python3 -P dev/floating-app.py` passed. A copy of it with the network on showed the picture arriving in the
+  floating chat after its line.
+- `python3 -P dev/ui-smoke.py` passed in English and with `--locale pt_BR`, side by side on two displays.
+- `STREAMERZ_VERSION=v1.17.3 cargo build --release --locked`, then `--scenario tests/scenarios` passed all
+  197 and `python3 -P dev/crash.py target/release/Streamerz` passed.
+- `python3 -P dev/hidden.py`, 1.17.2 against this build: 6.3 and 6.4 MB alone, 13.1 and 13.3 MB with OBS, 6.3 and
+  6.2 MB with Kick only. Idle CPU was 0.00% in every case.
+- TikTok extension 1.7.4: `npm run check` passed 118 tests. The store zip, loaded without its key in
+  Chromium 159, had TikTok ready in 0.7 s, where 1.7.3 gave up after 30 s. Signed out only.
+- Not done: Linux packaging, native Windows, sending on TikTok signed in, Edge, Firefox and a real shared chat.
