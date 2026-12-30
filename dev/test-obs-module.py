@@ -11,7 +11,6 @@ import math
 import mmap
 import os
 from pathlib import Path
-import shutil
 import socket
 import struct
 import subprocess
@@ -39,16 +38,7 @@ def check(ok, what):
 class Obs:
     def __init__(self, folder, module, case, fixtures, harness, port):
         harness.PORT = port
-        fixtures.settings(folder, case, port)
-        plugins = folder / "obs-studio/plugins"
-        plugins.unlink()
-        if fixtures.PLUGINS.is_dir():
-            for source in fixtures.PLUGINS.iterdir():
-                if not source.name.startswith("streamerz"):
-                    shutil.copytree(source, plugins / source.name)
-        target = plugins / "streamerz-obs/bin/64bit"
-        target.mkdir(parents=True)
-        shutil.copy(module, target / "streamerz-obs.so")
+        fixtures.settings(folder, case, port, module)
         env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":99"), QT_QPA_PLATFORM="xcb", XDG_CONFIG_HOME=str(folder))
         for key in ("WAYLAND_DISPLAY", "OBS_PLUGINS_PATH", "OBS_PLUGINS_DATA_PATH"):
             env.pop(key, None)
@@ -349,6 +339,8 @@ def main():
         try:
             version = obs.module("version")
             check(version["version"] >= 4 and version["view"] and version["transitions"], f"the module answers {version}")
+            ready = f"Streamerz {version['release']} ({version['build']}) registered with obs-websocket, protocol {version['version']}"
+            check(ready in obs.log.read_text(), "the OBS log identifies the loaded module")
             if case == "levels":
                 levels(obs, Path(scratch))
             else:

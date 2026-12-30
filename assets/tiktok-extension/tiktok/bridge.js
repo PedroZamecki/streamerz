@@ -1,6 +1,6 @@
 // The browser owns the account. TikTok runs in an offscreen frame, never a visible helper tab.
 import { PROTOCOL, FEATURES, ENDPOINT_RE, TOKEN_RE, POPUP_PORT, RELAY_PORT } from "./protocol.js";
-import { createState, cleanHandle, validPort, HOSTS } from "./state.js";
+import { createState, project, cleanHandle, validPort, HOSTS } from "./state.js";
 
 const ORIGIN = "https://www.tiktok.com";
 const PAGE = ORIGIN + "/live/history/center";
@@ -103,6 +103,16 @@ export function createBridge(env) {
   let turnedOff = false;
   // Whether this desktop answers pings (it said so in hello_ack).
   let telemetry = false;
+  let diagnostics = false;
+  function report(code) {
+    if (!diagnostics) return;
+    const event = project({ diagnostic: code });
+    if (event) push(event);
+  }
+  function recordChange(code) {
+    state.record(code);
+    report(code);
+  }
   let sequence = 0;
   let awaited = null;
 
@@ -138,6 +148,7 @@ export function createBridge(env) {
   function push(message) {
     if (ws?.readyState === Socket.OPEN) { try { ws.send(JSON.stringify(message)); } catch {} }
     if (message.op === "relay_closed") {
+      report("relay.closed");
       relaying = false;
       if (!running && hasContext) touch();
     }
@@ -147,6 +158,7 @@ export function createBridge(env) {
     if (pingTimer != null) { clearInterval(pingTimer); pingTimer = null; }
     awaited = null;
     telemetry = false;
+    diagnostics = false;
   }
 
   function ping() {
@@ -155,7 +167,7 @@ export function createBridge(env) {
       return;
     }
     if (awaited) {
-      state.record("heartbeat.missed");
+      recordChange("heartbeat.missed");
       // Two in a row: the connection is dead even if the browser hasn't noticed.
       if (state.raw.heartbeatStale) { dropped(ws); return; }
       state.update({ heartbeatStale: true });
@@ -218,7 +230,10 @@ export function createBridge(env) {
   }
   function touch(after = IDLE) {
     awake();
-    idleTimer = setTimeout(() => { closeContext().catch(() => {}); }, after);
+    idleTimer = setTimeout(() => {
+      report("page.idle");
+      closeContext().catch(() => {});
+    }, after);
   }
   // Which TikTok page this is, so Streamerz knows it is still talking to the same one.
   let pageId = null;
@@ -247,6 +262,7 @@ export function createBridge(env) {
     if (relaying) push({ op: "relay_closed", reason: "closed with the TikTok frame" });
     awake();
     if (creating) await creating.catch(() => {});
+    const wasOpen = hasContext;
     hasContext = false;
     pageId = null;
     stumbles = 0;
@@ -270,6 +286,7 @@ export function createBridge(env) {
       ffPending.clear();
     }
     await ext.declarativeNetRequest.updateSessionRules({ removeRuleIds: RULES });
+    if (wasOpen) report("page.closed");
   }
 
   function loading() {
@@ -277,13 +294,13 @@ export function createBridge(env) {
   }
 
   function signedOut() {
-    if (state.raw.accountState !== "loginRequired") state.record("account.loginRequired");
+    if (state.raw.accountState !== "loginRequired") recordChange("account.loginRequired");
     state.update({ accountState: "loginRequired", accountReason: null, handle: null, roomHandle: null });
   }
 
   function loadFailed() {
     if (state.raw.accountState === "loginRequired") return;
-    if (state.raw.accountReason !== "loadFailed") state.record("account.loadFailed");
+    if (state.raw.accountReason !== "loadFailed") recordChange("account.loadFailed");
     state.update({ accountState: "notActive", accountReason: "loadFailed", handle: null });
   }
 
@@ -306,7 +323,7 @@ export function createBridge(env) {
     }
     const handle = cleanHandle(username);
     if (!handle) return signedOut();
-    if (state.raw.handle !== handle || state.raw.accountState !== "ready") state.record("account.ready");
+    if (state.raw.handle !== handle || state.raw.accountState !== "ready") recordChange("account.ready");
     state.update({ accountState: "ready", accountReason: null, handle });
   }
 
@@ -314,10 +331,14 @@ export function createBridge(env) {
     if (creating) return creating;
     creating = (async () => {
       if (hasOffscreen) {
-        if ((await ext.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] })).length) return;
+        if ((await ext.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] })).length) {
+          if (!hasContext) report("page.restored");
+          return;
+        }
       } else if (ffFrame) {
         return;
       }
+      report("page.opening");
       loading();
       const cookies = await ext.cookies.getAll({ url: "https://www.tiktok.com/" });
       if (!cookies.some(c => c.name === "sessionid" && c.value)) throw failure("Log in to TikTok from Accounts > TikTok > Set up.", "login_required");
@@ -457,9 +478,15 @@ export function createBridge(env) {
       const kept = await recall("answers");
       recorded ??= new Map(Array.isArray(kept) ? kept : []);
     }
-    if (answers.has(key)) return answers.get(key);
+    if (answers.has(key)) {
+      report("send.pending");
+      return answers.get(key);
+    }
     const kept = recorded.get(key);
-    if (kept) return kept === "sent" ? { error: "TikTok's answer was lost.", code: "unknown" } : kept;
+    if (kept) {
+      report(kept === "sent" ? "send.unknown" : "send.recalled");
+      return kept === "sent" ? { error: "TikTok's answer was lost.", code: "unknown" } : kept;
+    }
     const run = (async () => {
       let result;
       try { result = await ask(request, epoch, () => leave(key)); }
@@ -481,7 +508,10 @@ export function createBridge(env) {
       accountChanged().catch(() => {});
       throw failure("The TikTok login changed.", "not_sent");
     }
-    if (!(await record(key, "sent"))) throw failure("The browser couldn't note this message.", "not_sent");
+    if (!(await record(key, "sent"))) {
+      report("send.recordFailed");
+      throw failure("The browser couldn't note this message.", "not_sent");
+    }
   }
 
   const askPage = (m, epoch = generation) => hasOffscreen ? askOffscreen(m, epoch) : askFrame(m);
@@ -493,7 +523,10 @@ export function createBridge(env) {
       if (m.op !== "page") stumbles = 0;
       return false;
     }
-    if (result.code === "request_failed") return ++stumbles >= 2;
+    if (result.code === "request_failed") {
+      report("page.failed");
+      return ++stumbles >= 2;
+    }
     return true;
   }
 
@@ -513,8 +546,14 @@ export function createBridge(env) {
         throw error;
       }
       if (epoch === generation && m.op !== "relay_open") observe(m, result);
-      if (m.op !== "relay_open" && broken(m, result)) await closeContext();
-      if (m.op === "relay_open" && result?.ok) relaying = true;
+      if (m.op !== "relay_open" && broken(m, result)) {
+        report("page.replacing");
+        await closeContext();
+      }
+      if (m.op === "relay_open" && result?.ok) {
+        relaying = true;
+        report("relay.opened");
+      }
       if (m.op === "page" && result?.params && pageId) return { ...result, page: pageId };
       return result;
     } finally {
@@ -526,6 +565,7 @@ export function createBridge(env) {
     try { return await ext.runtime.sendMessage({ target: "offscreen", request: m }); }
     catch (error) {
       if (epoch !== generation) throw error;
+      report("page.unreachable");
       await closeContext();
       if (m.op === "fetch" && (m.init?.method || "GET").toUpperCase() !== "GET") {
         throw failure(String(error.message || error), /Receiving end does not exist/.test(error.message) ? "not_sent" : "unknown");
@@ -547,7 +587,10 @@ export function createBridge(env) {
       if (!ffFrame?.contentWindow) throw failure("Streamerz closed", "not_sent");
     } catch (error) {
       // A frame that didn't load never will: the next request gets a new one.
-      if (frame && ffFrame === frame) await closeContext().catch(() => {});
+      if (frame && ffFrame === frame) {
+        report("page.unreachable");
+        await closeContext().catch(() => {});
+      }
       throw error;
     }
     return new Promise(resolve => {
@@ -660,6 +703,7 @@ export function createBridge(env) {
   function control(m, socket, accept) {
     if (m.op === "hello_ack") {
       telemetry = Array.isArray(m.features) && m.features.includes("telemetry");
+      diagnostics = telemetry && m.features.includes("diagnostics");
       accept();
       if (telemetry && socket.readyState === Socket.OPEN) ping();
       return true;
@@ -671,6 +715,7 @@ export function createBridge(env) {
     }
     if (m.op === "pong") {
       if (awaited && m.seq === awaited.seq) {
+        if (state.raw.heartbeatStale) report("heartbeat.recovered");
         state.update({ heartbeatMs: clock.now() - awaited.at, heartbeatStale: false });
         awaited = null;
       }
@@ -888,7 +933,7 @@ export function createBridge(env) {
     await keep("account", now);
     if (!now) signedOut();
     else {
-      state.record("account.sessionChanged");
+      recordChange("account.sessionChanged");
       state.update({ accountState: "notActive", accountReason: "sessionChanged", handle: null, roomHandle: null });
     }
     await closeContext();

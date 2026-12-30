@@ -115,8 +115,12 @@
       // TikTok's wrapper can swallow a failure and give nothing back.
       if (!res) throw new Error("TikTok's page gave no answer");
       const body = await res.text();
-      const check = [...(res.headers?.keys?.() ?? [])].filter(name => /verify|captcha|turing/i.test(name)).join(" ");
-      return { status: res.status, body, trace: trace({ type: res.headers?.get("content-type") || "", size: body.length, ...(check && { check }) }) };
+      const headers = [...(res.headers?.keys?.() ?? [])];
+      const check = headers.includes("bdturing-verify") ? "bdturing-verify"
+        : headers.some(name => /verify|captcha|turing/i.test(name)) ? "verification" : "";
+      const mime = res.headers?.get("content-type")?.split(";")[0].trim().toLowerCase();
+      const type = ["text/plain", "text/html", "application/json", "application/octet-stream"].includes(mime) ? mime : "other";
+      return { status: res.status, body, trace: trace({ type, size: body.length, ...(check && { check }) }) };
     } catch (err) {
       // The page works, this request didn't: it may or may not have reached TikTok.
       throw Object.assign(new Error(String(err?.message || err)), { code: "request_failed", trace: trace() });

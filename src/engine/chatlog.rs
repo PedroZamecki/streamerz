@@ -3282,6 +3282,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_sends_stay_in_chat_and_the_log_even_when_overlays_are_listening() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(serde_json::json!({"actions":[]}));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut subs = crate::engine::events::Subs::new();
+            subs.entry("Chat".into())
+                .or_default()
+                .extend(["Line".into(), "Alert".into()]);
+            e.listen(1, &subs, &tx);
+            crate::capture(true);
+            e.chat_sent(
+                "kick",
+                None,
+                std::time::Instant::now(),
+                Err("refused".into()),
+                "diagnostic detail".into(),
+            );
+            e.chat_unsure("tiktok", None, "diagnostic detail");
+            let log = crate::capture(false);
+            assert_eq!(log.iter().filter(|l| l.contains("diagnostic detail")).count(), 2);
+            let notes = e.chat_sync(u64::MAX, 0).2;
+            assert_eq!(notes.len(), 2);
+            assert!(notes.iter().all(|l| l.note && !l.text.contains("diagnostic detail")));
+            assert!(heard(&mut rx).is_empty(), "live overlays and floating chat");
+            assert!(e.chat_recent(200, true, true).is_empty(), "overlay history");
+            assert!(e.chat_since(u64::MAX).is_empty(), "floating chat history");
+        });
+    }
+
+    #[test]
     fn overlays_get_what_we_send_from_here_and_follows_too() {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {

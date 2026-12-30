@@ -34,7 +34,7 @@ def free_port(port):
         probe.bind(("127.0.0.1", port))
 
 
-def settings(folder, case, port):
+def settings(folder, case, port, module=None):
     base = case.split("-")[0]
     config = folder / "obs-studio"
     profile = config / "basic/profiles/Untitled"
@@ -53,16 +53,17 @@ def settings(folder, case, port):
         {"name": "Scene", "uuid": scene_id, "id": "scene", "versioned_id": "scene", "settings": {"id_counter": 1, "items": [{"name": "Test color", "source_uuid": color_id, "visible": True, "id": 1, "pos": {"x": 0, "y": 0}, "scale": {"x": 1, "y": 1}, "align": 5}]}, "mixers": 0, "enabled": True},
     ], "groups": [], "canvases": [], "transitions": [], "modules": {}, "resolution": {"x": 320, "y": 180}, "version": 2})
     enabled = {"stock": [], "suite": ["aitum-stream-suite"], "vertical": ["vertical-canvas"], "multi": ["aitum-multistream", "vertical-canvas"], "rtmp": ["obs-multi-rtmp"]}[base]
-    if case == "multi-module":
+    if case == "multi-module" or module:
+        module = module or os.getenv("STREAMERZ_OBS_MODULE")
         enabled.append("streamerz-obs")
     if os.name != "nt":
         plugins = config / "plugins"
         plugins.mkdir()
         for name in enabled:
-            if name == "streamerz-obs" and os.getenv("STREAMERZ_OBS_MODULE"):
+            if name == "streamerz-obs" and module:
                 binary = plugins / name / "bin/64bit/streamerz-obs.so"
                 binary.parent.mkdir(parents=True)
-                shutil.copyfile(os.environ["STREAMERZ_OBS_MODULE"], binary)
+                shutil.copyfile(module, binary)
             else:
                 shutil.copytree(PLUGINS / name, plugins / name)
     modules = [*MODULES, "streamerz-obs"]

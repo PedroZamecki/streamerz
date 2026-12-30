@@ -534,3 +534,30 @@ keyboard.
 | Windows: `dev/ui-smoke.py`, both languages | Passed |
 | Windows: the Log page, both languages, wide and at 640 | Right, and Save to send opens its folder. Found and fixed: a user name written with `/`, in lower case or inside JSON wasn't hidden, the search was too narrow at 640, and the start didn't say which Windows it is |
 | Not run | A real game, above all one run as administrator. A person's own keyboard: the keys were sent by the test. Signing, the .deb and .rpm checks and what only GitHub does |
+
+## Chat notices and diagnostics, 2026-12-30
+
+- The Chat test listens for live lines and alerts and reads both kinds of history after a failed Kick
+  send and an unconfirmed TikTok send. Chat shows both notices, the log keeps the details and the
+  viewer feeds get neither.
+- In the extension, `EXTENSION_VERSION=1.7.3 npm run check` passed all 134 tests, including two page
+  failures, reuse of a saved answer, a reconnect to an older desktop and filtering unexpected headers.
+  `python3 -P dev/sync-extension.py` and `python3 -P dev/verify-contracts.py` passed.
+- In the OBS module, `cmake -S . -B build`, `cmake --build build --target streamerz-obs -j 4`,
+  `ctest --test-dir build -R '^(profiler|links|view|outputs|film)$' --output-on-failure` under Xvfb
+  and `python3 -P -m unittest discover -s tests` passed (5 libobs and 11 script tests).
+- `env -u WAYLAND_DISPLAY xvfb-run -n 99 python3 -P dev/test-obs-module.py ../streamerz-obs/build/streamerz-obs.so`
+  passed for stock OBS, sound levels and Aitum Vertical. Fixed the test's setup to use the private
+  plugin folder the fixture makes. Each OBS log identified the build that answered.
+- With `cargo build --profile fast --features dev-ui` on display 99, a private Chromium profile with
+  the bundled extension reported the missing TikTok login in the app's disk log without the pairing
+  token. A private OBS answered version and outputs, then refused a view of a missing scene. The app
+  logged the request, result and time, folded duplicate reads and left out the scene name.
+- `python3 -P dev/check.py --fast --windows` passed 15 steps including the Windows type check and
+  317 frontend tests. The remaining step, `cargo test --profile ci-test --workspace --exclude streamerz-frontend --locked`,
+  passed on rerun (2,207 passed, 23 ignored). The first run had the earlier copy of the Chat guide
+  built in and a local donation socket took 3.25 s during linking, longer than the test's 300 ms.
+  `cargo clippy --all-targets -- -D warnings` passed after keeping the filter for known browser codes
+  explicit. `target/fast/Streamerz --scenario tests/scenarios` passed all 197.
+- No live chat posts, native Windows run of these diagnostics, signing, store, release packaging or
+  GitHub-only checks in this pass.

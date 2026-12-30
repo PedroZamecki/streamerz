@@ -96,11 +96,47 @@ impl Bridge {
     }
 }
 
+/// Only fixed events cross into the log. A browser can send arbitrary text, including credentials.
+pub(super) fn diagnostic(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "page.opening" => "opening the hidden page",
+        "page.restored" => "found the previous page after the extension restarted",
+        "page.idle" => "closing the idle page",
+        "page.closed" => "closed the page",
+        "page.unreachable" => "lost contact with the page",
+        "page.failed" => "the page answered but its request failed",
+        "page.replacing" => "discarding the page after a failure",
+        "account.ready" => "the browser confirmed the account",
+        "account.loadFailed" => "could not load the account",
+        "account.loginRequired" => "the browser needs a TikTok login",
+        "account.sessionChanged" => "the browser login changed",
+        "heartbeat.missed" => "missed a reply from Streamerz",
+        "heartbeat.recovered" => "Streamerz is answering again",
+        "relay.opened" => "opened the live connection through the page",
+        "relay.closed" => "the live connection through the page closed",
+        "send.pending" => "waiting for the previous attempt, no new post",
+        "send.recalled" => "returned a saved answer, no new post",
+        "send.unknown" => "the previous attempt has no recorded answer, no new post",
+        "send.recordFailed" => "could not record the attempt, nothing sent",
+        _ => return None,
+    })
+}
+
 /// The extension's answer in words, for the log: how TikTok answered and how old its page was.
 pub(super) fn describe(reply: &Value) -> String {
     let mut words = Vec::new();
     match reply["error"].as_str() {
-        Some(why) => words.push(format!("{why}, code {}", reply["code"].as_str().unwrap_or("none"))),
+        Some(why) => {
+            let reason = match why {
+                "Failed to fetch" | "TikTok's page gave no answer" => why,
+                _ => "browser request failed",
+            };
+            let code = reply["code"]
+                .as_str()
+                .filter(|code| matches!(*code, "request_failed" | "not_sent" | "login_required"))
+                .unwrap_or("unknown");
+            words.push(format!("{reason}, code {code}"));
+        }
         None => {
             let body = reply["body"].as_str().unwrap_or_default();
             words.push(format!(
@@ -114,13 +150,21 @@ pub(super) fn describe(reply: &Value) -> String {
         }
     }
     let trace = &reply["trace"];
-    let mut word = |key: &str, before: &str| {
-        if let Some(text) = trace[key].as_str().filter(|text| !text.is_empty()) {
-            words.push(format!("{before}{}", text.chars().take(80).collect::<String>()));
+    if let Some(mime) = trace["type"].as_str().and_then(|s| s.split(';').next()) {
+        if matches!(
+            mime,
+            "text/plain" | "text/html" | "application/json" | "application/octet-stream" | "other"
+        ) {
+            words.push(format!("as {mime}"));
         }
-    };
-    word("type", "as ");
-    word("check", "asking for a check: ");
+    }
+    if let Some(check) = trace["check"].as_str().filter(|s| !s.is_empty()) {
+        words.push(if check == "bdturing-verify" {
+            "asking for a check: bdturing-verify".into()
+        } else {
+            "asking for verification".into()
+        });
+    }
     if let Some(ms) = trace["ms"].as_u64() {
         words.push(format!("in {ms} ms"));
     }
@@ -145,6 +189,13 @@ mod tests {
         assert_eq!(describe(&refused), "TikTok answered HTTP 200, its code 4003");
         let threw = json!({"error": "Failed to fetch", "code": "request_failed"});
         assert_eq!(describe(&threw), "Failed to fetch, code request_failed");
+        let bad = json!({"error":"secret", "code":"secret", "trace":{"type":"secret", "check":"secret"}});
+        assert!(!describe(&bad).contains("secret"));
+        assert_eq!(
+            diagnostic("send.recalled"),
+            Some("returned a saved answer, no new post")
+        );
+        assert!(diagnostic("secret").is_none());
     }
 
     #[test]

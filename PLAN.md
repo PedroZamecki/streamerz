@@ -426,6 +426,8 @@ For every item:
   allowed or waiting), action and shortcut. Never what was written in chat, a login or the home folder's name.
 - [x] A new Log page: earlier runs, one part of the app at a time, search, previous and next problem, the lines around
   one, and a single file to send with the last 3 days.
+- [x] Keep delivery notices on Chat and out of floating chat and overlays, including their history.
+  Put TikTok browser events, send attempts and OBS module results in the app log.
 - [x] Shortcuts on Windows work when another program holds the same combination, for F12 alone, and for the keypad
   whatever Num Lock says.
 - [x] The tests clean up after themselves, which had filled a disk.

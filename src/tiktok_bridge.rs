@@ -1336,16 +1336,26 @@ impl Bridge {
         let ms = began.elapsed().as_millis();
         match &answer {
             Ok(answer) => {
-                let status = answer["status"].as_u64().filter(|status| *status != 200);
-                let status = status.map_or_else(String::new, |status| format!(", status {status}"));
-                let left_out = if status.is_empty() {
+                let status = answer["status"].as_u64();
+                let unusual = status.is_some_and(|s| {
+                    s != 200
+                        || answer["body"] == ""
+                        || answer["trace"]["type"] == "text/html"
+                        || answer["trace"]["check"].is_string()
+                });
+                let left_out = if !unusual {
                     crate::logs::seldom(&what, Duration::from_secs(60))
                 } else {
                     Some(0)
                 };
                 if let Some(left_out) = left_out {
+                    let detail = if unusual {
+                        format!(", {}", page::describe(answer))
+                    } else {
+                        status.map_or_else(String::new, |s| format!(", HTTP {s}"))
+                    };
                     crate::debug(format!(
-                        "{what}: answered in {ms} ms{status}{}",
+                        "{what}: answered in {ms} ms{detail}{}",
                         crate::logs::more(left_out)
                     ));
                 }
@@ -1572,7 +1582,12 @@ pub async fn send_message(e: &Rc<Engine>, text: &str, key: &str) -> Result<(), S
             return Err(SendError::Unknown(LINK_LOST.into()));
         }
     };
-    b.note_said(page::describe(&reply));
+    let detail = page::describe(&reply);
+    crate::debug(format!(
+        "TikTok extension: chat reply on connection {}: {detail}",
+        b.serial()
+    ));
+    b.note_said(detail);
     let result = sent(&reply);
     match &result {
         Ok(()) => {
@@ -1940,6 +1955,7 @@ fn resumed(e: &Rc<Engine>, serial: u64) {
 fn warm_again(e: &Rc<Engine>, serial: u64, secs: u64) {
     let e = e.clone();
     let epoch = e.tiktok_bridge.session_epoch();
+    crate::debug(format!("TikTok extension: checking the account again in {secs} s"));
     tokio::task::spawn_local(async move {
         tokio::time::sleep(Duration::from_secs(secs)).await;
         let b = &e.tiktok_bridge;
@@ -2104,6 +2120,7 @@ where
             .is_some_and(|f| f.iter().any(|f| f == name))
     };
     let wants_telemetry = has_feature("telemetry");
+    let diagnostics = wants_telemetry && has_feature("diagnostics");
     b.relays.set(has_feature("relay"));
     b.moderation_handoff.set(has_feature("moderation_handoff"));
     b.telemetry.set(wants_telemetry);
@@ -2117,7 +2134,7 @@ where
             "protocol": PROTOCOL,
             "minimum": MIN_PROTOCOL,
             "maximum": PROTOCOL,
-            "features": ["telemetry", "relay", "moderation_handoff", "once", "resume"],
+            "features": ["telemetry", "relay", "moderation_handoff", "once", "resume", "diagnostics"],
         })
         .to_string();
         let _ = tx.send(ack);
@@ -2131,6 +2148,14 @@ where
     if wants_telemetry {
         push_desktop_state(&e);
     }
+    let version = hello["version"]
+        .as_str()
+        .filter(|s| crate::addons::version(s).is_some())
+        .unwrap_or("unknown");
+    crate::debug(format!(
+        "TikTok extension: connection {serial}, version {version}, protocol {PROTOCOL}, diagnostics {diagnostics}, saved answers {}, relay {}",
+        b.ledger().is_some(), b.relays()
+    ));
     if b.resume(hello["resume"].as_str().unwrap_or_default()) {
         crate::say("TikTok: the browser extension is back".into());
         resumed(&e, serial);
@@ -2178,7 +2203,16 @@ where
                         }
                         continue;
                     }
+                    if v["op"] == "diagnostic" {
+                        if diagnostics {
+                            if let Some(event) = v["code"].as_str().and_then(page::diagnostic) {
+                                crate::debug(format!("TikTok extension: connection {serial}, {event}"));
+                            }
+                        }
+                        continue;
+                    }
                     if v["op"] == "session_changed" {
+                        crate::debug("TikTok extension: checking the account again after a session change".into());
                         b.session_epoch.set(b.session_epoch.get().wrapping_add(1));
                         warm(&e, serial);
                         continue;
@@ -3187,7 +3221,7 @@ mod tests {
             let (mut c, s) = ws_pair().await;
             let srv = tokio::task::spawn_local(serve(e.clone(), s));
             c.send(Message::Text(
-                json!({"op": "hello", "token": token, "protocol": PROTOCOL, "version": "1.6.0", "features": ["relay", "moderation_handoff", "telemetry"]})
+                json!({"op": "hello", "token": token, "protocol": PROTOCOL, "version": "1.6.0", "features": ["relay", "moderation_handoff", "telemetry", "diagnostics"]})
                     .to_string()
                     .into(),
             ))
@@ -3216,6 +3250,16 @@ mod tests {
             assert_eq!(state["queue"]["limit"], 10);
             assert_eq!(state["moderation"], json!({"twitch": 0, "youtube": 0}));
 
+            assert!(ack["features"].as_array().unwrap().iter().any(|v| v == "diagnostics"));
+            for code in ["page.unreachable", "secret-event"] {
+                c.send(Message::Text(
+                    json!({"op":"diagnostic","code":code,"id":1,"extra":"secret-event"})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            }
             // Send ping with seq=7 and verify matching pong arrives.
             c.send(Message::Text(json!({"op": "ping", "seq": 7}).to_string().into()))
                 .await
@@ -3235,6 +3279,13 @@ mod tests {
                 }
             }
             assert!(got_pong, "desktop must answer ping seq with pong seq");
+            let log = crate::log_lines(100, crate::Level::Debug, 0);
+            assert!(log
+                .iter()
+                .any(|line| line["text"].as_str().unwrap().ends_with("lost contact with the page")));
+            assert!(!log
+                .iter()
+                .any(|line| line["text"].as_str().unwrap().contains("secret-event")));
             assert!(e.tiktok_bridge.supports_telemetry());
 
             let _ = c.close(None).await;

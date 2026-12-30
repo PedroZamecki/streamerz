@@ -119,7 +119,7 @@ impl File {
     }
 }
 
-fn version(v: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn version(v: &str) -> Option<(u64, u64, u64)> {
     let mut parts = v.split('.').map(|n| n.parse::<u64>().ok());
     let version = (parts.next()??, parts.next()??, parts.next()??);
     parts.next().is_none().then_some(version)

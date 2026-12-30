@@ -233,12 +233,20 @@ pub fn finish() {
 /// Whether a line that can come many times a minute is written now: once in `every` for the same `what`, with how
 /// many were left out since the last one. A busy chat must not push everything else out of the log.
 pub fn seldom(what: &str, every: Duration) -> Option<u32> {
+    seldom_unless_changed(what, "", every)
+}
+
+/// Count repeats only while the answer stays the same. The first recovery is always visible.
+pub fn seldom_unless_changed(what: &str, state: &'static str, every: Duration) -> Option<u32> {
     use std::collections::BTreeMap;
-    static SEEN: Mutex<BTreeMap<String, (Instant, u32)>> = Mutex::new(BTreeMap::new());
+    static SEEN: Mutex<BTreeMap<String, (Instant, u32, &'static str)>> = Mutex::new(BTreeMap::new());
     const MOST: usize = 256;
     let mut seen = SEEN.lock().ok()?;
-    if let Some((last, left_out)) = seen.get_mut(what) {
-        if last.elapsed() < every {
+    if let Some((last, left_out, previous)) = seen.get_mut(what) {
+        if *previous != state {
+            *previous = state;
+            *left_out = 0;
+        } else if last.elapsed() < every {
             *left_out += 1;
             return None;
         }
@@ -246,12 +254,12 @@ pub fn seldom(what: &str, every: Duration) -> Option<u32> {
         return Some(std::mem::take(left_out));
     }
     if seen.len() >= MOST {
-        seen.retain(|_, (last, _)| last.elapsed() < every);
+        seen.retain(|_, (last, _, _)| last.elapsed() < every);
         if seen.len() >= MOST {
             seen.clear();
         }
     }
-    seen.insert(what.to_owned(), (Instant::now(), 0));
+    seen.insert(what.to_owned(), (Instant::now(), 0, state));
     Some(0)
 }
 
@@ -557,6 +565,16 @@ pub fn bundle(dir: &Path, state: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quick_recovery_is_not_a_repeat_of_the_last_success() {
+        let log = |state| seldom_unless_changed("module test", state, Duration::from_secs(60));
+        assert_eq!(log("ready"), Some(0));
+        assert_eq!(log("ready"), None);
+        assert_eq!(log("busy"), Some(0));
+        assert_eq!(log("busy"), None);
+        assert_eq!(log("ready"), Some(0));
+    }
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("streamerz-logs-{name}-{}", std::process::id()));

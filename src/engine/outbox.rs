@@ -57,6 +57,9 @@ impl Engine {
                 if let Some(seq) = local {
                     self.chat_unlocal(seq);
                 }
+                crate::error(format!(
+                    "TikTok: message not sent, the queue is full ({WAITING} waiting)"
+                ));
                 let n = WAITING.to_string();
                 self.chat_note("tiktok", trf("chat.tiktok_queue_full", &[("count", &n)]));
                 crate::tiktok_bridge::push_desktop_state(self);
@@ -144,6 +147,16 @@ impl Engine {
             if let Some(ledger) = &lost {
                 let another = b.is_connected() && b.ledger() != *ledger;
                 if ledger.is_none() || another || late || !self.tiktok_comes_back() {
+                    let reason = if ledger.is_none() {
+                        "the browser cannot recall earlier sends"
+                    } else if another {
+                        "the browser restarted"
+                    } else if late {
+                        "the wait expired"
+                    } else {
+                        "the live or account is unavailable"
+                    };
+                    crate::debug(format!("TikTok: no second post because {reason}"));
                     return Err(Failed::Unsure);
                 }
             }
@@ -157,6 +170,7 @@ impl Engine {
                 crate::tiktok_bridge::recover(self, true);
                 if !*told && waiting.elapsed() >= QUIET {
                     *told = true;
+                    crate::debug("TikTok: a message is waiting for the live or browser account to return".into());
                     self.chat_note("tiktok", tr("chat.tiktok_waiting").to_string());
                 }
                 tokio::time::sleep(LOOK).await;
@@ -176,6 +190,18 @@ impl Engine {
                 self.chat_expect_echo(seq);
             }
             let serial = b.serial();
+            crate::debug(format!(
+                "TikTok: chat attempt {} on connection {serial}, {} ms since queued, {}",
+                tries + 1,
+                message.at.elapsed().as_millis(),
+                if lost.is_some() {
+                    "checking the previous attempt with the same key"
+                } else if blocked {
+                    "after replacing the page"
+                } else {
+                    "sending"
+                }
+            ));
             let failed = match crate::tiktok_bridge::send_message(self, &message.text, &key).await {
                 Ok(()) => {
                     *told = false;
@@ -204,6 +230,7 @@ impl Engine {
                     }
                     let fresh = !blocked && b.serial() == serial && b.replace_page().await;
                     if !sure && (message.local.is_none() || !self.tiktok_read_elsewhere()) {
+                        crate::debug("TikTok: no independent chat confirmation, no second post".into());
                         return Err(Failed::Unsure);
                     }
                     if !fresh {
@@ -245,9 +272,14 @@ impl Engine {
         let since = Instant::now();
         loop {
             if self.chat_echoed(seq) {
+                crate::debug("TikTok: confirmed the message in the live, no second post".into());
                 return true;
             }
             if since.elapsed() >= ECHO {
+                crate::debug(format!(
+                    "TikTok: no copy in the live after {} ms",
+                    since.elapsed().as_millis()
+                ));
                 return false;
             }
             tokio::time::sleep(LOOK).await;
