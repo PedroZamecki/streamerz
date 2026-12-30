@@ -42,6 +42,57 @@ SAID = [
 ]
 
 
+def fails(args, how):
+    """The window ends at a picture each time it draws it: it comes back without it, and the log says why."""
+    with display("x11") as env:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            harness.PORT = probe.getsockname()[1]
+        name = "floating-" + uuid.uuid4().hex
+        emote = hashlib.sha256(b"https://files.kick.com/emotes/1/fullsize").hexdigest()[:24]
+        cfg = Path(env["HOME"]) / "fixture.json"
+        cfg.write_text(json.dumps({"locale": "en_US", "instance_name": name, "setup_completed": True, "updates": "ignore",
+                                   "websockets": {"port": harness.PORT}}))
+        env.update(TMPDIR=env["HOME"], STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(harness.PORT), STREAMERZ_FAIL_AT=f"{how}:{emote}")
+        log = Path(env["HOME"]) / "app.log"
+        app = sp.Popen([args.bin, "--config", cfg], env=env, stdout=log.open("w"), stderr=sp.STDOUT)
+        try:
+            def connect():
+                assert app.poll() is None, "the dev instance exited"
+                try:
+                    return harness.Ws(expected_name=name)
+                except ConnectionRefusedError:
+                    return None
+            ws = wait(connect, 35)
+            seed(next(p.parent for p in Path(env["HOME"]).rglob("streamerz.json")) / "cache" / "img", env["HOME"])
+
+            def request(kind, **more):
+                r = ws.ask(dict(request=kind, id="fails", **more))
+                assert r["status"] == "ok", r
+                return r
+
+            said = lambda: log.read_text(errors="replace").count("Floating chat stopped")
+            request("StreamerzFloatingChat", op="set", settings=dict(enabled=True, locked=True, seconds=60))
+            wait(lambda: request("StreamerzFloatingChat", op="read")["window"])
+            request("InjectChat", platform="kick", user="Ari", userId="1", role="viewer", text="Look [emote:1:Wave] here")
+            # Without a word it takes one more time to know what it was.
+            ends = 1 if how == "panic" else 2
+            wait(lambda: said() == ends, 15)
+
+            def lit():
+                shot = request("StreamerzFloatingChat", op="shot")["inlineImage"]["data"]
+                return Image.open(BytesIO(base64.b64decode(shot))).convert("RGBA").getbbox()
+            wait(lambda: request("StreamerzFloatingChat", op="read")["window"], 15)
+            wait(lit, 10)
+            time.sleep(1)
+            text = log.read_text(errors="replace")
+            assert said() == ends and f"picture {emote}" in text and "left out" in text, text[-3000:]
+            ws.s.close()
+            print(f"{how}: back with its message after {ends}, and the log says why")
+        finally:
+            stop(app)
+
+
 def beside(args, request, floating, picture, ui):
     """The same lines on the Chat page and in the floating chat, in one picture to look at."""
     for platform, user, color, role, text in SAID:
@@ -262,4 +313,7 @@ if __name__ == "__main__":
         os.environ["STREAMERZ_OFFLINE"] = "1"
         os.execvp("unshare", ["unshare", "--map-current-user", "--net", "--keep-caps", "sh", "-c",
                               'ip link set lo up && exec "$0" "$@"', sys.executable, "-P", *sys.argv])
+    if not options.compare:
+        fails(options, "panic")
+        fails(options, "abort")
     run(options)

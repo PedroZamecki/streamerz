@@ -8,7 +8,7 @@ use crate::{say, Chat, Hold, Result};
 use serde_json::json;
 use std::io::BufRead;
 use std::ptr::{null, null_mut};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -27,8 +27,12 @@ const LINE: u32 = WM_APP;
 const SCREENS: u32 = WM_APP + 1;
 /// Another program came to the front.
 const FRONT: u32 = WM_APP + 2;
+/// The core closed the pipe, or is gone.
+const GONE: u32 = WM_APP + 3;
 /// Not in `windows-sys` with the features used here.
 const MOUSE_LEAVE: u32 = 0x02A3;
+/// How long Windows may refuse the picture before a new window is tried.
+const REFUSED: Duration = Duration::from_secs(15);
 
 unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
@@ -136,6 +140,8 @@ struct Window {
     /// The style and the capture rule it has.
     had: Option<(bool, bool)>,
     placed: Option<Area>,
+    /// Since when Windows doesn't take its picture.
+    refused: Option<Instant>,
 }
 impl Window {
     unsafe fn top(&self) {
@@ -228,8 +234,15 @@ impl Window {
                     null()
                 },
             };
-            if UpdateLayeredWindowIndirect(self.hwnd, &info) == 0 {
-                return Err(std::io::Error::last_os_error().into());
+            #[cfg(feature = "test-support")]
+            let refused = crate::last::refused();
+            #[cfg(not(feature = "test-support"))]
+            let refused = false;
+            if refused || UpdateLayeredWindowIndirect(self.hwnd, &info) == 0 {
+                let error = std::io::Error::last_os_error();
+                // The next one starts over, with all of it.
+                (self.sheet, self.placed) = (None, None);
+                return Err(error.into());
             }
             self.placed = Some(area);
         }
@@ -296,8 +309,7 @@ pub(crate) fn run(mut chat: Chat) -> Result {
                 }
                 PostMessageW(window as HWND, LINE, 0, 0);
             }
-            // The core closed or is gone, and the window goes with it.
-            PostMessageW(window as HWND, WM_CLOSE, 0, 0);
+            PostMessageW(window as HWND, GONE, 0, 0);
         });
         let event = EVENT_SYSTEM_FOREGROUND;
         SetWinEventHook(
@@ -316,6 +328,7 @@ pub(crate) fn run(mut chat: Chat) -> Result {
             shown: false,
             had: None,
             placed: None,
+            refused: None,
         };
         let mut turned = 0;
         let mut monitors: Vec<Monitor> = Vec::new();
@@ -366,8 +379,22 @@ pub(crate) fn run(mut chat: Chat) -> Result {
                     }
                     if frame.empty {
                         window.hide();
-                    } else {
-                        window.show(&chat, &m.area, &frame.damage)?;
+                    } else if let Err(error) = window.show(&chat, &m.area, &frame.damage) {
+                        // A screen that changes or a locked computer can do this: it is tried again for a while.
+                        let (w, h) = (chat.paint.canvas.w, chat.paint.canvas.h);
+                        let scale = chat.scale;
+                        let why = format!("Windows didn't take its picture ({w}x{h}, scale {scale}): {error}");
+                        let now = Instant::now();
+                        if window.refused.is_none() {
+                            say(json!({"note": why}));
+                        }
+                        if now - *window.refused.get_or_insert(now) > REFUSED {
+                            return Err(why.into());
+                        }
+                        let again = now + Duration::from_secs(1);
+                        chat.until = Some(chat.until.map_or(again, |at| at.min(again)));
+                    } else if window.refused.take().is_some() {
+                        say(json!({"note": "Windows takes its picture again"}));
                     }
                 }
             }
@@ -384,7 +411,7 @@ pub(crate) fn run(mut chat: Chat) -> Result {
             }
             let mut msg = MSG::default();
             if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
-                return Ok(());
+                return Err("Windows told it to quit".into());
             }
             // The page has windows and timers of its own on this thread.
             if msg.hwnd != hwnd && !msg.hwnd.is_null() {
@@ -401,6 +428,7 @@ pub(crate) fn run(mut chat: Chat) -> Result {
                         chat.command(serde_json::from_str(&line)?);
                     }
                 }
+                GONE => return Ok(()),
                 SCREENS => {
                     monitors.clear();
                     chat.dirty = true;
@@ -464,7 +492,7 @@ pub(crate) fn run(mut chat: Chat) -> Result {
                 _ => {
                     DispatchMessageW(&msg);
                     if IsWindow(hwnd) == 0 {
-                        return Ok(());
+                        return Err("another program closed its window".into());
                     }
                 }
             }

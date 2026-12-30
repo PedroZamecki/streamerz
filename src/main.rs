@@ -1756,8 +1756,8 @@ fn main() {
         return streamerz_frontend::floating::proof::run();
     }
     if std::env::args_os().nth(1).is_some_and(|a| a == "--floating-chat") {
-        if let Err(error) = streamerz_floating::run(streamerz_frontend::asset) {
-            eprintln!("Streamerz: {error}");
+        // It tells the core what went wrong.
+        if streamerz_floating::run(streamerz_frontend::asset).is_err() {
             std::process::exit(1);
         }
         return;

@@ -159,6 +159,7 @@ impl Text {
     }
 
     pub fn word(&mut self, text: &str, font: Font) -> Word {
+        let text = &*one_line(text);
         if (!self.system && !self.family.is_empty()) || self.needs_system(text) {
             self.load_system();
         }
@@ -192,6 +193,7 @@ impl Text {
 
     /// `text` in one line no wider than `room`, its end left out when it doesn't fit.
     pub fn cut(&mut self, text: &str, font: Font, room: f32) -> Word {
+        let text = &*one_line(text);
         let whole = self.word(text, font);
         if whole.w <= room {
             return whole;
@@ -202,6 +204,7 @@ impl Text {
 
     /// The pieces `text` is broken into so that none is wider than `room`.
     pub fn broken(&mut self, text: &str, font: Font, room: f32) -> Vec<Word> {
+        let text = &*one_line(text);
         let mut words = Vec::new();
         let mut rest = text;
         while !rest.is_empty() {
@@ -246,7 +249,18 @@ impl Text {
         }
         for glyph in &word.glyphs {
             let spot = glyph.physical((x, y + word.base), 1.);
-            let Some(image) = self.cache.get_image(&mut self.fonts, spot.cache_key) else {
+            let key = spot.cache_key;
+            if !self.cache.image_cache.contains_key(&key) {
+                let name = || {
+                    let face = self.fonts.db().face(key.font_id);
+                    let font = face.map_or("no font", |face| face.post_script_name.as_str());
+                    format!("letter {} of {font}", key.glyph_id)
+                };
+                let name = name();
+                let made = crate::last::step(|| name, || self.cache.get_image_uncached(&mut self.fonts, key));
+                self.cache.image_cache.insert(key, made);
+            }
+            let Some(Some(image)) = self.cache.image_cache.get(&key) else {
                 continue;
             };
             let place = image.placement;
@@ -267,6 +281,17 @@ impl Text {
                 }
             }
         }
+    }
+}
+
+/// `text` with a space for everything that ends a line or a paragraph: a word is one line, and the engine gives up on
+/// a line with paragraphs read in different directions.
+fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+    let ends = |c: char| matches!(c, '\n' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2029}');
+    if text.contains(ends) {
+        text.replace(ends, " ").into()
+    } else {
+        text.into()
     }
 }
 

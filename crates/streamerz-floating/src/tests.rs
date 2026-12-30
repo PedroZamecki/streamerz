@@ -240,6 +240,44 @@ fn a_shared_chat_line_wears_its_channels_picture_with_the_logo_on_it() {
 }
 
 #[test]
+fn lines_and_paragraphs_that_end_inside_a_message_are_drawn_as_spaces() {
+    // Text read in both directions with these in it ended the window.
+    for text in [
+        "\u{5d0}\u{2029}b",
+        "b\u{1d}\u{5d0}",
+        "a\u{85}\u{5d0}",
+        "\u{5d0}\r\nb",
+        "\u{2029}",
+    ] {
+        let mut paint = paint(json!({"seconds": 300}));
+        paint.add(
+            json!({"platform": "kick", "user": text, "text": text, "reply": {"user": text, "text": text}, "tag": text}),
+            Duration::ZERO,
+        );
+        assert!(!paint.draw().empty, "{text:?}");
+    }
+}
+
+#[test]
+fn what_ended_the_window_before_is_left_out() {
+    let folder = std::env::temp_dir().join(format!("streamerz-floating-avoid-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("bad.png");
+    let red = image::RgbaImage::from_pixel(28, 28, image::Rgba([255, 0, 0, 255]));
+    red.save(&file).unwrap();
+    let reds = |avoid: Value| {
+        crate::last::configure(&json!({"avoid": avoid}));
+        let mut paint = paint(json!({"seconds": 300}));
+        paint.add(json!({"platform": "kick", "user": "Sam", "parts": [{"e": "Wave", "u": "https://w"}], "files": {"https://w": file}}), Duration::ZERO);
+        assert!(!paint.draw().empty);
+        paint.canvas.px.chunks(4).filter(|px| *px == [0, 0, 255, 255]).count()
+    };
+    assert!(reds(json!([])) > 300);
+    assert_eq!(reds(json!(["picture bad.png"])), 0);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn a_moving_emote_draws_its_own_pixels_only() {
     let folder = std::env::temp_dir().join(format!("streamerz-floating-emote-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();

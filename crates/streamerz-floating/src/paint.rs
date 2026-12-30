@@ -677,7 +677,9 @@ impl Paint {
                 row.art = None;
                 continue;
             }
-            let art = (row.art).get_or_insert_with(|| row::draw(&row.value, area.w, style, text, pictures));
+            let art = (row.art).get_or_insert_with(|| {
+                crate::last::line(&row.value, || row::draw(&row.value, area.w, style, text, pictures))
+            });
             let h = art.canvas.h;
             if h > room && !shown.is_empty() {
                 // Cut in half it would be read without its beginning.

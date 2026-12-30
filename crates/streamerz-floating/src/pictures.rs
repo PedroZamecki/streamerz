@@ -90,10 +90,11 @@ impl Pictures {
         if let Some(had) = self.files.get(&key) {
             return had.clone();
         }
-        let made = std::fs::read(path)
-            .ok()
-            .and_then(|data| decode(&data, fit))
-            .map(Rc::new);
+        let name = || {
+            let name = std::path::Path::new(path).file_name().unwrap_or_default();
+            format!("picture {}", name.to_string_lossy())
+        };
+        let made = crate::last::step(name, || decode(&std::fs::read(path).ok()?, fit)).map(Rc::new);
         self.bytes += made.as_ref().map_or(0, |p| p.bytes());
         if self.bytes > BUDGET || self.files.len() > 1024 {
             self.files
