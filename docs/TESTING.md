@@ -628,4 +628,8 @@ second and that an empty window schedules nothing. The app still uses the system
   6.2 MB with Kick only. Idle CPU was 0.00% in every case.
 - TikTok extension 1.7.4: `npm run check` passed 118 tests. The store zip, loaded without its key in
   Chromium 159, had TikTok ready in 0.7 s, where 1.7.3 gave up after 30 s. Signed out only.
-- Not done: Linux packaging, native Windows, sending on TikTok signed in, Edge, Firefox and a real shared chat.
+- `sh dev/appimage.sh v1.17.3`, `dev/packages.sh v1.17.3` and `bash dev/check-packages.sh` passed.
+- The floating chat's Windows tests, built with `cargo xwin test -p streamerz-floating --lib`, passed 29 of 29 in a
+  private Wine prefix.
+- Not done: a real Windows computer (the test laptop was offline), signing, sending on TikTok signed in, Edge,
+  Firefox and a real shared chat.
