@@ -103,8 +103,8 @@ server. `kick_follows` in MCP has `test_relay` and `forget_relay_secret`.
   Use the list for Esc, F13 to F24 or a combination the desktop keeps. Choose the modifiers and search for
   the key. The eraser turns off a saved shortcut. Save the form to apply changes.
   While recording, Streamerz releases its own shortcuts. Another program or the desktop can still take a
-  key, even if you pick it by hand. AltGr has no separate modifier in this format. Windows treats both
-  Enter keys alike for global shortcuts. Keys are named by what your keyboard's layout prints on them, and the list
+  key, even if you pick it by hand. AltGr has no separate modifier in this format. Windows tells
+  both Enter keys apart, and the keypad's keys work whatever Num Lock says. Keys are named by what your keyboard's layout prints on them, and the list
   has only the ones it can type without Shift. On Windows a punctuation code is a key's place, as in Streamer.bot, so
   47 is **/** on a US keyboard and **;** on a Brazilian one. On Linux it is the sign itself. Signs Streamer.bot has no
   code for (**ç**, accents, other alphabets) have codes of Streamerz's own, which Streamer.bot doesn't know. With several
@@ -124,8 +124,8 @@ server. `kick_follows` in MCP has `test_relay` and `forget_relay_secret`.
     stay closed. **Remove access** deletes the rule. Only button presses are read. The pointer's place
     comes from Hyprland; other Wayland desktops don't share it (`mouse.x` and `mouse.y` are 0), and a
     touchpad's taps aren't clicks the device sees.
-  - Windows: RegisterHotKey (a combination another program already holds can't be taken), and a mouse hook
-    only while a Mouse Click trigger is used.
+  - Windows: Windows' own shortcuts (RegisterHotKey), and the keyboard itself (raw input), so a combination another
+    program already holds still works, in both. Nothing is read while no action uses a key. A mouse hook only while a Mouse Click trigger is used.
   - Mouse Click's **Button** is one of the five, or **Any button**. `mouse.button` is 1 left, 2 right, 3 middle, 4 back, 5 forward.
 - **MIDI**: the MIDI Message trigger reads every input while an enabled action uses it, and the MIDI Out sub-actions send
   to the device they name. Linux uses the system's raw MIDI devices, Windows uses winmm.

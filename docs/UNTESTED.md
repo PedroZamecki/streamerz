@@ -16,8 +16,8 @@ interface check, what the window costs, and coming back after a crash. Nobody ha
 - **Toast Notification**: whether the toast shows, looks right, and a click on it fires Toast Clicked.
 - **File Watcher on subfolders**: a change in a subfolder that already existed when the watcher started.
   Under Wine only subfolders made later are watched.
-- **Hotkeys and Mouse Click while another program has focus** (a game, OBS). Under Wine they were only
-  tested with Streamerz's own window focused.
+- **Mouse Click while another program has focus** (a game, OBS), and hotkeys over a real game, above all one that runs as
+  administrator. Hotkeys were pressed over another program's window (`dev/windows-shortcuts.py`), not over a game.
 - **Start with Windows**: that Streamerz really starts at login. The registry value is tested.
 - **Saving on logout or shutdown**: that nothing is lost when Windows ends the session.
 - **Saved logins** (DPAPI): that they survive a restart, and that another Windows user can't read them.

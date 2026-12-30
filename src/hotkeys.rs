@@ -2,7 +2,8 @@
 //! and its triggers keep SharpHook's key code (`keyCode`) and modifier mask (`modifierMask`), so a
 //! trigger here is the same. Listening starts only while an enabled action uses one of them, and asks
 //! for the least access that works:
-//! - Windows: RegisterHotKey, and a low-level mouse hook while a Mouse Click trigger is used.
+//! - Windows: RegisterHotKey with the keyboards' own events for what it misses (`presses`), and a low-level
+//!   mouse hook while a Mouse Click trigger is used.
 //! - Linux on X11: the X server itself (key grabs, XInput2's raw clicks). Nothing to set up.
 //! - Linux on Wayland, keys: the desktop's Global Shortcuts portal over D-Bus (KDE and GNOME ask the
 //!   user to allow each shortcut; on Hyprland, Streamerz binds them through Hyprland's socket while it
@@ -11,6 +12,7 @@
 //!   no program the clicks made in other windows.
 
 mod layout;
+mod presses;
 pub mod shortcut;
 
 #[cfg(not(windows))]
@@ -424,6 +426,9 @@ pub struct Live {
     task: Option<crate::emote_events::Abort>,
     #[cfg(windows)]
     thread: Option<win::Listener>,
+    /// Times the listener failed to start in a row.
+    #[cfg(windows)]
+    tries: u32,
 }
 
 /// Owned by one renderer pipe. Even a cancelled serve future puts the shortcuts back.
@@ -452,7 +457,7 @@ impl Engine {
             .actions
             .actions
             .iter()
-            .filter(|a| a.enabled)
+            .filter(|a| a.enabled && !crate::groups::template_off(&c, &a.group))
             .flat_map(|a| a.triggers.iter())
             .filter(|t| t.get("type").and_then(Value::as_u64) == Some(u64::from(T_KEY_PRESS)))
             .filter(|t| t.get("enabled").and_then(Value::as_bool).unwrap_or(true))
@@ -507,7 +512,26 @@ impl Engine {
         #[cfg(windows)]
         {
             if !combos.is_empty() || mouse {
-                live.thread = win::start(self.clone(), combos, mouse);
+                match win::start(self.clone(), combos, mouse) {
+                    Ok(listener) => {
+                        live.thread = Some(listener);
+                        live.tries = 0;
+                    }
+                    Err(error) => {
+                        if live.tries == 0 {
+                            crate::error(format!("Hotkeys: could not start listening ({error}). Trying again."));
+                        }
+                        // Nothing listens, so the next look at the settings starts it too.
+                        live.combos.clear();
+                        live.mouse = false;
+                        let wait = crate::http::reconnect_delay(&mut live.tries, 300);
+                        let e = self.clone();
+                        tokio::task::spawn_local(async move {
+                            tokio::time::sleep(wait).await;
+                            e.hotkeys_sync();
+                        });
+                    }
+                }
             }
         }
     }
@@ -1050,22 +1074,31 @@ fn desktop_file() -> std::io::Result<std::path::PathBuf> {
 
 #[cfg(windows)]
 mod win {
+    use super::presses::{Event, Presses};
     use super::*;
     use std::sync::Mutex;
+    use std::time::Instant;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetDoubleClickTime, RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+        GetAsyncKeyState, GetDoubleClickTime, RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+        VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK,
+        RID_INPUT, RIM_TYPEKEYBOARD,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, CreateWindowExW, DestroyWindow, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-        UnhookWindowsHookEx, HWND_MESSAGE, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_HOTKEY, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-        WM_QUIT, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetMessageW, PostThreadMessageW,
+        SetWindowsHookExW, UnhookWindowsHookEx, HWND_MESSAGE, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_HOTKEY, WM_INPUT,
+        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
     };
 
     enum Ev {
-        Key(usize),
+        /// Which one, and whether Windows told of it (else a keyboard did).
+        Key(usize, bool),
         Mouse(i64, i64, i64),
     }
 
@@ -1107,6 +1140,52 @@ mod win {
         CallNextHookEx(std::ptr::null_mut(), code, w, l)
     }
 
+    /// Asks for every keyboard's events, whatever program is in front.
+    unsafe fn watch_keyboards(window: HWND) -> std::io::Result<()> {
+        let keyboards = RAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: 6,
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: window,
+        };
+        if RegisterRawInputDevices(&keyboards, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The key event a WM_INPUT carries.
+    unsafe fn key_event(input: isize) -> Option<Event> {
+        let mut raw: RAWINPUT = std::mem::zeroed();
+        let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+        let header = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+        let read = GetRawInputData(input as HRAWINPUT, RID_INPUT, (&raw mut raw).cast(), &mut size, header);
+        if read == u32::MAX || read == 0 || raw.header.dwType != RIM_TYPEKEYBOARD {
+            return None;
+        }
+        let key = raw.data.keyboard;
+        // 255 only pads another key's code.
+        (key.VKey < 255).then_some(Event {
+            vk: key.VKey,
+            scan: key.MakeCode,
+            up: key.Flags & 1 != 0,
+            extended: key.Flags & 2 != 0,
+        })
+    }
+
+    unsafe fn modifiers() -> i64 {
+        [
+            (VK_CONTROL, CTRL),
+            (VK_MENU, ALT),
+            (VK_SHIFT, SHIFT),
+            (VK_LWIN, META),
+            (VK_RWIN, META),
+        ]
+        .into_iter()
+        .filter(|(key, _)| GetAsyncKeyState(i32::from(*key)) < 0)
+        .fold(0, |mask, (_, bit)| mask | bit)
+    }
+
     pub struct Listener {
         id: u32,
         worker: std::thread::JoinHandle<()>,
@@ -1128,79 +1207,126 @@ mod win {
     }
 
     /// Hotkeys and mouse hooks need a Windows message loop of their own.
-    pub fn start(e: Rc<Engine>, combos: Vec<(i64, i64)>, mouse: bool) -> Option<Listener> {
+    pub fn start(e: Rc<Engine>, combos: Vec<(i64, i64)>, mouse: bool) -> std::io::Result<Listener> {
         let (tx, mut rx) = unbounded_channel::<Ev>();
         let (id_tx, id_rx) = std::sync::mpsc::channel();
         let list = combos.clone();
-        let worker = std::thread::spawn(move || unsafe {
-            // The hotkeys belong to a message-only window of this thread (not to the thread itself, which
-            // Wine's server crashes on when input is injected); its WM_HOTKEY still comes through GetMessageW.
-            let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
-            let window = CreateWindowExW(
-                0,
-                class.as_ptr(),
-                std::ptr::null(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                std::ptr::null_mut(),
-                GetModuleHandleW(std::ptr::null()),
-                std::ptr::null(),
-            );
-            if window.is_null() {
-                crate::warn(format!(
-                    "Hotkeys: could not create the listener ({})",
-                    std::io::Error::last_os_error()
-                ));
-                return;
-            }
-            if id_tx.send(GetCurrentThreadId()).is_err() {
-                DestroyWindow(window);
-                return;
-            }
-            for (i, &(k, m)) in list.iter().enumerate() {
-                let Some(key) = by_code(k) else { continue };
-                let mut mods = MOD_NOREPEAT;
-                for (bit, flag) in [(CTRL, MOD_CONTROL), (ALT, MOD_ALT), (SHIFT, MOD_SHIFT), (META, MOD_WIN)] {
-                    if norm(m) & bit != 0 {
-                        mods |= flag;
+        let worker = std::thread::Builder::new()
+            .name("shortcuts".into())
+            .spawn(move || unsafe {
+                // The hotkeys belong to a message-only window of this thread (not to the thread itself, which
+                // Wine's server crashes on when input is injected); its WM_HOTKEY still comes through GetMessageW.
+                let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+                let window = CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    std::ptr::null_mut(),
+                    GetModuleHandleW(std::ptr::null()),
+                    std::ptr::null(),
+                );
+                if window.is_null() {
+                    let _ = id_tx.send(Err(std::io::Error::last_os_error()));
+                    return;
+                }
+                if id_tx.send(Ok(GetCurrentThreadId())).is_err() {
+                    DestroyWindow(window);
+                    return;
+                }
+                let mut presses = Presses::new(&list);
+                let watched = !list.is_empty()
+                    && watch_keyboards(window)
+                        .inspect_err(|error| crate::warn(format!("Hotkeys: can't watch the keyboards ({error})")))
+                        .is_ok();
+                let mut asked = 0;
+                for (i, &(k, m)) in list.iter().enumerate() {
+                    let Some(key) = by_code(k) else { continue };
+                    if key.vk == 0 {
+                        crate::warn(format!("Hotkeys: this keyboard has no {}", key.name));
+                        continue;
+                    }
+                    let vk = match presses.to_ask(i) {
+                        Some(vk) => vk,
+                        None if watched => continue,
+                        None => key.vk,
+                    };
+                    let mut mods = MOD_NOREPEAT;
+                    for (bit, flag) in [(CTRL, MOD_CONTROL), (ALT, MOD_ALT), (SHIFT, MOD_SHIFT), (META, MOD_WIN)] {
+                        if norm(m) & bit != 0 {
+                            mods |= flag;
+                        }
+                    }
+                    if RegisterHotKey(window, i as i32 + 1, mods, u32::from(vk)) != 0 {
+                        asked += 1;
+                    } else {
+                        let error = std::io::Error::last_os_error();
+                        let what = label(k, m);
+                        if watched {
+                            crate::say(format!(
+                            "Hotkeys: Windows or another program also uses {what}, so both will react to it ({error})"
+                        ));
+                        } else {
+                            crate::warn(format!("Hotkeys: {what} is taken by another program ({error})"));
+                        }
                     }
                 }
-                if key.vk == 0 {
-                    crate::warn(format!("Hotkeys: this keyboard has no {}", key.name));
-                } else if RegisterHotKey(window, i as i32 + 1, mods, u32::from(key.vk)) == 0 {
-                    crate::warn(format!("Hotkeys: {} is taken by another program", label(k, m)));
+                if !list.is_empty() {
+                    let names: Vec<String> = list.iter().map(|(k, m)| label(*k, *m)).collect();
+                    crate::debug(format!(
+                        "Hotkeys: listening for {} ({asked} given by Windows, keyboards {})",
+                        names.join(", "),
+                        if watched { "watched" } else { "not watched" }
+                    ));
                 }
-            }
-            let hooked = mouse.then(|| {
-                if let Ok(mut s) = MOUSE.lock() {
-                    *s = Some(tx.clone());
+                let hooked = mouse.then(|| {
+                    if let Ok(mut s) = MOUSE.lock() {
+                        *s = Some(tx.clone());
+                    }
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(hook), GetModuleHandleW(std::ptr::null()), 0)
+                });
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    match msg.message {
+                        WM_HOTKEY => {
+                            let at = msg.wParam.saturating_sub(1);
+                            if presses.told(at, Instant::now()) {
+                                let _ = tx.send(Ev::Key(at, true));
+                            }
+                        }
+                        WM_INPUT => {
+                            let pressed = key_event(msg.lParam)
+                                .and_then(|event| presses.event(event, modifiers(), Instant::now()));
+                            if let Some(at) = pressed {
+                                let _ = tx.send(Ev::Key(at, false));
+                            }
+                            // Windows frees the event there.
+                            DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
+                        }
+                        _ => {}
+                    }
                 }
-                SetWindowsHookExW(WH_MOUSE_LL, Some(hook), GetModuleHandleW(std::ptr::null()), 0)
-            });
-            let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                if msg.message == WM_HOTKEY {
-                    let _ = tx.send(Ev::Key(msg.wParam.saturating_sub(1)));
+                if let Some(h) = hooked {
+                    UnhookWindowsHookEx(h);
+                    if let Ok(mut s) = MOUSE.lock() {
+                        *s = None;
+                    }
                 }
-            }
-            if let Some(h) = hooked {
-                UnhookWindowsHookEx(h);
-                if let Ok(mut s) = MOUSE.lock() {
-                    *s = None;
-                }
-            }
-            DestroyWindow(window);
-        });
-        let id = id_rx.recv().ok()?;
+                DestroyWindow(window);
+            })?;
+        let id = id_rx.recv().map_err(std::io::Error::other)??;
         tokio::task::spawn_local(async move {
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    Ev::Key(i) => {
+                    Ev::Key(i, told) => {
                         if let Some(&(k, m)) = combos.get(i) {
+                            let how = if told { "from Windows" } else { "from the keyboard" };
+                            crate::debug(format!("Hotkeys: {} pressed ({how})", label(k, m)));
                             e.fire_hotkey(k, m);
                         }
                     }
@@ -1208,7 +1334,7 @@ mod win {
                 }
             }
         });
-        Some(Listener { id, worker })
+        Ok(Listener { id, worker })
     }
 
     #[test]
