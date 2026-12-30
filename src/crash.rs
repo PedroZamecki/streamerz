@@ -442,11 +442,44 @@ pub(crate) fn without_home(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn hide_home<'a>(text: &'a str, home: &str) -> std::borrow::Cow<'a, str> {
-    if home.len() > 3 && text.contains(home) {
-        text.replace(home, "~").into()
-    } else {
-        text.into()
+    if home.len() <= 3 {
+        return text.into();
     }
+    let (mut out, mut from, mut at) = (String::new(), 0, 0);
+    while at < text.len() {
+        if let Some(length) = home_at(&text.as_bytes()[at..], home) {
+            out += &text[from..at];
+            out.push('~');
+            at += length;
+            from = at;
+        } else {
+            at += 1;
+        }
+    }
+    if from == 0 {
+        return text.into();
+    }
+    (out + &text[from..]).into()
+}
+
+/// The length of the home folder at the start of `text`, if it is there. Windows' is also written in either case, with
+/// `/`, with `\\` inside JSON and with `%20` and the like in an address.
+fn home_at(text: &[u8], home: &str) -> Option<usize> {
+    let windows = home.contains('\\');
+    let hex = |byte: u8| [byte >> 4, byte & 15].map(|half| b"0123456789abcdef"[usize::from(half)]);
+    let mut at = 0;
+    for &wanted in home.as_bytes() {
+        let rest = &text[at..];
+        at += match wanted {
+            b'\\' if rest.starts_with(br"\\") => 2,
+            b'\\' if rest.starts_with(b"/") => 1,
+            _ if rest.len() > 2 && rest[0] == b'%' && rest[1..3].eq_ignore_ascii_case(&hex(wanted)) => 3,
+            _ if rest.first() == Some(&wanted) => 1,
+            _ if windows && rest.first()?.eq_ignore_ascii_case(&wanted) => 1,
+            _ => return None,
+        };
+    }
+    Some(at)
 }
 
 fn report(info: &std::panic::PanicHookInfo<'_>) {
@@ -917,6 +950,28 @@ mod tests {
     fn the_home_folder_is_hidden() {
         assert_eq!(hide_home("at /home/someone/x.rs", "/home/someone"), "at ~/x.rs");
         assert_eq!(hide_home("at /x.rs", "/"), "at /x.rs");
+        assert_eq!(
+            hide_home("at /home/Someone/x.rs", "/home/someone"),
+            "at /home/Someone/x.rs"
+        );
+        // Every way Windows' own is written.
+        let home_folder = r"C:\Users\user Conceição";
+        for (text, hidden) in [
+            (
+                r"config: C:\Users\user Conceição\s.json, twice C:\Users\user Conceição",
+                r"config: ~\s.json, twice ~",
+            ),
+            (r"can't read c:\users\USER Conceição\clip.mp4", r"can't read ~\clip.mp4"),
+            (
+                r#"{"path":"C:\\Users\\user Conceição\\a.mp3"}"#,
+                r#"{"path":"~\\a.mp3"}"#,
+            ),
+            ("file:///C:/Users/user%20Conceição/a.png", "file:///~/a.png"),
+            ("file:///C:/Users/user%20Concei%C3%A7%C3%A3o/a.png", "file:///~/a.png"),
+            (r"C:\Users\you\ç.png and Cç", r"C:\Users\you\ç.png and Cç"),
+        ] {
+            assert_eq!(hide_home(text, home_folder), hidden);
+        }
     }
 
     #[test]
