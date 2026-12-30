@@ -1102,6 +1102,32 @@ fn portable_config() -> Option<PathBuf> {
     Some(exe.parent()?.join("streamerz.json")).filter(|p| p.is_file())
 }
 
+/// Deletes what the tests of the days before left: some keep files open until they end.
+#[cfg(test)]
+fn sweep_test_folders(temp: &Path) {
+    const OURS: [&str; 5] = [
+        "streamerz-test-",
+        "streamerz-sound-",
+        "streamerz-engine-sound-",
+        "streamerz-chats-",
+        "streamerz-made-",
+    ];
+    for old in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let ours = old
+            .file_name()
+            .to_str()
+            .is_some_and(|name| OURS.iter().any(|start| name.starts_with(start)));
+        let age = old.metadata().and_then(|about| about.modified()).ok();
+        if ours
+            && age
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > 86_400)
+        {
+            let _ = std::fs::remove_dir_all(old.path());
+        }
+    }
+}
+
 pub(crate) fn config_path() -> PathBuf {
     if let Some(dir) = DEV_DIR.get() {
         return dir.join("streamerz.json");
@@ -1113,8 +1139,9 @@ pub(crate) fn config_path() -> PathBuf {
         static TEST_PATH: OnceLock<PathBuf> = OnceLock::new();
         return TEST_PATH
             .get_or_init(|| {
-                std::env::temp_dir()
-                    .join(format!("streamerz-test-{}", std::process::id()))
+                let temp = std::env::temp_dir();
+                sweep_test_folders(&temp);
+                temp.join(format!("streamerz-test-{}", std::process::id()))
                     .join("streamerz.json")
             })
             .clone();
@@ -2133,25 +2160,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn run_at_login_sets_and_removes_the_value() {
-        use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
-        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let read = || {
-            let mut buf = [0u16; 512];
-            let mut size = (buf.len() * 2) as u32;
-            // SAFETY: NUL-terminated names; the buffer and its size in bytes.
-            let r = unsafe {
-                RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    w(RUN_KEY).as_ptr(),
-                    w("streamerz-test").as_ptr(),
-                    RRF_RT_REG_SZ,
-                    std::ptr::null_mut(),
-                    buf.as_mut_ptr().cast(),
-                    &mut size,
-                )
-            };
-            (r == 0).then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
-        };
+        use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+        let read = || tray::reg_text(HKEY_CURRENT_USER, RUN_KEY, "streamerz-test");
         run_at_login("streamerz-test", Some(r#""C:\Program Files\Streamerz\Streamerz.exe""#)).unwrap();
         assert_eq!(read().as_deref(), Some(r#""C:\Program Files\Streamerz\Streamerz.exe""#));
         run_at_login("streamerz-test", None).unwrap();

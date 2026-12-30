@@ -4,9 +4,9 @@
     python -X utf8 dev/windows-shortcuts.py Streamerz.exe [--print-screen]
 
 Nobody may be typing meanwhile: the keys go to a small window of this script, and it stops when another one comes to the
-front. Streamerz runs hidden with settings of its own in a temporary folder: the build needs STREAMERZ_VERSION set, a dev
-build always opens its window, over this one. `--print-screen` also presses that key, last, which may open Windows' screen
-capture (Esc closes it).
+front. Streamerz runs hidden with settings of its own in a temporary folder: use a release build with STREAMERZ_VERSION
+set, any other opens its window over this one. `--print-screen` also presses that key, last, which may open Windows'
+screen capture (Esc closes it).
 """
 import ctypes as c
 import ctypes.wintypes as w
@@ -150,7 +150,7 @@ def main():
                 time.sleep(.1)
             time.sleep(2)
             if not log.is_file():
-                sys.exit("No log in its folder: this is a dev build, make one with STREAMERZ_VERSION set.")
+                sys.exit("No log in its folder: this is a dev build, make a release one with STREAMERZ_VERSION set.")
             ready = []
             threading.Thread(target=window, args=(ready,), daemon=True).start()
             time.sleep(1)
