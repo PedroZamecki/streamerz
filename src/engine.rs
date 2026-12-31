@@ -327,7 +327,6 @@ pub struct Engine {
     tiktok: RefCell<Option<crate::tiktok::TikTokHandle>>,
     /// The Streamerz for TikTok extension, when connected (sending through the browser).
     pub(crate) tiktok_bridge: crate::tiktok_bridge::Bridge,
-    pub(crate) moderator_bridge: crate::moderator_bridge::Bridge,
     pub(crate) slobs: crate::slobs::Slobs,
     pub(crate) donations: RefCell<crate::donations::Live>,
     pub(crate) floating_allowed: std::cell::Cell<bool>,
@@ -801,7 +800,6 @@ impl Engine {
             youtube: RefCell::default(),
             tiktok: RefCell::default(),
             tiktok_bridge: Default::default(),
-            moderator_bridge: Default::default(),
             slobs: Default::default(),
             donations: RefCell::default(),
             floating_allowed: Default::default(),

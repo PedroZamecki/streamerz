@@ -2,14 +2,16 @@
 (() => {
   if (window.parent === window) return;
   const extension = o => /^(moz|chrome)-extension:\/\/[a-z0-9-]+$/.test(o || "") ? o : null;
-  // Chromium says who embeds the frame in its referrer. Firefox sends no referrer from an extension and
-  // gives each install its own moz-extension address, so its background page names itself in the
-  // frame's address (#streamerz-parent=..., never sent to TikTok).
+  // Every store gives the extension its own id, so who embeds the frame is never assumed: Chromium says it
+  // in ancestorOrigins (its referrer is empty here). Firefox gives each install its own moz-extension
+  // address, so its background page names itself in the frame's address (#streamerz-parent=..., never sent
+  // to TikTok).
   let parentOrigin = extension(new URLSearchParams(location.hash.slice(1)).get("streamerz-parent"));
   // Gone before TikTok's scripts run, so it never reaches TikTok (its login redirect copies the address).
   if (location.hash) {
     try { history.replaceState(history.state, "", location.pathname + location.search); } catch {}
   }
+  parentOrigin ||= extension(location.ancestorOrigins?.[0]);
   try {
     if (!parentOrigin && document.referrer) parentOrigin = extension(new URL(document.referrer).origin);
   } catch {}

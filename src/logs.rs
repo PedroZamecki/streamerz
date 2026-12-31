@@ -504,7 +504,7 @@ const SOURCES: &[(&str, &[&str])] = &[
     ("kick", &["kick"]),
     ("tiktok", &["tiktok"]),
     ("obs", &["obs", "streamlabs desktop"]),
-    ("chat", &["command ", "chat"]),
+    ("chat", &["command ", "chat", "floating chat"]),
     ("actions", &["action ", "sub-action", "trigger", "timer"]),
     ("shortcuts", &["shortcuts", "hotkeys"]),
     (

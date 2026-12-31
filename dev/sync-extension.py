@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Sync and verify the bundled browser extensions and the bridge protocol with ../streamerz-extension.
+"""Sync and verify the bundled browser extension and the bridge protocol with ../streamerz-extension.
 
 Without options it checks that src/tiktok_bridge.rs speaks protocol v2 as the sibling repository's schema
-describes it, that the build there matches its checksums, and that assets/tiktok-extension and
-assets/moderation-extension are exactly that build. --sync copies the build into assets/ first.
+describes it, that the build there matches its checksums, and that assets/tiktok-extension
+is exactly that build. --sync copies the build into assets/ first.
 
 Locates the sibling streamerz-extension repository (supporting git worktrees via
 --git-common-dir). When the sibling repository is absent, exits cleanly with a
@@ -155,7 +155,6 @@ def verify_dist_checksums(ext_dir: Path) -> list[str]:
 
 
 TIKTOK_DST = ROOT / "assets" / "tiktok-extension"
-MOD_DST = ROOT / "assets" / "moderation-extension"
 # Files that exist only in the bundled copy: the Firefox manifest comes from the firefox build, which
 # also ships its own background page.
 FIREFOX_ONLY = {"manifest.firefox.json", "tiktok/background.html"}
@@ -171,13 +170,13 @@ def expected_assets(dist: Path) -> dict[Path, dict[str, Path]]:
     firefox = dist / "firefox-tiktok"
     tiktok["manifest.firefox.json"] = firefox / "manifest.json"
     tiktok["tiktok/background.html"] = firefox / "tiktok" / "background.html"
-    return {TIKTOK_DST: tiktok, MOD_DST: _tree(dist / "chromium-moderation")}
+    return {TIKTOK_DST: tiktok}
 
 
 def verify_assets(dist: Path) -> list[str]:
     """The bundled extension files are byte for byte the sibling repository's build."""
     errors: list[str] = []
-    for needed in ("chromium-tiktok", "firefox-tiktok", "chromium-moderation"):
+    for needed in ("chromium-tiktok", "firefox-tiktok"):
         if not (dist / needed).is_dir():
             return [f"Missing extension build folder: {dist / needed}"]
     for dst, files in expected_assets(dist).items():
@@ -201,7 +200,7 @@ def verify_assets(dist: Path) -> list[str]:
 def sync_assets(dist: Path) -> list[str]:
     """Replace the bundled extension folders with the sibling repository's build."""
     errors = []
-    for needed in ("chromium-tiktok", "firefox-tiktok", "chromium-moderation"):
+    for needed in ("chromium-tiktok", "firefox-tiktok"):
         if not (dist / needed).is_dir():
             errors.append(f"Missing extension build folder: {dist / needed}")
     if errors:
@@ -222,7 +221,7 @@ def sync_assets(dist: Path) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify or sync Streamerz browser extension protocol and artifacts.")
     parser.add_argument("--extension-dir", type=Path, default=None, help="Path to streamerz-extension repository")
-    parser.add_argument("--sync", action="store_true", help="Replace assets/tiktok-extension and assets/moderation-extension with the sibling repository's build")
+    parser.add_argument("--sync", action="store_true", help="Replace assets/tiktok-extension with the sibling repository's build")
     parser.add_argument("--strict-missing", action="store_true", help="Fail instead of skipping if sibling repo is absent")
     args = parser.parse_args(argv)
 

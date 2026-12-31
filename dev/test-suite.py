@@ -159,7 +159,6 @@ def suite_commands(suite: str, python: str) -> list[tuple[str, list[str]]]:
                     "--test",
                     "--test-reporter=tap",
                     "dev/tiktok-extension.test.mjs",
-                    "dev/moderation-extension.test.mjs",
                     "dev/stream-check.test.mjs",
                     "dev/overlays-client.test.mjs",
                     "dev/overlays-examples.test.mjs",

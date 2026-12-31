@@ -27,7 +27,7 @@ pub const EXTENSION_ID: &str = "lhijoeeghjcohapolkfkacipklhbnecc";
 /// The extension version this Streamerz is built with: what it writes to disk, and the signed Firefox
 /// add-on it downloads. Store copies update themselves and may be newer; they work while their
 /// protocol is in [`MIN_PROTOCOL`]..=[`PROTOCOL`].
-pub const EXTENSION_VERSION: &str = "1.7.3";
+pub const EXTENSION_VERSION: &str = "1.7.4";
 /// The published Google Chrome Web Store extension ID.
 pub const CHROME_STORE_ID: &str = "anckdakmhognoancpeefjlgicihplcjc";
 /// The Chrome Web Store installation URL.
@@ -1998,8 +1998,6 @@ pub fn desktop_state_message(e: &Engine) -> Value {
         None
     };
     let (depth, limit, state, next_send_at) = e.tiktok_queue_telemetry();
-    let twitch = usize::from(e.moderator_bridge.feed("twitch") == Some(true));
-    let youtube = usize::from(e.moderator_bridge.feed("youtube") == Some(true));
     json!({
         "op": "desktop_state",
         "room": room,
@@ -2008,10 +2006,6 @@ pub fn desktop_state_message(e: &Engine) -> Value {
             "limit": limit,
             "state": state,
             "nextSendAt": next_send_at,
-        },
-        "moderation": {
-            "twitch": twitch,
-            "youtube": youtube,
         },
     })
 }
@@ -3248,7 +3242,6 @@ mod tests {
             assert_eq!(state["op"], "desktop_state");
             assert_eq!(state["room"], Value::Null);
             assert_eq!(state["queue"]["limit"], 10);
-            assert_eq!(state["moderation"], json!({"twitch": 0, "youtube": 0}));
 
             assert!(ack["features"].as_array().unwrap().iter().any(|v| v == "diagnostics"));
             for code in ["page.unreachable", "secret-event"] {

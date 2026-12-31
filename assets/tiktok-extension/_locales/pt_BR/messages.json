@@ -232,57 +232,6 @@
       }
     }
   },
-  "moderation_heading": {
-    "message": "Ponte de moderação"
-  },
-  "moderation_count": {
-    "message": "$P1$ $P2$",
-    "placeholders": {
-      "p1": {
-        "content": "$1"
-      },
-      "p2": {
-        "content": "$2"
-      }
-    }
-  },
-  "moderation_countUnavailable": {
-    "message": "$P1$ indisponível",
-    "placeholders": {
-      "p1": {
-        "content": "$1"
-      }
-    }
-  },
-  "moderation_connecting": {
-    "message": "Conectando $P1$",
-    "placeholders": {
-      "p1": {
-        "content": "$1"
-      }
-    }
-  },
-  "moderation_manage": {
-    "message": "Gerenciar no Streamerz"
-  },
-  "moderation_explain": {
-    "message": "Ao ativar, o Streamerz lê destaques de raid e mensagens retidas nos chats de moderação da Twitch e do YouTube que você conectar."
-  },
-  "moderation_failed": {
-    "message": "Indisponível. Execute a configuração de moderação no navegador no Streamerz."
-  },
-  "moderation_unsupported": {
-    "message": "Abra a visão de moderador ou o gerenciador de transmissão da Twitch, ou a janela do chat ao vivo do YouTube."
-  },
-  "moderation_attachHint": {
-    "message": "Somente as abas que você conectar são lidas."
-  },
-  "moderation_attach": {
-    "message": "Conectar esta aba"
-  },
-  "moderation_detach": {
-    "message": "Desconectar esta aba"
-  },
   "diagnostics_heading": {
     "message": "Diagnóstico"
   },
@@ -330,9 +279,6 @@
   "component_queue": {
     "message": "Fila"
   },
-  "component_moderation": {
-    "message": "Moderação"
-  },
   "component_unknown": {
     "message": "Outro"
   },
@@ -378,21 +324,6 @@
   "event_queue_full": {
     "message": "A fila de envio está cheia"
   },
-  "event_moderation_enabled": {
-    "message": "Ponte de moderação ativada"
-  },
-  "event_moderation_disabled": {
-    "message": "Ponte de moderação desativada"
-  },
-  "event_moderation_attached": {
-    "message": "Aba de moderação conectada"
-  },
-  "event_moderation_detached": {
-    "message": "Aba de moderação desconectada"
-  },
-  "event_moderation_failed": {
-    "message": "A aba de moderação não conectou"
-  },
   "event_unknown": {
     "message": "Evento desconhecido"
   },
@@ -402,15 +333,6 @@
   "result_failed": {
     "message": "Não funcionou. Tente novamente."
   },
-  "result_refused": {
-    "message": "O acesso não foi concedido"
-  },
-  "result_unsupportedTab": {
-    "message": "Esta aba não é um chat de moderação compatível"
-  },
-  "result_notConfigured": {
-    "message": "Execute a configuração de moderação no navegador no Streamerz"
-  },
   "result_notPaired": {
     "message": "Pareie com o Streamerz primeiro"
   },
@@ -419,8 +341,5 @@
   },
   "result_invalidPort": {
     "message": "Informe uma porta de 1 a 65535."
-  },
-  "result_unavailable": {
-    "message": "Indisponível"
   }
 }

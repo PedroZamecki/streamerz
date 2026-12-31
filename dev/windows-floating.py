@@ -19,6 +19,7 @@ import sys
 import traceback
 import zlib
 import base64
+import json
 import ctypes as c
 from ctypes import wintypes as w
 import os
@@ -879,6 +880,24 @@ def on_screen(args, parts):
 failed, captures = [], []
 
 
+def refused(command):
+    """Windows doesn't take the first three pictures: the window stays, tries again and says so once each way."""
+    env = dict(os.environ, STREAMERZ_FAIL_AT="show:3")
+    app = sp.Popen([*command, "--floating-chat"], stdin=sp.PIPE, stdout=sp.PIPE, env=env, encoding="utf-8")
+    try:
+        first = {"settings": {"content": "chat", "locked": False, "width": 400, "height": 480}, "turn": 0, "title": "Chat"}
+        app.stdin.write(json.dumps(first) + "\n")
+        app.stdin.flush()
+        time.sleep(7)
+        assert app.poll() is None, "it ended"
+        said = [json.loads(line) for line in app.communicate(timeout=10)[0].splitlines()]
+        notes = [line["note"] for line in said if "note" in line]
+        assert len(notes) == 2 and "didn't take" in notes[0] and "again" in notes[1], notes
+        print("refused three times: stays, and is back by itself", flush=True)
+    finally:
+        app.kill()
+
+
 def attempt(name, check):
     """One part that fails says so and lets the others run."""
     try:
@@ -914,6 +933,8 @@ if __name__ == "__main__":
     parts = [part for name, part in (("chat", test), ("web", web), ("chats", chats)) if args.only in (None, name)]
     if parts:
         attempt("screen", lambda: on_screen(args, parts))
+    if args.only in (None, "chat"):
+        attempt("refused", lambda: refused([str(args.binary.resolve())]))
     if args.app and args.only in (None, "app"):
         attempt("app", lambda: in_app(args))
     print("FAILED: " + ", ".join(failed) if failed else "Everything passed")

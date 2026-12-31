@@ -33,6 +33,9 @@ MESSAGES = [
     ("tiktok", "host", "broadcaster", "host talking"),
     ("tiktok", "mod", "moderator", "mod talking"),
 ]
+# Messages from other channels of a shared chat: their picture, with the platform's logo on it.
+SHARED = {"sourceBroadcasterId": "12826", "sourceBroadcasterUsername": "twitch", "sourceBroadcasterDisplayName": "Twitch"}
+UNKNOWN = {"sourceBroadcasterId": "0", "sourceBroadcasterUsername": "", "sourceBroadcasterDisplayName": "nobody_here"}
 
 
 def main():
@@ -108,6 +111,9 @@ def main():
                 pairs.append([name, url])
             for platform, user, role, text in MESSAGES:
                 ws.ask({"request": "InjectChat", "platform": platform, "user": user, "role": role, "text": text, "id": "m"})
+            for user, args_of in (("guest", SHARED), ("stranger", UNKNOWN)):
+                ws.ask({"request": "InjectChat", "platform": "twitch", "user": user, "role": "viewer",
+                        "text": "hello from another channel", "args": args_of, "id": "s"})
             ws.ask({"request": "InjectChat", "platform": "twitch", "user": "emoter", "role": "viewer",
                     "text": "look WIDE then SQUARE and TALL end", "emotes": pairs, "id": "e1"})
             ws.ask({"request": "InjectChat", "platform": "twitch", "user": "regular", "role": "viewer",

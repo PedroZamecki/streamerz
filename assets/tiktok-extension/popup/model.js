@@ -98,25 +98,6 @@ export function capacity(snapshot) {
   };
 }
 
-export function moderation(snapshot) {
-  const module = snapshot?.moderation;
-  if (!module) return null;
-  const amount = (key, value) => (value === null || !module.available ? text("moderation_countUnavailable", key) : text("moderation_count", key, value));
-  return {
-    controller: module.mode === "controller",
-    enabled: module.enabled,
-    twitch: amount("Twitch", module.twitch),
-    youtube: amount("YouTube", module.youtube),
-    connecting: module.connecting ? text("moderation_connecting", module.connecting) : null,
-    hint: text(module.mode === "readonly" ? "moderation_manage"
-      : !module.enabled ? "moderation_explain"
-        : !module.available ? "moderation_failed"
-          : module.tab === "unsupported" ? "moderation_unsupported" : "moderation_attachHint"),
-    attach: module.mode === "controller" && module.enabled && module.tab === "eligible",
-    detach: module.mode === "controller" && module.enabled && (module.tab === "attached" || module.tab === "connecting"),
-  };
-}
-
 // Only one filled button: pairing recovery first, then reconnect, then opening TikTok.
 export function primaryAction(snapshot) {
   if (!snapshot) return "openLive";

@@ -65,6 +65,7 @@ happens twice?
 | | the window is hidden, on another workspace or covered | the desktop asks for no more pictures, so none is asked of OBS. The next one comes when it is seen again |
 | | OBS never sends the textures | the socket is ours and is only read, never waited for: the view opens again through memory |
 | animated emotes, the overlay editor's preview | something covers them, the desktop holds every buffer, or won't make their surface | the window draws them itself, and they go back over it once they can. The newest picture is shown when a buffer is free |
+| a shared chat's channel picture | the lookup fails or the picture doesn't download | a people icon stands in its place, and it is asked for again with a later message |
 | sound levels on the Stream page | OBS closes, or lets the shared memory go | they stand still for three seconds, then are asked for again. Without the module, or when it can't be opened, they come through the connection |
 | a transition for the vertical canvas | Aitum Vertical isn't there, is live, or refuses it | OBS's own transition is set all the same, and the vertical one says why. "Use there too" does only what's missing |
 | `overlay_art` (pictures and fonts from the internet) | the site drops, refuses or sends half a file | it says so and nothing is added: a file goes in whole with its credit or not at all. Asking again starts anew, and a page never waits for the site while live |
@@ -134,6 +135,8 @@ happens twice?
 | Settings | a crash while saving, a damaged file, a full disk | the last good copy is used and the damaged one kept aside; saving is tried again until it works |
 | Community, chats with the assistant, the song queue | the same | a crash leaves the old file whole; a damaged one is kept aside and it starts anew |
 | Floating chat | the renderer exits, the display server closes, its queue fills or its pipe stops accepting data | unsubscribe, end that child and start a new one with the saved settings and the lines still worth their seconds, those said meanwhile too, after a growing wait. Clear the warning when it answers. Hiding cancels the wait |
+| | it ends while it draws a picture, a letter or a message | the log says why it ended (the panic, the failed Windows call or the exit code) and what it was drawing. That picture or letter is left out, or that message isn't sent again, so the new window stays. If it ends without a word, the next one says each step first; if that says nothing either, its messages are dropped |
+| | Windows doesn't take its picture (a screen that changes, a locked computer) | the window stays and gives all of it again each second, and the log says since when and when it is back. After 15 seconds a new window is opened |
 | | the child never starts or a picture never arrives | allow 8 seconds to start and 4 seconds for a picture, then restart. A request ends within 5 seconds |
 | | Windows refuses capture exclusion, or Wayland has neither layer-shell nor XWayland | keep chat closed and explain how to enable it. Wait for a setting change |
 | A web page over the game | it doesn't load, its process ends or it stops answering | its window tries again by itself after 1 second, then 2, up to 64. Told from the second time on, and the error goes away once it loads |

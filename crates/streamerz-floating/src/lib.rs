@@ -3,6 +3,7 @@
 //! to nothing. It says back only where the user put it and what they pressed, and ends with the pipe.
 mod backdrop;
 mod edit;
+mod last;
 mod paint;
 mod pictures;
 mod pixels;
@@ -173,6 +174,7 @@ impl Chat {
     }
 
     fn command(&mut self, mut v: Value) {
+        last::configure(&v);
         if v["shot"] == true {
             if let Some(web) = &self.web {
                 #[cfg(target_os = "linux")]
@@ -561,6 +563,14 @@ fn dragged(place: Place, hold: Hold, by: (i32, i32), (w, h): (i32, i32)) -> Plac
 
 /// Runs the window until the core closes the pipe.
 pub fn run(assets: Assets) -> Result {
+    last::hook();
+    let done = open(assets);
+    if let Err(error) = &done {
+        last::failed(error.as_ref());
+    }
+    done
+}
+fn open(assets: Assets) -> Result {
     let mut chat = Chat::new(assets)?;
     let mut line = String::new();
     #[cfg(target_os = "linux")]

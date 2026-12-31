@@ -142,9 +142,6 @@ pub struct Line {
     /// What's special about a message, said above it ("Highlighted", "First message").
     #[serde(skip_serializing_if = "String::is_empty")]
     pub tag: String,
-    /// The browser's moderator feed identified the author of this exact message as a raider.
-    #[serde(skip)]
-    pub raid_source: Option<Box<str>>,
     /// Ours, shown the moment it was sent: the platform's own copy (with its id) replaces it when it comes.
     #[serde(skip)]
     pub local: bool,
@@ -1254,9 +1251,6 @@ impl Engine {
                 return;
             }
             let mut line = live_line(c);
-            if c.platform == "twitch" {
-                line.raid_source = self.moderator_bridge.take_raider(&c.msg_id).map(String::into_boxed_str);
-            }
             log.record_seen(i, &c.user_id, line.handle.as_deref().unwrap_or(&c.user), &c.args);
             if only_seen {
                 drop(guard);
@@ -1454,42 +1448,6 @@ impl Engine {
                 .filter(|line| !hidden.contains(&line.platform.as_str()))
                 .count()
         }
-    }
-
-    pub(crate) fn chat_has_message(&self, platform: &str, msg_id: &str) -> bool {
-        self.st
-            .borrow()
-            .chat_log
-            .lines
-            .iter()
-            .rev()
-            .any(|line| line.platform == platform && line.msg_id == msg_id)
-    }
-
-    pub(crate) fn mark_chat_raider(&self, msg_id: &str, source: &str) -> bool {
-        let updated = {
-            let mut st = self.st.borrow_mut();
-            let log = &mut st.chat_log;
-            let Some(line) = log
-                .lines
-                .iter_mut()
-                .rev()
-                .find(|line| line.platform == "twitch" && line.msg_id == msg_id)
-            else {
-                return false;
-            };
-            if line.raid_source.as_deref() != Some(source) {
-                line.raid_source = Some(source.into());
-                log.reset_gen += 1;
-                true
-            } else {
-                false
-            }
-        };
-        if updated {
-            crate::host::chat();
-        }
-        true
     }
 
     /// The line of this message, if it is still in the log.
@@ -1700,14 +1658,6 @@ impl Engine {
             .get(&key)
             .filter(|(at, _)| at.elapsed() < CARD_FOR)
             .map(|(_, found)| found.clone())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn chatter_cache_for_test(&self, platform: &str, user_id: &str, facts: Vec<(String, String)>) {
-        self.st.borrow_mut().chat_log.cards.insert(
-            (platform.to_string(), user_id.to_string()),
-            (std::time::Instant::now(), facts),
-        );
     }
 
     async fn chatter_ask(

@@ -83,7 +83,6 @@ export function createBridge(env) {
   const clearInterval = env.clearInterval ?? global.clearInterval.bind(global);
   const clock = env.performance ?? global.performance;
   const state = env.state ?? createState();
-  const moderation = env.moderation ?? null;
 
   let ws = null;
   let creating = null;
@@ -184,7 +183,6 @@ export function createBridge(env) {
     }
     if (!refusedProtocol) patch.connection = "disconnected";
     if (state.raw.pairing === "paired") patch.pairing = "saved";
-    if (state.raw.moderation?.mode === "readonly") patch.moderation = null;
     if (state.raw.connection === "connected") state.record("desktop.disconnected");
     state.update(patch);
   }
@@ -691,11 +689,6 @@ export function createBridge(env) {
       const next = m.queue?.state;
       if (next !== state.raw.capacity?.state && (next === "limited" || next === "full")) state.record("queue." + next);
     }
-    if (m.moderation !== undefined && !moderation) {
-      patch.moderation = m.moderation
-        ? { mode: "readonly", twitch: m.moderation.twitch, youtube: m.moderation.youtube }
-        : null;
-    }
     state.update(patch);
   }
 
@@ -859,16 +852,6 @@ export function createBridge(env) {
       ws.send('{"op":"session_changed"}');
       return "ok";
     },
-    async moderationEnable(m) {
-      if (!moderation) return "unavailable";
-      return moderation.enable(m.enable === true);
-    },
-    async attachCurrent() {
-      return moderation ? moderation.attachCurrent() : "unavailable";
-    },
-    async detachCurrent() {
-      return moderation ? moderation.detachCurrent() : "unavailable";
-    },
   };
 
   // Each port belongs to one packaged page. Any other sender is turned away.
@@ -903,7 +886,6 @@ export function createBridge(env) {
       try { code = await actions[m.type](m); } catch { code = "failed"; }
       post({ type: "result", action: m.type, opId: Number.isSafeInteger(m.opId) ? m.opId : 0, ok: code === "ok", code });
     });
-    moderation?.refresh();
   }
 
   // TikTok renews its login cookie about once an hour with the same value: only another value is

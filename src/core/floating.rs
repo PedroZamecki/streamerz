@@ -484,6 +484,7 @@ fn start(e: &Rc<Engine>, options: Settings) -> Live {
     let task = tokio::task::spawn_local(async move {
         let mut retries = 0;
         let mut recent = Recent::default();
+        let mut care = Care::default();
         // From here on it hears everything, whether its window is there or not.
         let mut queue = listen(&engine, listener, &changes.borrow());
         if changes.borrow().content == "chat" {
@@ -493,7 +494,7 @@ fn start(e: &Rc<Engine>, options: Settings) -> Live {
         }
         loop {
             let start = std::time::Instant::now();
-            let result = session(&engine, &mut changes, &mut asks, &queue, &mut recent).await;
+            let result = session(&engine, &mut changes, &mut asks, &queue, &mut recent, &mut care).await;
             if let Some(live) = engine.floating.borrow_mut().get_mut(&id) {
                 live.info = if result.is_ok() {
                     json!({"stopped":true})
@@ -525,7 +526,10 @@ fn start(e: &Rc<Engine>, options: Settings) -> Live {
                 retries = 0;
             }
             // Once, it is just opened again. Only when it keeps closing is there something to tell.
-            crate::warn(format!("Floating chat stopped and is opened again: {reason}"));
+            let ran = start.elapsed().as_secs();
+            crate::warn(format!(
+                "Floating chat stopped after {ran} s and is opened again: {reason}"
+            ));
             if retries == 1 {
                 Trouble::Closed.tell(&key, changes.borrow().title());
             }
@@ -552,6 +556,26 @@ impl Live {
         if let Some(package) = self.no_media.filter(|_| web::plays(s)) {
             TOLD.call_once(|| crate::warn(trf("windows.no_media", &[("package", package)])));
         }
+    }
+}
+
+impl Settings {
+    /// For the log: what opened and where, never what it is called or shows.
+    fn opened(&self, said: &Value) -> String {
+        let how = if self.locked { "locked" } else { "unlocked" };
+        let screens = said["screens"].as_array().map_or(0, Vec::len);
+        let hidden = if self.exclude_capture { ", out of captures" } else { "" };
+        format!(
+            "Floating chat open ({}): {}, {how}, {}x{} at {},{}, look {}, text {}{hidden}, screens: {screens}",
+            said["backend"].as_str().unwrap_or_default(),
+            self.content,
+            self.width,
+            self.height,
+            self.x,
+            self.y,
+            self.look,
+            self.text_size,
+        )
     }
 }
 
@@ -593,6 +617,80 @@ async fn away(
             }
         }
     }
+}
+
+/// What ended the window before, so that it doesn't again: every line still worth its seconds is sent once more to the
+/// new one, and one that can't be drawn would end each of them.
+#[derive(Default)]
+struct Care {
+    /// Pictures and letters that are left out, as the window calls them.
+    avoid: Vec<String>,
+    /// It ended without a word: from now on it says what it does ahead of doing it.
+    careful: bool,
+    /// The last thing it said it was doing, or that ended it.
+    doing: Value,
+    why: Option<String>,
+}
+impl Care {
+    /// Whether it was about this.
+    fn hear(&mut self, v: &mut Value) -> bool {
+        if let Some(doing) = v.get_mut("doing") {
+            self.doing = doing.take();
+        } else if v["died"].is_object() {
+            self.why = Some(v["died"]["why"].as_str().unwrap_or_default().to_owned());
+            self.doing = v["died"]["doing"].take();
+        } else if let Some(note) = v["note"].as_str() {
+            crate::warn(format!("Floating chat: {}", crate::error::redact(note)));
+        } else {
+            return false;
+        }
+        true
+    }
+    /// The window ended. Why, in words for the log, and what is done about it.
+    fn ended(&mut self, status: Option<std::process::ExitStatus>, recent: &mut Recent) -> String {
+        let doing = std::mem::take(&mut self.doing);
+        let silent = self.why.is_none();
+        let mut said = match (self.why.take(), status) {
+            (Some(why), _) => crate::error::redact(&why),
+            (None, Some(status)) => format!("it ended without a word ({})", ending(status)),
+            (None, None) => "it closed its pipe and didn't end".into(),
+        };
+        let step = doing["step"].as_str().filter(|step| !step.is_empty());
+        if let Some(step) = step.filter(|_| self.avoid.len() < 64) {
+            said += &format!(". It was drawing {step}, which is left out from now on");
+            self.avoid.push(step.into());
+        } else if doing["line"]["msgId"].as_str().is_some_and(|id| !id.is_empty()) {
+            said += ". It was drawing a message, which isn't shown again";
+            recent.remove(&doing["line"]);
+        } else if doing["line"].is_object() || silent && self.careful {
+            said += ". The messages it had aren't shown again";
+            recent.0.clear();
+        }
+        self.careful |= silent;
+        said
+    }
+}
+/// How a program ended. Windows only has numbers for it.
+fn ending(status: std::process::ExitStatus) -> String {
+    #[cfg(windows)]
+    if let Some(code) = status
+        .code()
+        .map(|code| code as u32)
+        .filter(|code| *code >= 0x8000_0000)
+    {
+        let known = match code {
+            0xC000_0005 => ", it touched memory that isn't its own",
+            0xC000_0017 => ", no memory left",
+            0xC000_001D => ", this processor doesn't have what it needs",
+            0xC000_00FD => ", its stack was full",
+            0xC000_0135 | 0xC000_0142 => ", a part of Windows it needs didn't load",
+            0xC000_0374 => ", its memory was damaged",
+            0xC000_0409 => ", it gave up",
+            _ => "",
+        };
+        return format!("code 0x{code:08X}{known}");
+    }
+    status.to_string()
 }
 
 /// The last lines, hidden ones too: a window that starts again, or now shows more, gets those still worth their
@@ -661,6 +759,33 @@ pub(super) fn bot(e: &Engine, line: &Value) -> bool {
     }
 }
 
+/// What stands for the picture of a shared chat's channel in a line's `files`: its address may be known
+/// only after the line was sent.
+const CHANNEL: &str = "channel:";
+/// Has the channel a shared chat's line comes from looked up, for its picture.
+fn shared_from(e: &Rc<Engine>, line: &mut Value) {
+    if crate::memory_saver() || !line["sourceChannel"].is_object() {
+        return;
+    }
+    let platform = line["platform"].as_str().unwrap_or_default().to_owned();
+    let Ok(source) = serde_json::from_value(line["sourceChannel"].clone()) else {
+        return;
+    };
+    super::accounts::source_card(e, &platform, &source, true);
+    let who = super::accounts::source_who(&platform, &source);
+    line["sourceChannel"]["avatar"] = format!("{CHANNEL}{platform}:{who}").into();
+}
+/// The address behind a picture of a line, once it is known.
+fn address(url: &str) -> Option<std::borrow::Cow<'_, str>> {
+    match url.strip_prefix(CHANNEL) {
+        Some(channel) => {
+            let (platform, who) = channel.split_once(':')?;
+            super::accounts::channel_picture_url(platform, who).map(Into::into)
+        }
+        None => Some(url.into()),
+    }
+}
+
 // File names never come from the message. Only the shared picture cache resolves URLs.
 fn pictures(line: &mut Value, opts: &Settings, missing: &mut std::collections::HashSet<String>) {
     if crate::memory_saver() {
@@ -675,9 +800,10 @@ fn pictures(line: &mut Value, opts: &Settings, missing: &mut std::collections::H
             return;
         }
         // Nothing yet: the window keeps its place. False: it won't come, and its name is written instead.
-        let file = match super::images::lookup(url) {
+        let at = address(url);
+        let file = match at.as_deref().and_then(super::images::lookup) {
             Some(path) => json!(path),
-            None if super::images::gone(url) => false.into(),
+            None if at.as_deref().is_some_and(super::images::gone) => false.into(),
             None => {
                 if missing.len() < 128 {
                     missing.insert(url.into());
@@ -690,6 +816,7 @@ fn pictures(line: &mut Value, opts: &Settings, missing: &mut std::collections::H
     if opts.avatars {
         add(&line["avatar"])
     }
+    add(&line["sourceChannel"]["avatar"]);
     if opts.badges {
         for badge in line["badges"].as_array().into_iter().flatten() {
             add(&badge["url"])
@@ -825,6 +952,7 @@ fn ready(
     }
     links(e, s, &mut line, later);
     s.format(&mut line);
+    shared_from(e, &mut line);
     pictures(&mut line, s, missing);
     if let Some(line) = line.as_object_mut() {
         line.remove("args");
@@ -837,9 +965,10 @@ async fn session(
     asks: &mut mpsc::Receiver<Ask>,
     queue: &EventQueue,
     recent: &mut Recent,
+    care: &mut Care,
 ) -> Result<Trouble, Failure> {
-    let mut opts = changes.borrow_and_update().clone();
-    let mut page = match web::page(e, &opts) {
+    let opts = changes.borrow_and_update().clone();
+    let page = match web::page(e, &opts) {
         Ok(page) => page,
         Err(trouble) => return Ok(trouble),
     };
@@ -850,17 +979,78 @@ async fn session(
     if opts.web() {
         web::alone(&mut command);
     }
-    let mut child = command
+    command
         .arg("--floating-chat")
         .kill_on_drop(true)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut pipe = child.stdin.take().unwrap();
+        .stdout(Stdio::piped());
+    // Elsewhere what it and its libraries write there is in the log already (crash.rs).
+    #[cfg(windows)]
+    command.stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    #[cfg(windows)]
+    if let Some(words) = child.stderr.take() {
+        tokio::task::spawn_local(async move {
+            let mut lines = BufReader::new(words).split(b'\n');
+            for _ in 0..50 {
+                let Ok(Some(line)) = lines.next_segment().await else {
+                    break;
+                };
+                let line = String::from_utf8_lossy(&line);
+                if !line.trim().is_empty() {
+                    crate::warn(format!("Floating chat: {}", line.trim()));
+                }
+            }
+        });
+    }
+    let pipe = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    (care.doing, care.why) = (Value::Null, None);
+    let talked = talk(e, changes, asks, queue, recent, care, (opts, page), pipe, &mut output).await;
+    if !talked
+        .as_ref()
+        .is_err_and(|error| error.is::<Closed>() || error.is::<std::io::Error>())
+    {
+        return talked;
+    }
+    // It is gone, or was while something was written to it: its last words are still in the pipe.
+    let status = timeout(Duration::from_secs(2), async {
+        while let Ok(Some(line)) = output.next_line().await {
+            care.hear(&mut serde_json::from_str(&line).unwrap_or_default());
+        }
+        child.wait().await.ok()
+    });
+    let status = status.await.ok().flatten();
+    Err(care.ended(status, recent).into())
+}
+/// The window closed its pipe.
+#[derive(Debug)]
+struct Closed;
+impl std::fmt::Display for Closed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the window closed")
+    }
+}
+impl std::error::Error for Closed {}
+
+#[allow(clippy::too_many_arguments)]
+async fn talk(
+    e: &Rc<Engine>,
+    changes: &mut watch::Receiver<Settings>,
+    asks: &mut mpsc::Receiver<Ask>,
+    queue: &EventQueue,
+    recent: &mut Recent,
+    care: &mut Care,
+    (mut opts, mut page): (Settings, Value),
+    mut pipe: tokio::process::ChildStdin,
+    output: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+) -> Result<Trouble, Failure> {
     let mut look = style(e);
     let mut turn = 0;
-    write(&mut pipe, config(&opts, &look, &page, turn)).await?;
+    let mut first = config(&opts, &look, &page, turn);
+    (first["avoid"], first["careful"]) = (json!(care.avoid), care.careful.into());
+    write(&mut pipe, first).await?;
+    let mut opened = false;
     let mut later = Vec::<Found>::new();
     let mut missing = std::collections::HashSet::<String>::new();
     let mut other = e.subscribe_config();
@@ -892,8 +1082,9 @@ async fn session(
             _=async {if let Some(end)=deadline{tokio::time::sleep_until(end).await}},if deadline.is_some()=>return Err("Floating chat did not answer".into()),
             _=queue.overloaded()=>return Err("Floating chat fell behind".into()),
             line=output.next_line()=>{
-                let line=line?.ok_or("Floating chat closed")?;
+                let line=line?.ok_or(Closed)?;
                 let mut v:Value=serde_json::from_str(&line)?;
+                if care.hear(&mut v){continue}
                 #[cfg(target_os="linux")]
                 if v["media"]==false{
                     if let Some(w)=e.floating.borrow_mut().get_mut(&opts.id){
@@ -925,6 +1116,7 @@ async fn session(
                 }
                 if v["backend"].is_string(){
                     if pending.is_none(){deadline=None}
+                    if !std::mem::replace(&mut opened,true){crate::log(crate::Level::Info,opts.opened(&v))}
                     if let Some(live)=e.floating.borrow_mut().get_mut(&opts.id){live.info=v}
                     crate::error::clear_active(&error_key(&opts.id));
                     crate::host::changed();
@@ -1004,10 +1196,11 @@ async fn session(
             _=IMAGES.notified(),if !missing.is_empty()=>{
                 let mut files=serde_json::Map::new();
                 missing.retain(|url|{
-                    if let Some(path)=super::images::lookup_on_disk(url){
+                    let Some(at)=address(url) else {return true};
+                    if let Some(path)=super::images::lookup_on_disk(&at){
                         files.insert(url.clone(),json!(path));
                         false
-                    }else if super::images::gone(url){
+                    }else if super::images::gone(&at){
                         files.insert(url.clone(),false.into());
                         false
                     }else{true}
@@ -1187,6 +1380,78 @@ mod tests {
         let mut names: Vec<_> = missing.iter().filter_map(|url| url.rsplit('/').next()).collect();
         names.sort();
         assert_eq!(names, ["a", "b", "c", "g", "o", "p", "t", "u"]);
+    }
+
+    #[test]
+    fn floating_chat_finds_a_shared_chats_channel_after_its_line() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let mut missing = Default::default();
+            let mut line =
+                json!({"platform":"twitch","sourceChannel":{"id":"777","name":"777","avatar":"channel:twitch:id:777"}});
+            pictures(&mut line, &Settings::default(), &mut missing);
+            assert_eq!(line["files"], json!({"channel:twitch:id:777": null}));
+            assert!(missing.contains("channel:twitch:id:777"));
+            assert_eq!(address("channel:twitch:id:777"), None);
+
+            let file = std::env::temp_dir().join("streamerz-test-floating-shared.png");
+            std::fs::write(&file, b"png").unwrap();
+            let url = "https://example.test/floating-shared.png";
+            crate::core::images::cache_for_test(url, file.clone());
+            crate::core::accounts::keep_channel_for_test("twitch", "id:777", url, "Partner");
+            assert_eq!(address("channel:twitch:id:777").as_deref(), Some(url));
+            pictures(&mut line, &Settings::default(), &mut missing);
+            assert_eq!(line["files"], json!({"channel:twitch:id:777": file}));
+        });
+    }
+
+    #[test]
+    fn floating_chat_leaves_out_what_ended_it() {
+        let line = |id: &str| json!({"platform":"kick","msgId":id});
+        let lines = || {
+            let mut recent = Recent::default();
+            for id in ["1", "2"] {
+                recent.add(0, line(id));
+            }
+            recent
+        };
+        // A picture or a letter: only that one, the messages stay.
+        let (mut care, mut recent) = (Care::default(), lines());
+        assert!(
+            care.hear(&mut json!({"died":{"why":"bad (x.rs:1)","doing":{"line":line("2"),"step":"picture a.webp"}}}))
+        );
+        let said = care.ended(None, &mut recent);
+        assert!(
+            said.contains("bad (x.rs:1)") && said.contains("picture a.webp"),
+            "{said}"
+        );
+        assert_eq!(
+            (care.avoid.as_slice(), recent.0.len(), care.careful),
+            (&["picture a.webp".to_owned()][..], 2, false)
+        );
+        // Something else in a message: only that message.
+        care.hear(&mut json!({"died":{"why":"bad","doing":{"line":line("2"),"step":""}}}));
+        care.ended(None, &mut recent);
+        assert_eq!(
+            recent
+                .0
+                .iter()
+                .map(|(_, line)| line["msgId"].clone())
+                .collect::<Vec<_>>(),
+            ["1"]
+        );
+        // Without a word: it says more the next time, and only then are the messages given up.
+        let (mut care, mut recent) = (Care::default(), lines());
+        care.ended(None, &mut recent);
+        assert_eq!((care.careful, recent.0.len()), (true, 2));
+        care.hear(&mut json!({"doing":{"line":line("1"),"step":"letter 7 of Font"}}));
+        care.ended(None, &mut recent);
+        assert_eq!((care.avoid.len(), recent.0.len()), (1, 2));
+        care.hear(&mut json!({"doing":null}));
+        care.ended(None, &mut recent);
+        assert!(recent.0.is_empty());
+        assert!(care.hear(&mut json!({"note":"Windows takes its picture again"})));
+        assert!(!care.hear(&mut json!({"backend":"x11"})));
     }
 
     #[test]

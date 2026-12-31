@@ -215,6 +215,69 @@ fn a_damaged_picture_leaves_its_name_and_a_good_one_takes_its_place() {
 }
 
 #[test]
+fn a_shared_chat_line_wears_its_channels_picture_with_the_logo_on_it() {
+    let folder = std::env::temp_dir().join(format!("streamerz-floating-shared-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("face.png");
+    let red = image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 0, 0, 255]));
+    red.save(&file).unwrap();
+    let count = |paint: &Paint, want: [u8; 4]| paint.canvas.px.chunks(4).filter(|px| *px == want).count();
+    let (red, purple) = ([0, 0, 255, 255], [0xff, 0x46, 0x91, 255]);
+    for hide in [false, true] {
+        let mut paint = paint(json!({"seconds": 300, "design": {"platform": {"hide": hide}}}));
+        let line = json!({"platform": "twitch", "user": "Sam", "text": "hi", "files": {"channel:twitch:id:42": null},
+            "sourceChannel": {"id": "42", "name": "A channel with a long name", "avatar": "channel:twitch:id:42"}});
+        paint.add(line, Duration::ZERO);
+        assert!(!paint.draw().empty);
+        assert_eq!(count(&paint, red), 0);
+        // Looked up after the line came: it takes its place there.
+        paint.files(&json!({"channel:twitch:id:42": file}));
+        paint.draw();
+        assert!(count(&paint, red) > 80, "{}", count(&paint, red));
+        assert!(count(&paint, purple) > 5, "{}", count(&paint, purple));
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn lines_and_paragraphs_that_end_inside_a_message_are_drawn_as_spaces() {
+    // Text read in both directions with these in it ended the window.
+    for text in [
+        "\u{5d0}\u{2029}b",
+        "b\u{1d}\u{5d0}",
+        "a\u{85}\u{5d0}",
+        "\u{5d0}\r\nb",
+        "\u{2029}",
+    ] {
+        let mut paint = paint(json!({"seconds": 300}));
+        paint.add(
+            json!({"platform": "kick", "user": text, "text": text, "reply": {"user": text, "text": text}, "tag": text}),
+            Duration::ZERO,
+        );
+        assert!(!paint.draw().empty, "{text:?}");
+    }
+}
+
+#[test]
+fn what_ended_the_window_before_is_left_out() {
+    let folder = std::env::temp_dir().join(format!("streamerz-floating-avoid-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("bad.png");
+    let red = image::RgbaImage::from_pixel(28, 28, image::Rgba([255, 0, 0, 255]));
+    red.save(&file).unwrap();
+    let reds = |avoid: Value| {
+        crate::last::configure(&json!({"avoid": avoid}));
+        let mut paint = paint(json!({"seconds": 300}));
+        paint.add(json!({"platform": "kick", "user": "Sam", "parts": [{"e": "Wave", "u": "https://w"}], "files": {"https://w": file}}), Duration::ZERO);
+        assert!(!paint.draw().empty);
+        paint.canvas.px.chunks(4).filter(|px| *px == [0, 0, 255, 255]).count()
+    };
+    assert!(reds(json!([])) > 300);
+    assert_eq!(reds(json!(["picture bad.png"])), 0);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn a_moving_emote_draws_its_own_pixels_only() {
     let folder = std::env::temp_dir().join(format!("streamerz-floating-emote-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
@@ -633,6 +696,8 @@ fn show() {
             "badges": [{"text": "Zong", "back": "#b43a1c", "url": "https://later"}, {"text": "Host", "back": "#202021", "after": true}],
             "parts": [{"t": "@Ana it is, and nobody has beaten it yet, so this will take a while"}, {"e": "Wave", "u": "https://later", "w": 1.6}, {"e": "Gone", "u": "https://gone"}],
             "files": {"https://later": null, "https://gone": false}, "avatar": "https://later"}),
+        json!({"platform": "twitch", "time": "18:26", "user": "guest", "color": "#53fc18", "text": "hello from another channel", "badges": [{"art": "kick-vip"}],
+            "sourceChannel": {"id": "42", "name": "Partner", "avatar": "channel:face"}, "files": {"channel:face": std::env::var("FACE").ok()}}),
         json!({"platform": "youtube", "time": "18:26", "user": "Sam", "text": "https://youtu.be/dQw4w9WgXcQ",
             "links": [{"site": "youtube", "siteName": "YouTube", "title": "Never Gonna Give You Up", "by": "Rick Astley", "thumb": "https://later", "duration": 212}]}),
     ];

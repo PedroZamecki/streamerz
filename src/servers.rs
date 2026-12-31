@@ -464,7 +464,7 @@ async fn custom_server(e: Rc<Engine>, s: Obj) {
                 let (e, s) = (e.clone(), s.clone());
                 open.spawn_local(async move {
                     let allowed = e.config().websockets.allowed_origins.clone();
-                    let Ok((ws, _)) = accept(tcp, field(&s, "endpoint").to_string(), allowed, false, false).await else {
+                    let Ok((ws, _)) = accept(tcp, field(&s, "endpoint").to_string(), allowed, false).await else {
                         return;
                     };
                     let mut args = Obj::new();
@@ -519,17 +519,15 @@ pub(crate) enum WebSocketRoute {
     Api,
     BrowserApi,
     TikTok,
-    Moderation,
 }
 
-/// Accept the API or an enabled local extension route. Each extension authenticates its own hello.
+/// Accept the API or an enabled local extension route. The extension authenticates its own hello.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn accept<S>(
     stream: S,
     endpoint: String,
     allowed: String,
     bridge: bool,
-    moderation: bool,
 ) -> Result<(tokio_tungstenite::WebSocketStream<S>, WebSocketRoute), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -541,13 +539,7 @@ where
     let seen = route.clone();
     let check = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
         let h = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok());
-        let status = if req.uri().path() == crate::moderator_bridge::PATH {
-            if moderation && crate::moderator_bridge::from_extension(h("origin")) {
-                *seen.lock().unwrap() = WebSocketRoute::Moderation;
-                return Ok(resp);
-            }
-            StatusCode::FORBIDDEN
-        } else if bridge && req.uri().path() == crate::tiktok_bridge::PATH {
+        let status = if bridge && req.uri().path() == crate::tiktok_bridge::PATH {
             if crate::tiktok_bridge::from_extension(h("origin")) {
                 *seen.lock().unwrap() = WebSocketRoute::TikTok;
                 return Ok(resp);
@@ -2810,15 +2802,10 @@ pub(crate) async fn close_overloaded(
 async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -> Result<(), String> {
     let local_peer = tcp.peer_addr().is_ok_and(|peer| peer.ip().to_canonical().is_loopback());
     let bridge = crate::tiktok_bridge::set_up(&e.config());
-    let moderation = local_peer && !e.config().moderator_bridge_token.is_empty();
-    let (ws, route) = accept(tcp, s.endpoint.clone(), s.allowed_origins.clone(), bridge, moderation).await?;
+    let (ws, route) = accept(tcp, s.endpoint.clone(), s.allowed_origins.clone(), bridge).await?;
     match route {
         WebSocketRoute::TikTok => {
             crate::tiktok_bridge::serve(e.clone(), ws).await;
-            return Ok(());
-        }
-        WebSocketRoute::Moderation => {
-            crate::moderator_bridge::serve(e, ws).await;
             return Ok(());
         }
         WebSocketRoute::Api | WebSocketRoute::BrowserApi => {}
@@ -2828,33 +2815,6 @@ async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -
 
 /// Requests one connection may have running at once.
 const IN_FLIGHT: usize = 32;
-
-/// A reply as a client without moderation access may see it: no browser feeds, held YouTube
-/// messages or raid details.
-fn public_reply(mut reply: Value, moderation_access: bool) -> Value {
-    if !moderation_access {
-        if let Some(chat) = reply.get_mut("chat").and_then(Value::as_object_mut) {
-            chat.remove("browserFeeds");
-        }
-        if let Some(held) = reply
-            .get_mut("chat")
-            .and_then(|chat| chat.get_mut("held"))
-            .and_then(Value::as_array_mut)
-        {
-            held.retain(|message| message["platform"] != "youtube");
-        }
-        for path in ["/chat/lines", "/card/messages"] {
-            if let Some(lines) = reply.pointer_mut(path).and_then(Value::as_array_mut) {
-                for line in lines.iter_mut().filter_map(Value::as_object_mut) {
-                    line.remove("raidTag");
-                    line.remove("raidSource");
-                    line.remove("raidChannel");
-                }
-            }
-        }
-    }
-    reply
-}
 
 async fn serve_api(
     e: &Rc<Engine>,
@@ -2891,8 +2851,8 @@ async fn serve_api(
     let session = async {
         loop {
             tokio::select! {
-                Some((reply, moderation_access)) = running.next(), if !running.is_empty() => {
-                    send_websocket(&mut sink, text(public_reply(reply, moderation_access))).await?;
+                Some(reply) = running.next(), if !running.is_empty() => {
+                    send_websocket(&mut sink, text(reply)).await?;
                 }
                 m = stream.next(), if running.len() < IN_FLIGHT => {
                     let t = match m {
@@ -2916,13 +2876,13 @@ async fn serve_api(
                         let _ = send_websocket(&mut sink, close("Authentication required")).await;
                         return Ok(());
                     }
-                    let moderation_access = (local_peer && route == WebSocketRoute::Api) || (s.enable_auth && authed);
+                    let trusted = (local_peer && route == WebSocketRoute::Api) || (s.enable_auth && authed);
                     let reply = match kind {
-                        "StreamerzFloatingChat" if !moderation_access => error(&id,"Floating chat requires a local or authenticated connection"),
-                        "StreamerzChat" if !moderation_access
-                            && (matches!(req["op"].as_str(), Some("browser_setup" | "quick")) || (req["op"] == "held" && req["platform"] == "youtube")) =>
+                        "StreamerzFloatingChat" if !trusted => error(&id,"Floating chat requires a local or authenticated connection"),
+                        "StreamerzChat" if !trusted
+                            && req["op"] == "quick" =>
                         {
-                            error(&id, "Browser moderation requires a local or authenticated connection")
+                            error(&id, "Chat quick actions require a local or authenticated connection")
                         }
                         "Authenticate" => {
                             let given = req.get("authentication").and_then(Value::as_str).unwrap_or("");
@@ -2951,12 +2911,12 @@ async fn serve_api(
                         _ => {
                             let (e, enable_auth) = (e.clone(), s.enable_auth);
                             running.push(Box::pin(async move {
-                                (dispatch(&e, &req, enable_auth, authed, false).await, moderation_access)
-                            }) as std::pin::Pin<Box<dyn std::future::Future<Output = (Value, bool)>>>);
+                                dispatch(&e, &req, enable_auth, authed, false).await
+                            }) as std::pin::Pin<Box<dyn std::future::Future<Output = Value>>>);
                             continue;
                         }
                     };
-                    send_websocket(&mut sink, text(public_reply(reply, moderation_access))).await?;
+                    send_websocket(&mut sink, text(reply)).await?;
                 }
                 event = queue.front() => {
                     send_websocket(&mut sink, Message::Text(event.to_string().into())).await?;
@@ -4306,7 +4266,7 @@ mod tests {
                     request.headers_mut().insert("origin", origin.parse().unwrap());
                 }
                 let (accepted, connected) = tokio::join!(
-                    accept(server, "/".into(), String::new(), true, false),
+                    accept(server, "/".into(), String::new(), true),
                     tokio_tungstenite::client_async(request, client),
                 );
                 connected.unwrap();

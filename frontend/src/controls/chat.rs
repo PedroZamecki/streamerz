@@ -272,7 +272,7 @@ pub struct ChatView {
     read_token: u64,
     notice: Option<String>,
     pending_sends: HashMap<u64, PendingSend>,
-    /// A header or account picture is on its way: the page is read again when pictures land.
+    /// A header, account or shared chat picture is on its way: the page is read again when pictures land.
     wants_pictures: bool,
     /// The names of our own accounts (lower case): a tag of one is a mention of us.
     me: Vec<String>,
@@ -655,6 +655,10 @@ impl ChatView {
                     && empty(&platform["room"]["picture"]))
                     || (platform["sender"]["name"].is_string() && empty(&platform["sender"]["picture"]))
             })
+            || self
+                .lines
+                .iter()
+                .any(|line| line["sourceChannel"].is_object() && line["sourceChannel"]["avatar"].is_null())
     }
 
     /// Fill each pane with the lines it shows, keeping its scroll: lines that came are appended, the
@@ -1481,8 +1485,8 @@ impl ChatView {
                 }
                 cx.notify();
             }
-            "act" | "mode" | "quick" | "show" | "view" | "held" | "browser_setup" | "favorite" | "sender"
-            | "card-open" | "prefetch" | "reconnect" => {
+            "act" | "mode" | "quick" | "show" | "view" | "held" | "favorite" | "sender" | "card-open" | "prefetch"
+            | "reconnect" => {
                 if let Some(err) = err.as_ref().filter(|_| failed) {
                     super::notice::raise(err, window, cx);
                 }
@@ -2141,12 +2145,13 @@ pub(super) fn card_body(
         );
     }
     for (at, message) in messages.iter().enumerate() {
-        said = said.child(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .child(line_content(message, images, 900_000 + at, &[], cx)),
-        );
+        said =
+            said.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .child(line_content(message, images, 900_000 + at, &[], true, cx)),
+            );
     }
     // What actions get for them: a click copies the value.
     let copied = card["copied"].as_str().unwrap_or_default().to_owned();
@@ -2486,10 +2491,73 @@ impl Render for PictureTip {
             })
     }
 }
+/// Where a Shared Chat message came from: that channel's picture, with the platform's logo at its bottom
+/// right and its name on hover.
+fn source_mark(line: &Value, at: usize, cx: &App) -> Option<AnyElement> {
+    let source = line["sourceChannel"].as_object()?;
+    let text = |key: &str| source.get(key).and_then(Value::as_str).filter(|text| !text.is_empty());
+    let tip = text("tip").or(text("name"))?.to_owned();
+    let theme = cx.theme();
+    let (back, quiet) = (crate::theme::badge_bg(cx), crate::theme::quiet(cx));
+    // Until the picture is here, or when the channel has none.
+    let nobody = move || {
+        div()
+            .size_full()
+            .rounded_full()
+            .bg(back)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::empty()
+                    .path("icons/users.svg")
+                    .size(px(FONT_MICRO))
+                    .text_color(quiet),
+            )
+            .into_any_element()
+    };
+    let face = match text("avatar") {
+        Some(file) => img(PathBuf::from(file))
+            .size_full()
+            .rounded_full()
+            .object_fit(ObjectFit::Cover)
+            .with_fallback(nobody)
+            .into_any_element(),
+        None => nobody(),
+    };
+    let logo = format!("brands/{}.svg", line["platform"].as_str().unwrap_or("twitch"));
+    let mark = div()
+        .id(("shared-ch", at))
+        .relative()
+        .size(px(LINE_BODY))
+        .flex_shrink_0()
+        .child(face)
+        .child(
+            div()
+                .absolute()
+                .right(px(-3.))
+                .bottom(px(-2.))
+                .p(px(1.))
+                .rounded(px(3.))
+                .bg(theme.table)
+                .child(img(logo).size(px(9.))),
+        )
+        .aria_label(tip.clone())
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .test_support();
+    Some(mark.into_any_element())
+}
 
 /// What one line says: its badges, the name (a click opens the person's card), the event and the words
 /// with their pictures. A chat list and a person's card draw lines the same way; `at` keeps ids apart.
-fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: &[String], cx: &App) -> AnyElement {
+fn line_content(
+    line: &Value,
+    images: &HashMap<String, PathBuf>,
+    at: usize,
+    me: &[String],
+    mark_source: bool,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     let seq = line["seq"].as_u64().unwrap_or(0);
@@ -2504,28 +2572,9 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         let orig = format!("Deleted: {orig}");
         content = content.tooltip(move |window, cx| Tooltip::new(orig.clone()).build(window, cx));
     }
-    if let Some(source) = line["sourceChannel"].as_object() {
-        let ch_name = source
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        if !ch_name.is_empty() {
-            let avatar = source
-                .get("avatar")
-                .and_then(Value::as_str)
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from);
-            let tip = source.get("tip").and_then(Value::as_str).unwrap_or_default().to_owned();
-            body = body.child(
-                div().h(px(LINE_BODY)).flex().items_center().flex_shrink_0().child(
-                    super::list::pill_with_avatar(("shared-ch", at), avatar, Some("users"), Some(ch_name), cx)
-                        .when(!tip.is_empty(), |tag| {
-                            tag.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        }),
-                ),
-            );
-        }
+    if mark_source {
+        // The logo sticks out of the picture, so the name after it needs a little room.
+        body.extend(source_mark(line, at, cx).map(|mark| div().pr(px(3.)).child(mark).into_any_element()));
     }
     let badges: Vec<&Value> = line["badges"].as_array().into_iter().flatten().collect();
     let badge = |index: usize, badge: &Value| {
@@ -2866,10 +2915,21 @@ impl ChatView {
         }
         let accent = line["accent"].as_str().map(|hex| color(hex, theme.border));
         let line_id = if seq > 0 { seq as usize } else { at };
-        let body = line_content(line, self.images.files(), line_id, &self.me, cx);
+        let combined = self.panes[pane].platform.is_none();
+        let body = line_content(line, self.images.files(), line_id, &self.me, !combined, cx);
         // A column of one chat has its logo in the header; the chats together tell them apart by it.
-        // The logo sits centred on the first body line alongside the timestamp and name.
-        let logo = self.panes[pane].platform.is_none().then(|| {
+        // The logo sits centred on the first body line alongside the timestamp and name. A message from another
+        // channel's shared chat has that channel's picture there, with the logo on it.
+        let logo = combined.then(|| {
+            if let Some(mark) = source_mark(line, line_id, cx) {
+                return div()
+                    .w(px(16.))
+                    .flex()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(mark)
+                    .into_any_element();
+            }
             div()
                 .id(("logo", at))
                 .h(px(LINE_BODY))
@@ -2882,6 +2942,7 @@ impl ChatView {
                         .flex_shrink_0(),
                 )
                 .test_support()
+                .into_any_element()
         });
         let main_row = div()
             .flex()
@@ -2903,15 +2964,7 @@ impl ChatView {
             .children(logo)
             .child(body);
         let mut column = div().flex().flex_col().w_full().min_w_0().gap(px(SPACE_XS));
-        if let Some(tag) = line["raidTag"].as_str().or_else(|| line["tag"].as_str()) {
-            let raid_tip = line["raidChannel"]
-                .as_str()
-                .map(|channel| crate::i18n::trf("chat.raid_channel", &[("channel", channel)]))
-                .or_else(|| {
-                    line["raidSource"]
-                        .as_str()
-                        .map(|id| crate::i18n::trf("chat.raid_source", &[("id", id)]))
-                });
+        if let Some(tag) = line["tag"].as_str() {
             column = column.child(
                 div()
                     .id(("line-highlight", at))
@@ -2922,10 +2975,7 @@ impl ChatView {
                             .and_then(|hex| crate::theme::text_from(hex, cx))
                             .unwrap_or(muted),
                     )
-                    .child(tag.to_owned())
-                    .when_some(raid_tip, |el, tip| {
-                        el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    }),
+                    .child(tag.to_owned()),
             );
         }
         if let Some(reply) = line["reply"].as_object() {
@@ -3657,10 +3707,6 @@ impl ChatView {
                     .xsmall()
                     .icon(Icon::empty().path(format!("icons/{icon}.svg")))
                     .label(label)
-                    .disabled(if allow { held["canApprove"] == false } else { held["cannotBan"] == true })
-                    .when(allow && held["canApprove"] == false, |button| {
-                        button.tooltip(crate::i18n::tr("chat.browser_cannot_approve"))
-                    })
                     .on_click(move |_, _, _| {
                         send(json!({"request": "StreamerzChat", "op": "held", "platform": platform, "msgId": id, "allow": allow, "id": "chat:held"}));
                     })
@@ -4491,7 +4537,11 @@ impl Render for ChatView {
             .flex_shrink_0()
             .when(present(chat).next().is_some(), |bar| bar.child(shows))
             .when(has_quick_actions(&chat["quickActions"]["global"]), |bar| {
-                bar.child(quick_button("chat-quick-actions", chat["quickActions"]["global"].clone(), json!({"scope":"global"})))
+                bar.child(quick_button(
+                    "chat-quick-actions",
+                    chat["quickActions"]["global"].clone(),
+                    json!({"scope":"global"}),
+                ))
             })
             .when(!narrow, |bar| {
                 bar.child(
@@ -4505,21 +4555,31 @@ impl Render for ChatView {
                         .when(chat["connected"] == true, |hint| hint.child(text("hint"))),
                 )
             })
-            .when(chat["connected"] == true, |bar| bar.child(
-                action("message-all", text("messageAll"), "megaphone")
-                    .disabled(self.message_platforms().next().is_none())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.reply = None;
-                        view.message_all(window, cx);
-                    })),
-            ))
-            .when(history_off && chat["connected"] == false && chat["canEnableHistory"] == true, |bar| {
-                bar.child(history_button(&text("enableHistory"), &text("historyOffAbout")))
+            .when(chat["connected"] == true, |bar| {
+                bar.child(
+                    action("message-all", text("messageAll"), "megaphone")
+                        .disabled(self.message_platforms().next().is_none())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.reply = None;
+                            view.message_all(window, cx);
+                        })),
+                )
             })
-            .child(Button::new("chat-floating").small().ghost().icon(Icon::empty().path("icons/app-window.svg"))
-                .accessibility_label(crate::i18n::tr("floating.title").to_owned())
-                .tooltip(crate::i18n::tr("floating.title").to_owned())
-                .on_click(|_,_,_|send(json!({"request":"StreamerzCoreView","domain":"floating_chat","id":"chat:floating"}))))
+            .when(
+                history_off && chat["connected"] == false && chat["canEnableHistory"] == true,
+                |bar| bar.child(history_button(&text("enableHistory"), &text("historyOffAbout"))),
+            )
+            .child(
+                Button::new("chat-floating")
+                    .small()
+                    .ghost()
+                    .icon(Icon::empty().path("icons/app-window.svg"))
+                    .accessibility_label(crate::i18n::tr("floating.title").to_owned())
+                    .tooltip(crate::i18n::tr("floating.title").to_owned())
+                    .on_click(|_, _, _| {
+                        send(json!({"request":"StreamerzCoreView","domain":"floating_chat","id":"chat:floating"}))
+                    }),
+            )
             .child(
                 Button::new("chat-options")
                     .small()
@@ -4538,37 +4598,11 @@ impl Render for ChatView {
                         send(json!({"request": "StreamerzCoreView", "domain": "chat_options", "id": "chat:options"}));
                     }),
             )
-            .child({
-                let enabled = chat["browserModerationEnabled"] == true;
-                let title = if enabled { crate::i18n::tr("chat.browser_disable").to_owned() } else { text("browserModeration") };
-                let mut tip = title.clone();
-                let feeds = ["twitch", "youtube"].map(|platform| chat["browserFeeds"][platform].as_bool());
-                if enabled {
-                    for (platform, state) in ["Twitch", "YouTube"].into_iter().zip(feeds) {
-                        let key = match state {
-                            Some(true) => "chat.browser_feed_ready",
-                            Some(false) => "chat.browser_feed_waiting",
-                            None => "chat.browser_feed_off",
-                        };
-                        tip.push('\n');
-                        tip.push_str(&crate::i18n::trf(key, &[("platform", platform)]));
-                    }
-                }
-                let health = if feeds.contains(&Some(true)) { "up" } else if enabled { "busy" } else { "off" };
-                let (_, color) = super::health::appearance(health, cx);
-                Button::new("browser-moderation")
-                    .small()
-                    .h(px(CONTROL_HEIGHT))
-                    .icon(Icon::empty().path("icons/shield.svg").text_color(color))
-                    .accessibility_label(title.clone())
-                    .tooltip(tip)
-                    .on_click(move |_, _, _| {
-                        send(json!({"request": "StreamerzChat", "op": "browser_setup", "shown": !enabled, "id": "chat:browser_setup"}));
-                    })
-            })
-            .when(!self.lines.is_empty(), |bar| bar.child(action("chat-clear", text("clear"), "eraser").on_click(|_, _, _| {
-                send(json!({"request": "StreamerzChat", "op": "clear", "id": "chat:clear"}));
-            })));
+            .when(!self.lines.is_empty(), |bar| {
+                bar.child(action("chat-clear", text("clear"), "eraser").on_click(|_, _, _| {
+                    send(json!({"request": "StreamerzChat", "op": "clear", "id": "chat:clear"}));
+                }))
+            });
         let mut page = div().size_full().flex().flex_col().gap(px(SPACE_SM)).body().child(bar);
         if let Some(notice) = &self.notice {
             page = page.child(super::notice::warn("chat-notice", notice, cx));

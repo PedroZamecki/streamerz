@@ -499,12 +499,10 @@ and leaves an available chat usable. For a disconnected chat, hide its messages 
 with a compact disconnected state and reconnect and hide actions; keep its history in memory. In a combined chat, keep other chats
 usable and identify disconnected platforms in the notice.
 
-The Chat toolbar's shield connects and disconnects optional moderator tabs. Its tooltip shows each feed's
-status. Setup explains what the
-extension reads and shows how to load it into Chrome or Edge and connect a signed-in moderator tab.
-Twitch raid highlights belong on their exact message. YouTube held messages belong with the other
-moderator cards at the top of chat, in the YouTube column or combined view. Approve uses the connected
-tab. Ban asks for confirmation and uses the YouTube account connected in Streamerz.
+A message from another channel's shared chat shows that channel's round picture with the platform's logo at
+its bottom right, never its name as text: the name is the tooltip. In the combined view it takes the logo's
+place; in a column of one platform it goes before the badges. Until the picture is here, or when there is
+none, a people icon stands in the circle. The floating chat draws the same mark, without the tooltip.
 
 A line's moderation is the same on its hover bar, its right-click menu and the user card, and only what
 our role allows on that platform is offered. Each platform keeps its own words and icons: on TikTok a
